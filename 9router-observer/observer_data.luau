@@ -1127,9 +1127,12 @@ function M.new(adapters)
     requestNext()
   end
 
-  local function scheduleStreamReconnect(reason)
+  local function scheduleStreamReconnect(reason, resetBackoff)
     markActivityStale(reason)
     streamReconnecting = true
+    -- A stream that never delivered a line resets prior failure backoff so
+    -- the 50 s start deadline plus the initial 2 s retry stays within one minute.
+    if resetBackoff then streamRetryDelay = 0 end
     streamRetryDelay = nextRetryDelay(streamRetryDelay)
     nextStreamAt = now() + streamRetryDelay
     refreshReconnecting()
@@ -1410,11 +1413,12 @@ function M.new(adapters)
     end
     if streamActive then
       local anchor = streamLastLineAt or streamStartedAt
+      local silentStart = streamLastLineAt == nil
       local timeout = streamLastLineAt ~= nil and STREAM_LINE_TIMEOUT_SECONDS
         or STREAM_START_TIMEOUT_SECONDS
       if anchor ~= nil and current - anchor > timeout then
         stopStreamHandle()
-        scheduleStreamReconnect("Activity stream stalled")
+        scheduleStreamReconnect("Activity stream stalled", silentStart)
         changed()
       end
     end
