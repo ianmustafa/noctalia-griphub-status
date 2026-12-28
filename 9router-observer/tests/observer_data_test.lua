@@ -1,0 +1,644 @@
+local function assertEqual(actual, expected, message)
+  if actual ~= expected then
+    error((message or "values differ") .. ": got " .. tostring(actual) .. ", expected " .. tostring(expected), 2)
+  end
+end
+local function assertTrue(value, message) assertEqual(value, true, message) end
+local function assertNil(value, message) assertEqual(value, nil, message) end
+local function contains(haystack, needle)
+  if type(haystack) ~= "string" or type(needle) ~= "string" then return false end
+  return haystack:find(needle, 1, true) ~= nil
+end
+local function assertSecretsAbsent(value, secrets, label)
+  local encoded = ""
+  local function walk(v)
+    local kind = type(v)
+    if kind == "string" then encoded = encoded .. v .. "\n"
+    elseif kind == "number" or kind == "boolean" then encoded = encoded .. tostring(v) .. "\n"
+    elseif kind == "table" then
+      for key, nested in pairs(v) do walk(key); walk(nested) end
+    end
+  end
+  walk(value)
+  for _, secret in ipairs(secrets) do
+    assertTrue(not contains(encoded, secret), (label or "state") .. " leaked secret")
+  end
+end
+
+package.path = "./?.lua;./?.luau;" .. package.path
+package.preload["./observer_data.luau"] = function() return dofile("observer_data.luau") end
+local ObserverData = require("./observer_data.luau")
+
+local function newHarness(options)
+  options = options or {}
+  local now = options.now or 100
+  local settings = {
+    refresh_seconds = 5,
+    busy_hold_seconds = 12,
+    show_model_label = true,
+  }
+  for key, value in pairs(options.config or {}) do settings[key] = value end
+  local decoded = options.decodeTable or {}
+  local httpCalls = {}
+  local streamCalls = {}
+  local changeCount = 0
+  local data
+  local harness = {
+    settings = settings,
+    httpCalls = httpCalls,
+    streamCalls = streamCalls,
+    setNow = function(value) now = value end,
+    getChangeCount = function() return changeCount end,
+    decoded = decoded,
+  }
+  data = ObserverData.new({
+    host = {
+      getConfig = function(key) return settings[key] end,
+      decode = function(body)
+        if type(body) == "table" then return body end
+        return decoded[body]
+      end,
+    },
+    clock = function() return now end,
+    http = function(request, callback)
+      httpCalls[#httpCalls + 1] = { request = request, callback = callback }
+      if options.httpAcceptReturn ~= nil then return options.httpAcceptReturn end
+      return true
+    end,
+    httpStream = function(request, onLine, onClose)
+      local call = { request = request, onLine = onLine, onClose = onClose, stopped = false }
+      streamCalls[#streamCalls + 1] = call
+      return {
+        stop = function()
+          call.stopped = true
+          for index = 1, #streamCalls do
+            if streamCalls[index] == call then streamCalls[index].wasStopped = true end
+          end
+        end,
+      }
+    end,
+    onChange = function() changeCount = changeCount + 1 end,
+  })
+  harness.data = data
+  return harness
+end
+
+local function headerText(request)
+  return table.concat(request.headers or {}, "\n")
+end
+
+local function findHttp(h, predicate)
+  local found = {}
+  for index, call in ipairs(h.httpCalls) do
+    if predicate(call.request) then found[#found + 1] = { index = index, call = call } end
+  end
+  return found
+end
+
+
+
+-- 1. Before any data is fetched every value is unavailable rather than zero.
+do
+  local h = newHarness()
+  local state = h.data:snapshot()
+  assertEqual(state.activity_available, false, "activity starts unavailable")
+  assertNil(state.last_fetch_at, "no fetch time before fetching")
+  assertNil(state.period_totals.today, "usage totals start unavailable")
+  assertNil(state.models_usage.today, "model usage starts unavailable")
+  assertEqual(state.quotas_available, false, "quotas start unavailable")
+  assertEqual(#state.quotas, 0, "quota list starts empty")
+  assertEqual(state.busy, false, "idle before activity")
+  assertEqual(state.display_model, "", "no display model before fetching")
+  assertEqual(state.last_model, "", "no last model before fetching")
+  assertEqual(state.show_model_label, true, "model label defaults on")
+  assertEqual(state.base_url, "", "no session base URL initially")
+end
+
+-- 2. A session starts a bounded live stream and independent usage/quota snapshot work.
+do
+  local h = newHarness({ config = { show_model_label = false } })
+  local cookie = "auth_token=session-cookie-secret"
+  h.data:setSession("https://vps.example:20128/sub", function(accept)
+    assertTrue(type(accept) == "string" and accept ~= "", "headers are requested for an accept type")
+    return { "Accept: " .. accept, "Cookie: " .. cookie }
+  end)
+  local state = h.data:snapshot()
+  assertEqual(state.base_url, "https://vps.example:20128/sub", "session base URL is recorded")
+  assertEqual(state.show_model_label, false, "show model label setting is reported")
+  assertEqual(#h.streamCalls, 1, "one live stream starts")
+  assertEqual(h.streamCalls[1].request.url, "https://vps.example:20128/sub/api/usage/stream", "stream URL")
+  assertEqual(h.streamCalls[1].request.method, "GET", "stream method")
+  assertTrue(contains(headerText(h.streamCalls[1].request), "Accept: text/event-stream"), "stream accepts SSE")
+  assertTrue(contains(headerText(h.streamCalls[1].request), "Cookie: " .. cookie), "stream sends session auth")
+  assertEqual(#h.httpCalls, 2, "one usage snapshot and one quota snapshot start independently")
+  local stats = findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)
+  assertEqual(#stats, 1, "usage snapshot starts with the today period")
+  assertTrue(contains(headerText(stats[1].call.request), "Accept: application/json"), "usage accepts JSON")
+  assertTrue(contains(headerText(stats[1].call.request), "Cookie: " .. cookie), "usage sends session auth")
+  local quotas = findHttp(h, function(request) return request.url == "https://vps.example:20128/sub/api/providers" end)
+  assertEqual(#quotas, 1, "quota provider list is requested")
+  assertTrue(contains(headerText(quotas[1].call.request), "Cookie: " .. cookie), "quota request sends session auth")
+  assertSecretsAbsent(state, { "session-cookie-secret" }, "published data state")
+  assertTrue(h.getChangeCount() > 0, "session start notifies observers")
+end
+
+-- 3. Usage snapshots populate totals and models per period, distinguish fetched
+-- zero from unavailable, and seed live activity before a stream snapshot exists.
+do
+  local h = newHarness({ decodeTable = {} })
+  local payloads = {
+    today = {
+      totalRequests = 3,
+      totalCost = 0.12345,
+      totalPromptTokens = 100,
+      totalCompletionTokens = 50,
+      totalCachedTokens = 10,
+      activeRequests = {
+        { model = "claude-sonnet", provider = "antigravity", account = "work", count = 2 },
+      },
+      recentRequests = {
+        { model = "claude-sonnet", provider = "antigravity", timestamp = "2026-12-28T10:00:00Z",
+          promptTokens = 80, completionTokens = 20, cachedTokens = 5, cost = 0.05, status = "ok" },
+      },
+      byModel = {
+        ["claude-sonnet|antigravity"] = { rawModel = "claude-sonnet", provider = "antigravity",
+          requests = 3, promptTokens = 100, completionTokens = 50, cachedTokens = 10,
+          cost = 0.12345, lastUsed = "2026-12-28T10:00:00Z" },
+        ["gpt-5|openai"] = { rawModel = "gpt-5", provider = "openai",
+          requests = 1, promptTokens = 20, completionTokens = 10, cachedTokens = 0,
+          cost = 0.5, lastUsed = "2026-12-27T10:00:00Z" },
+      },
+    },
+    ["24h"] = {
+      totalRequests = 0, totalCost = 0, totalPromptTokens = 0,
+      totalCompletionTokens = 0, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    },
+    ["7d"] = {},
+  }
+  for period, payload in pairs(payloads) do h.decoded[period] = payload end
+  h.decoded["today"] = payloads.today
+  h.data:setSession("http://localhost:20128", function(accept)
+    return { "Accept: " .. accept }
+  end)
+
+  local function respondNextStats(period)
+    local found = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+    end)
+    assertTrue(#found >= 1, "stats request present for " .. period)
+    local call = found[1].call
+    if call.done then return end
+    call.done = true
+    call.callback({ ok = true, status = 200, body = period })
+  end
+
+  respondNextStats("today")
+  local afterToday = h.data:snapshot()
+  assertEqual(afterToday.period_totals.today.requests, 3, "today request total")
+  assertEqual(afterToday.period_totals.today.cost, 0.1235, "cost is rounded to four places")
+  assertEqual(afterToday.period_totals.today.prompt_tokens, 100, "prompt tokens normalized")
+  assertEqual(afterToday.period_totals.today.completion_tokens, 50, "completion tokens normalized")
+  assertEqual(afterToday.period_totals.today.cached_tokens, 10, "cached tokens normalized")
+  assertEqual(#afterToday.models_usage.today, 2, "models normalized")
+  assertEqual(afterToday.models_usage.today[1].model, "gpt-5", "models sorted by cost first")
+  assertEqual(afterToday.models_usage.today[1].cost, 0.5, "model cost kept")
+  assertEqual(afterToday.models_usage.today[2].model, "claude-sonnet", "second model by cost")
+  assertEqual(afterToday.models_usage.today[2].requests, 3, "model requests kept")
+  assertEqual(afterToday.models_usage.today[2].prompt_tokens, 100, "model prompt tokens")
+  assertEqual(afterToday.models_usage.today[2].completion_tokens, 50, "model completion tokens")
+  assertEqual(afterToday.models_usage.today[2].cached_tokens, 10, "model cached tokens")
+  assertEqual(afterToday.models_usage.today[2].last_used, "2026-12-28T10:00:00Z", "model last used")
+  assertNil(afterToday.period_totals["24h"], "next period is unavailable until fetched")
+  assertEqual(afterToday.activity_available, true, "REST activity seeds availability")
+  assertEqual(#afterToday.active_requests, 1, "active requests normalized")
+  assertEqual(afterToday.active_requests[1].model, "claude-sonnet", "active model")
+  assertEqual(afterToday.active_requests[1].provider, "antigravity", "active provider")
+  assertEqual(afterToday.active_requests[1].account, "work", "active account")
+  assertEqual(afterToday.active_requests[1].count, 2, "active count")
+  assertEqual(afterToday.recent_requests[1].prompt_tokens, 80, "recent prompt tokens")
+  assertEqual(afterToday.recent_requests[1].completion_tokens, 20, "recent completion tokens")
+  assertEqual(afterToday.recent_requests[1].cached_tokens, 5, "recent cached tokens")
+  assertEqual(afterToday.last_model, "claude-sonnet", "last model from recent request")
+  assertEqual(afterToday.last_provider, "antigravity", "last provider from recent request")
+  assertEqual(afterToday.last_timestamp, "2026-12-28T10:00:00Z", "last timestamp from recent request")
+  assertEqual(afterToday.busy, true, "active request makes the bar busy")
+  assertEqual(afterToday.display_model, "claude-sonnet", "active request supplies display model")
+  assertEqual(afterToday.last_fetch_at, 100, "successful usage records fetch time")
+
+  respondNextStats("24h")
+  local after24 = h.data:snapshot()
+  assertEqual(after24.period_totals["24h"].requests, 0, "fetched zero is a real zero")
+  assertEqual(#after24.models_usage["24h"], 0, "fetched empty model list is available")
+
+  respondNextStats("7d")
+  local after7d = h.data:snapshot()
+  assertNil(after7d.period_totals["7d"], "malformed stats do not fabricate zero totals")
+  assertNil(after7d.models_usage["7d"], "malformed stats do not fabricate empty models")
+
+  respondNextStats("30d")
+  respondNextStats("60d")
+  assertSecretsAbsent(h.data:snapshot(), { "session-cookie-secret", "auth_token" }, "usage state")
+end
+
+-- 4. Failed first snapshots leave values unavailable instead of presenting zero.
+do
+  local h = newHarness()
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stats = findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)[1].call
+  stats.callback({ ok = true, status = 500, body = "server error" })
+  local providers = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+  providers.callback({ ok = false, status = 0, body = "" })
+  local state = h.data:snapshot()
+  assertNil(state.period_totals.today, "failed stats leave usage unavailable")
+  assertEqual(state.activity_available, false, "failed stats leave activity unavailable")
+  assertEqual(state.quotas_available, false, "failed provider list leaves quotas unavailable")
+  assertNil(state.last_fetch_at, "failed fetch keeps no success time")
+end
+
+-- 5. SSE frames distinguish heartbeats and named activity from stats snapshots,
+-- prime the last arrival once, and keep busy state bounded by busy_hold_seconds.
+do
+  local activityJson = '["antigravity","openai"]'
+  local firstStatsJson = '{"first":true}'
+  local secondStatsJson = '{"second":true}'
+  local h = newHarness({
+    now = 200,
+    config = { busy_hold_seconds = 12 },
+    decodeTable = {
+      [activityJson] = { "antigravity", "openai" },
+      [firstStatsJson] = {
+        activeRequests = {
+          { model = "claude-sonnet", provider = "antigravity", count = 1 },
+        },
+        recentRequests = {
+          { model = "claude-sonnet", provider = "antigravity",
+            timestamp = "2026-12-28T10:00:00Z", promptTokens = 10, completionTokens = 5 },
+        },
+      },
+      [secondStatsJson] = {
+        activeRequests = {},
+        recentRequests = {
+          { model = "gpt-5", provider = "openai", timestamp = "2026-12-28T10:01:00Z",
+            promptTokens = 20, completionTokens = 8, cachedTokens = 2, cost = 0.02 },
+        },
+      },
+    },
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+
+  -- Heartbeats are liveness only and do not fabricate empty activity data.
+  stream.onLine(": ping")
+  stream.onLine("")
+  local afterPing = h.data:snapshot()
+  assertEqual(afterPing.activity_available, false, "heartbeat alone does not mark activity available")
+  assertEqual(#afterPing.active_requests, 0, "heartbeat does not invent active requests")
+
+  -- Named activity frames carry provider IDs and must not be applied as stats.
+  stream.onLine("event: activity")
+  stream.onLine("data: " .. activityJson)
+  stream.onLine("")
+  local afterActivity = h.data:snapshot()
+  assertEqual(#afterActivity.active_providers, 2, "activity frame records active providers")
+  assertEqual(afterActivity.active_providers[1], "antigravity", "first active provider")
+  assertEqual(afterActivity.active_providers[2], "openai", "second active provider")
+  assertEqual(afterActivity.activity_available, false, "activity frame alone does not seed request lists")
+  assertNil(afterActivity.period_totals.today, "activity frame cannot overwrite usage totals")
+
+  -- Unknown named events and malformed data are ignored safely.
+  stream.onLine("event: custom")
+  stream.onLine("data: ignored-json")
+  stream.onLine("")
+  stream.onLine("data: ")
+  stream.onLine("")
+  assertEqual(#h.data:snapshot().recent_requests, 0, "unknown event is ignored")
+
+  -- First unnamed stats snapshot primes the stream without starting a hold timer.
+  stream.onLine("data: " .. firstStatsJson)
+  stream.onLine("")
+  local first = h.data:snapshot()
+  assertEqual(first.activity_available, true, "stats frame makes activity available")
+  assertEqual(first.last_model, "claude-sonnet", "stream recent request sets last model")
+  assertEqual(first.last_provider, "antigravity", "stream recent request sets provider")
+  assertEqual(first.last_timestamp, "2026-12-28T10:00:00Z", "stream recent request keeps timestamp")
+  assertEqual(first.busy, true, "active stream request makes busy")
+  assertEqual(first.display_model, "claude-sonnet", "active request model is displayed")
+  assertEqual(first.last_fetch_at, 200, "stream snapshot updates fetch time")
+  assertEqual(#first.recent_requests, 1, "recent request normalized from stream")
+
+  -- A later new recent request sets a hold that expires after busy_hold_seconds.
+  h.setNow(210)
+  stream.onLine("data: " .. secondStatsJson)
+  stream.onLine("")
+  local held = h.data:snapshot()
+  assertEqual(#held.active_requests, 0, "no active requests remain")
+  assertEqual(held.last_model, "gpt-5", "last model updates from stream")
+  assertEqual(held.busy, true, "new recent request holds busy state")
+  assertEqual(held.display_model, "gpt-5", "hold displays the last model")
+  h.setNow(221)
+  h.data:update()
+  assertEqual(h.data:snapshot().busy, true, "busy hold is active just before expiry")
+  h.setNow(222)
+  h.data:update()
+  local idle = h.data:snapshot()
+  assertEqual(idle.busy, false, "busy hold expires at the configured limit")
+  assertEqual(idle.display_model, "gpt-5", "last model remains after hold expires")
+
+  -- A live active request makes busy regardless of hold expiry.
+  local activeJson = '{"active":true}'
+  h.decoded[activeJson] = {
+    activeRequests = { { model = "stream-live", provider = "openai", count = 1 } },
+    recentRequests = {},
+  }
+  stream.onLine("data: " .. activeJson)
+  stream.onLine("")
+  local active = h.data:snapshot()
+  assertEqual(active.busy, true, "live active request is busy")
+  assertEqual(active.display_model, "stream-live", "live active model is displayed")
+
+  -- Closing the stream clears live activity (never falsely shown as running)
+  -- and a later update reconnects the stream.
+  stream.onClose({ ok = true, status = 200 })
+  local closed = h.data:snapshot()
+  assertEqual(closed.busy, false, "closed stream clears live busy state")
+  assertEqual(#closed.active_requests, 0, "closed stream clears active requests")
+  assertEqual(closed.last_model, "gpt-5", "last model remains after stream close")
+  h.setNow(225)
+  h.data:update()
+  assertEqual(#h.streamCalls, 2, "stream reconnects after the delay")
+  assertEqual(h.streamCalls[2].request.url, "http://localhost:20128/api/usage/stream", "reconnect URL")
+end
+
+-- 6. Once a stream snapshot is available, stale REST responses do not overwrite live activity.
+do
+  local streamJson = '{"stream":true}'
+  local restJson = '{"rest":true}'
+  local h = newHarness({
+    decodeTable = {
+      [streamJson] = {
+        activeRequests = { { model = "live-model", provider = "live-provider", count = 1 } },
+        recentRequests = { { model = "live-model", provider = "live-provider", timestamp = "2026-12-28T11:00:00Z" } },
+      },
+      [restJson] = {
+        totalRequests = 5, totalCost = 0.25, totalPromptTokens = 10,
+        totalCompletionTokens = 5, totalCachedTokens = 0,
+        activeRequests = { { model = "old-rest-model", provider = "old", count = 1 } },
+        recentRequests = { { model = "old-rest-model", provider = "old", timestamp = "2026-12-28T09:00:00Z" } },
+        byModel = {},
+      },
+    },
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stats = findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)[1].call
+  h.streamCalls[1].onLine("data: " .. streamJson)
+  h.streamCalls[1].onLine("")
+  stats.callback({ ok = true, status = 200, body = restJson })
+  local state = h.data:snapshot()
+  assertEqual(state.period_totals.today.requests, 5, "REST still provides period totals")
+  assertEqual(state.active_requests[1].model, "live-model", "REST does not overwrite stream active requests")
+  assertEqual(state.recent_requests[1].model, "live-model", "REST does not overwrite stream recent requests")
+  assertEqual(state.last_model, "live-model", "last model stays from live stream")
+end
+
+-- 7. Quotas keep active accounts in dashboard order, aggregate Antigravity
+-- families, preserve unlimited/reset metadata, and mark failed accounts unavailable.
+do
+  local providersJson = "providers-payload"
+  local h = newHarness({
+    now = 300,
+    decodeTable = {
+      [providersJson] = {
+        connections = {
+          { id = "inactive", provider = "openai", name = "Inactive", isActive = false },
+          { id = "conn-a", provider = "antigravity", name = "Antigravity Work", isActive = true },
+          { id = "conn-b", provider = "openai", name = "OpenAI Personal", isActive = true },
+          { id = "conn-d", provider = "antigravity", name = "Antigravity Backup", isActive = true },
+        },
+      },
+      ["quota-a"] = {
+        plan = "Pro",
+        quotas = {
+          gemini_session = { displayName = "Gemini (5h)", used = 40, total = 100, remainingPercentage = 60, resetAt = "2026-12-28T15:00:00Z" },
+          gemini_weekly = { displayName = "Gemini Weekly", used = 10, total = 100, remainingPercentage = 90 },
+          claude_gpt_session = { displayName = "Claude & GPT (5h)", used = 20, total = 100, remainingPercentage = 80 },
+          claude_gpt_weekly = { displayName = "Claude & GPT Weekly", used = 30, total = 100, remainingPercentage = 70 },
+          ["gemini-3-flash"] = { displayName = "Gemini Flash", used = 5, total = 100 },
+          ["image-gemini"] = { displayName = "Gemini Image", used = 2, total = 20, remainingPercentage = 90 },
+          ["claude-sonnet"] = { displayName = "Claude Sonnet", used = 1, total = 100 },
+        },
+      },
+      ["quota-b"] = {
+        plan = "Plus",
+        quotas = {
+          codex = { displayName = "Codex", used = 60, total = 100, resetAt = "2026-12-28T18:00:00Z" },
+          unlimited = { displayName = "Unlimited Pool", unlimited = true },
+        },
+      },
+      ["quota-d"] = {
+        plan = "Free",
+        quotas = {
+          gemini_session = { displayName = "Gemini (5h)", used = 5, total = 100, remainingPercentage = 95 },
+        },
+      },
+    },
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local providersCall = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+  providersCall.callback({ ok = true, status = 200, body = providersJson })
+  local quotaA = findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/conn-a" end)[1].call
+  assertTrue(quotaA ~= nil, "first active connection quota is requested")
+  assertEqual(#findHttp(h, function(request) return contains(request.url, "/api/usage/inactive") end), 0, "inactive connection is skipped")
+  quotaA.callback({ ok = true, status = 200, body = "quota-a" })
+  local quotaD = findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/conn-d" end)[1].call
+  assertTrue(quotaD ~= nil, "next active connection request is sequential")
+  quotaD.callback({ ok = true, status = 200, body = "quota-d" })
+  local quotaB = findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/conn-b" end)[1].call
+  assertTrue(quotaB ~= nil, "second provider connection is requested")
+  quotaB.callback({ ok = false, status = 0, body = "" })
+  local state = h.data:snapshot()
+  assertEqual(state.quotas_available, true, "quota snapshot is available")
+  assertEqual(state.quota_fetched_at, 300, "quota fetch time recorded")
+  assertEqual(#state.quotas, 3, "active connections retained in provider order")
+  assertEqual(state.quotas[1].id, "conn-a", "first provider keeps first connection")
+  assertEqual(state.quotas[2].id, "conn-d", "first provider keeps second connection")
+  assertEqual(state.quotas[3].id, "conn-b", "second provider follows")
+  assertEqual(state.quotas[1].name, "Antigravity Work", "connection name normalized")
+  assertEqual(state.quotas[1].plan, "Pro", "plan kept")
+  assertEqual(state.quotas[1].available, true, "successful quota marked available")
+  assertEqual(#state.quotas[1].quotas, 5, "Antigravity aggregated to summary rows")
+  local eq = state.quotas[1].quotas
+  assertEqual(eq[1].display_name, "Gemini (5h)", "Antigravity Gemini session first")
+  assertEqual(eq[1].used, 40, "quota used normalized")
+  assertEqual(eq[1].total, 100, "quota total normalized")
+  assertEqual(eq[1].remaining_percentage, 60, "quota remaining percentage kept")
+  assertEqual(eq[1].reset_at, "2026-12-28T15:00:00Z", "quota reset kept")
+  assertEqual(eq[2].display_name, "Claude & GPT (5h)", "Antigravity Claude/GPT session second")
+  assertEqual(eq[3].display_name, "Gemini Image", "image quota third")
+  assertEqual(eq[4].display_name, "Gemini Weekly", "Gemini weekly fourth")
+  assertEqual(eq[5].display_name, "Claude & GPT Weekly", "Claude/GPT weekly fifth")
+  assertEqual(state.quotas[2].quotas[1].display_name, "Gemini (5h)", "backup account summary")
+  assertEqual(state.quotas[3].available, false, "failed account quota is unavailable")
+  assertEqual(#state.quotas[3].quotas, 0, "failed account does not fabricate zero quotas")
+  assertEqual(state.period_totals.today, nil, "quota requests do not fabricate usage")
+end
+
+-- 8. Other provider quotas sort deterministically, mark unavailable responses,
+-- and quota-only refresh replaces the snapshot with bounded sequential requests.
+do
+  local providersJson = "providers-two"
+  local h = newHarness({
+    now = 400,
+    decodeTable = {
+      [providersJson] = {
+        connections = {
+          { id = "c1", provider = "openai", name = "OpenAI", isActive = true },
+        },
+      },
+      ["quota-one"] = {
+        plan = "Team",
+        quotas = {
+          zeta = { displayName = "Zeta", used = 1, total = 10, remainingPercentage = 90 },
+          alpha = { displayName = "Alpha", used = 9, total = 10, remainingPercentage = 10 },
+          unlimited = { displayName = "Unlimited", unlimited = true },
+        },
+      },
+    },
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local providers = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+  providers.callback({ ok = true, status = 200, body = providersJson })
+  local quota = findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/c1" end)[1].call
+  quota.callback({ ok = true, status = 200, body = "quota-one" })
+  local state = h.data:snapshot()
+  assertEqual(#state.quotas[1].quotas, 3, "all provider quotas retained")
+  assertEqual(state.quotas[1].quotas[1].id, "alpha", "other provider quotas sort by id")
+  assertEqual(state.quotas[1].quotas[2].id, "unlimited", "unlimited quota sorted by id")
+  assertEqual(state.quotas[1].quotas[2].unlimited, true, "unlimited flag normalized")
+  assertNil(state.quotas[1].quotas[2].used, "missing quota used stays unavailable")
+  assertNil(state.quotas[1].quotas[2].total, "missing quota total stays unavailable")
+  assertEqual(state.quotas[1].quotas[3].id, "zeta", "zeta quota last")
+
+  h.data:refreshQuotas()
+  local providersAgain = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)
+  assertEqual(#providersAgain, 2, "quota-only refresh requests provider list again")
+  providersAgain[2].call.callback({ ok = true, status = 200, body = "not-valid-json" })
+  local afterFailure = h.data:snapshot()
+  assertEqual(#afterFailure.quotas, 1, "failed refresh keeps last known quotas")
+  assertEqual(afterFailure.quotas[1].id, "c1", "kept quota snapshot remains")
+end
+
+-- 9. Unauthorized snapshots and streams notify once and stop bounded work;
+-- per-connection quota authorization failures stay local to that account.
+do
+  local providersJson = "providers-unauth"
+  local h = newHarness({
+    decodeTable = {
+      [providersJson] = {
+        connections = { { id = "c1", provider = "openai", name = "OpenAI", isActive = true } },
+      },
+    },
+  })
+  local unauthorized = {}
+  h.data:setOnUnauthorized(function(reason)
+    unauthorized[#unauthorized + 1] = reason
+  end)
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stats = findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)[1].call
+  stats.callback({ ok = true, status = 401, body = "denied" })
+  assertEqual(#unauthorized, 1, "401 stats notifies authentication loss")
+  assertTrue(contains(tostring(unauthorized[1]), "Session"), "safe session reason")
+  assertNil(h.data:snapshot().period_totals.today, "unauthorized stats stay unavailable")
+  assertEqual(h.data:refresh(), false, "stopped session cannot refresh")
+
+  local providersH = newHarness()
+  local unauthorizedProviders = {}
+  providersH.data:setOnUnauthorized(function(reason) unauthorizedProviders[#unauthorizedProviders + 1] = reason end)
+  providersH.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local providersCall = findHttp(providersH, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+  providersCall.callback({ ok = true, status = 403, body = "denied" })
+  assertEqual(#unauthorizedProviders, 1, "403 providers notifies authentication loss")
+
+  local quotaH = newHarness({
+    decodeTable = {
+      [providersJson] = {
+        connections = { { id = "c1", provider = "openai", name = "OpenAI", isActive = true } },
+      },
+    },
+  })
+  local unauthorizedQuota = {}
+  quotaH.data:setOnUnauthorized(function(reason) unauthorizedQuota[#unauthorizedQuota + 1] = reason end)
+  quotaH.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local qProviders = findHttp(quotaH, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+  qProviders.callback({ ok = true, status = 200, body = providersJson })
+  local qQuota = findHttp(quotaH, function(request) return request.url == "http://localhost:20128/api/usage/c1" end)[1].call
+  qQuota.callback({ ok = true, status = 401, body = "provider credential expired" })
+  assertEqual(#unauthorizedQuota, 0, "per-connection quota 401 is not dashboard session loss")
+  assertEqual(quotaH.data:snapshot().quotas[1].available, false, "quota account is marked unavailable")
+
+  local streamH = newHarness()
+  local unauthorizedStream = {}
+  streamH.data:setOnUnauthorized(function(reason) unauthorizedStream[#unauthorizedStream + 1] = reason end)
+  streamH.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  streamH.streamCalls[1].onClose({ ok = true, status = 401 })
+  assertEqual(#unauthorizedStream, 1, "stream 401 notifies authentication loss")
+  assertEqual(#streamH.streamCalls, 1, "stream does not immediately reconnect after auth loss")
+end
+
+-- 10. Manual refresh abandons stale work and restarts the stream; periodic
+-- update polling uses a bounded interval and ignores superseded callbacks.
+do
+  local h = newHarness({ now = 100 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local oldStats = findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)[1].call
+  local oldProviders = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+  local firstStream = h.streamCalls[1]
+  assertEqual(h.data:refresh(), true, "manual refresh accepted while connected")
+  assertTrue(firstStream.wasStopped == true, "manual refresh stops the previous stream")
+  assertEqual(#h.streamCalls, 2, "manual refresh starts a new stream")
+  local statsCalls = findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)
+  assertEqual(#statsCalls, 2, "manual refresh starts fresh usage requests")
+  local providersCalls = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)
+  assertEqual(#providersCalls, 2, "manual refresh starts fresh quota requests")
+  h.decoded["stale"] = { totalRequests = 99, totalCost = 1, totalPromptTokens = 1, totalCompletionTokens = 1, totalCachedTokens = 0 }
+  oldStats.callback({ ok = true, status = 200, body = "stale" })
+  oldProviders.callback({ ok = true, status = 200, body = "stale" })
+  assertNil(h.data:snapshot().period_totals.today, "superseded stats callback is ignored")
+  assertEqual(h.data:snapshot().quotas_available, false, "superseded quota callback is ignored")
+
+  -- Periodic poll interval is max(6, refresh_seconds * 6): 30s for the default 5s.
+  local beforePollStats = #findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)
+  h.setNow(129)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end), beforePollStats, "poll not due before interval")
+  h.setNow(130)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end), beforePollStats + 1, "poll runs at interval")
+  h.data:stop()
+  assertEqual(h.data:refresh(), false, "stopped data controller does not refresh")
+  local stoppedStream = h.streamCalls[#h.streamCalls]
+  stoppedStream.onLine("data: " .. '{"ignored":true}')
+  assertEqual(#h.data:snapshot().active_requests, 0, "stopped stream lines are ignored")
+  h.data:reset()
+  local reset = h.data:snapshot()
+  assertNil(reset.period_totals.today, "reset clears usage")
+  assertEqual(reset.quotas_available, false, "reset clears quota availability")
+end
+
+-- 11. configured refresh interval and busy hold are read from settings and bounded.
+do
+  local h = newHarness({ now = 50, config = { refresh_seconds = 2, busy_hold_seconds = 3 } })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.setNow(61)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end), 1, "short refresh interval waits at least six seconds")
+  h.setNow(62)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end), 2, "short refresh interval polls at its interval")
+
+  local h2 = newHarness({ now = 100, config = { busy_hold_seconds = 999 } })
+  local state = h2.data:snapshot()
+  assertEqual(state.busy, false, "clamped settings keep fresh state idle")
+end
+
+print("observer data tests passed")

@@ -1,0 +1,221 @@
+local function assertEqual(actual, expected, message)
+  if actual ~= expected then
+    error((message or "values differ") .. ": got " .. tostring(actual) .. ", expected " .. tostring(expected), 2)
+  end
+end
+local function assertTrue(value, message) assertEqual(value, true, message) end
+local function contains(haystack, needle)
+  return type(haystack) == "string" and type(needle) == "string" and haystack:find(needle, 1, true) ~= nil
+end
+
+package.path = "./?.lua;./?.luau;" .. package.path
+package.preload["./observer_format.luau"] = function() return dofile("observer_format.luau") end
+
+local translations = {
+  ["status.unconfigured"] = "Setup needed",
+  ["status.connecting"] = "Connecting…",
+  ["status.connected"] = "Connected",
+  ["status.connection_error"] = "Connection problem",
+  ["status.authentication_required"] = "Login needed",
+  ["status.unavailable"] = "Unavailable",
+  ["status.no_requests"] = "No requests yet",
+  ["status.working"] = "Working…",
+  ["status.request_in_flight"] = "Request in flight",
+  ["tooltip.unconfigured"] = "Configure 9Router Observer",
+  ["tooltip.connecting"] = "Connecting to 9Router…",
+  ["tooltip.connected"] = "Connected to 9Router",
+  ["tooltip.connection_error"] = "Cannot reach 9Router",
+  ["tooltip.authentication_required"] = "9Router login needed",
+  ["tooltip.details"] = "Details",
+  ["tooltip.server"] = "Server",
+  ["tooltip.storage"] = "Storage",
+  ["tooltip.open_panel"] = "Click to open 9Router Observer",
+  ["tooltip.last_model"] = "Last model",
+  ["tooltip.provider"] = "Provider",
+  ["tooltip.activity"] = "Activity",
+  ["tooltip.usage"] = "Usage today",
+  ["tooltip.quotas"] = "Quotas",
+  ["tooltip.updated"] = "Updated",
+  ["panel.title"] = "9Router Observer",
+  ["panel.unavailable"] = "Unavailable",
+  ["panel.requests_cost"] = "{requests} reqs · {cost}",
+  ["panel.active_accounts"] = "{count} active",
+  ["panel.no_active_accounts"] = "No active accounts",
+}
+
+local state = {}
+local watchCallbacks = {}
+local commands = {}
+local toggles = {}
+local opened = {}
+local config = { show_model_label = true }
+
+noctalia = {
+  tr = function(key)
+    local value = translations[key]
+    if type(value) == "string" and value ~= "" then return value end
+    return key
+  end,
+  getConfig = function(key) return config[key] end,
+  state = {
+    get = function(key) return state[key] end,
+    watch = function(key, callback)
+      if key == "9router-observer.status" then watchCallbacks[#watchCallbacks + 1] = callback end
+    end,
+    set = function(key, value)
+      state[key] = value
+      if key == "9router-observer.command" then commands[#commands + 1] = value end
+    end,
+  },
+  togglePanel = function(id) toggles[#toggles + 1] = id end,
+  openSettings = function() end,
+  runAsync = function(argv) opened[#opened + 1] = argv end,
+}
+
+local capture = {}
+barWidget = {
+  setGlyph = function(value) capture.glyph = value end,
+  setGlyphColor = function(value) capture.glyphColor = value end,
+  setText = function(value) capture.text = value end,
+  setColor = function(value) capture.color = value end,
+  setTooltip = function(value) capture.tooltip = value end,
+}
+
+dofile("widget.luau")
+
+local function apply(nextState)
+  for _, callback in ipairs(watchCallbacks) do callback(nextState) end
+  return capture
+end
+
+local function tooltipText()
+  local parts = {}
+  for _, row in ipairs(capture.tooltip or {}) do
+    parts[#parts + 1] = tostring(row[1]) .. ": " .. tostring(row[2])
+  end
+  return table.concat(parts, "\n")
+end
+
+-- 1. Connected idle shows the short last model and honest unavailable tooltip data.
+local idle = apply({
+  status = "connected",
+  base_url = "http://localhost:20128",
+  busy = false,
+  display_model = "",
+  last_model = "antigravity/claude-sonnet",
+  last_provider = "antigravity",
+  activity_available = true,
+  last_fetch_at = 1767000000,
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+  quotas = {},
+  active_requests = {},
+  recent_requests = {},
+})
+assertEqual(idle.glyph, "route", "idle glyph")
+assertEqual(idle.text, "last: claude-sonnet", "bar shows short last model")
+assertEqual(idle.color, "on_surface", "idle text color")
+local idleTip = tooltipText()
+assertTrue(contains(idleTip, "Last model: antigravity/claude-sonnet"), "tooltip keeps full model")
+assertTrue(contains(idleTip, "Provider: antigravity"), "tooltip shows provider")
+assertTrue(contains(idleTip, "Updated: "), "tooltip shows update time")
+assertTrue(contains(idleTip, "Usage today: Unavailable"), "unfetched usage says unavailable")
+assertTrue(contains(idleTip, "Quotas: Unavailable"), "unfetched quotas say unavailable")
+assertTrue(not contains(idleTip, "$0.00"), "unfetched usage never shows zero cost")
+
+-- 2. Live active request lights up the pill and prefers the active model.
+local busy = apply({
+  status = "connected",
+  base_url = "http://localhost:20128",
+  busy = true,
+  display_model = "openai/gpt-5",
+  last_model = "anthropic/claude",
+  last_provider = "openai",
+  activity_available = true,
+  show_model_label = true,
+  period_totals = {
+    today = { requests = 12, cost = 0.5, prompt_tokens = 100, completion_tokens = 40, cached_tokens = 10 },
+  },
+  quotas_available = true,
+  quotas = { { id = "a" }, { id = "b" } },
+  active_requests = { { model = "openai/gpt-5", provider = "openai_", count = 1 } },
+  recent_requests = {},
+})
+assertEqual(busy.glyph, "bolt", "busy glyph")
+assertEqual(busy.glyphColor, "primary", "busy glyph accent")
+assertEqual(busy.text, "gpt-5", "busy bar shows active model")
+assertEqual(busy.color, "primary", "busy text accent")
+local busyTip = tooltipText()
+assertTrue(contains(busyTip, "Request in flight"), "tooltip announces active request")
+assertTrue(contains(busyTip, "12 reqs · $0.500"), "tooltip shows fetched usage")
+assertTrue(contains(busyTip, "2 active"), "tooltip shows fetched quota accounts")
+
+-- 3. show_model_label=false hides bar text but keeps glyph and full tooltip.
+config.show_model_label = false
+local glyphOnly = apply({
+  status = "connected",
+  base_url = "http://localhost:20128",
+  busy = false,
+  last_model = "agent/model-x",
+  activity_available = true,
+  show_model_label = false,
+  period_totals = {},
+  quotas_available = false,
+})
+assertEqual(glyphOnly.text, "", "model label setting hides bar text")
+assertEqual(glyphOnly.glyph, "route", "glyph remains visible")
+assertTrue(contains(tooltipText(), "model-x"), "tooltip keeps model when label hidden")
+config.show_model_label = true
+
+-- 4. Never-fetched activity is unavailable, not confused with no requests.
+local unavailable = apply({
+  status = "connected",
+  base_url = "http://localhost:20128",
+  busy = false,
+  last_model = "",
+  activity_available = false,
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+})
+assertEqual(unavailable.text, "Unavailable", "never-fetched activity is unavailable")
+local noRequests = apply({
+  status = "connected",
+  base_url = "http://localhost:20128",
+  busy = false,
+  last_model = "",
+  activity_available = true,
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+})
+assertEqual(noRequests.text, "No requests yet", "fetched empty activity says no requests")
+
+-- 5. Authentication and connection states remain compact and distinct.
+local setup = apply({ status = "unconfigured", reason = "Enter a password to connect", base_url = "http://localhost:20128" })
+assertEqual(setup.text, "Setup needed", "setup state text")
+assertEqual(setup.glyph, "route", "setup glyph")
+assertTrue(contains(tooltipText(), "Enter a password to connect"), "setup reason in tooltip")
+local login = apply({ status = "authentication_required", reason = "Password rejected", base_url = "http://localhost:20128" })
+assertEqual(login.text, "Login needed", "login state text")
+assertEqual(login.glyph, "lock", "login glyph")
+assertEqual(login.glyphColor, "error", "login accent")
+local offline = apply({ status = "connection_error", reason = "Unable to reach 9Router", base_url = "http://localhost:20128" })
+assertEqual(offline.text, "Connection problem", "connection problem text")
+assertEqual(offline.glyph, "cloud-off", "connection problem glyph")
+local connecting = apply({ status = "connecting", reason = "Signing in", base_url = "http://localhost:20128" })
+assertEqual(connecting.text, "Connecting…", "connecting text")
+assertEqual(connecting.glyph, "refresh", "connecting glyph")
+
+-- 6. Monitor-derived gestures: left panel, right dashboard, middle refresh.
+apply({ status = "connected", base_url = "https://vps.example:20128", busy = false, last_model = "m" })
+onClick()
+assertEqual(toggles[1], "ianmustafa/9router-observer:panel", "left click toggles Observer panel")
+onRightClick()
+assertEqual(opened[1][1], "xdg-open", "right click opens dashboard with xdg-open")
+assertEqual(opened[1][2], "https://vps.example:20128/dashboard/usage", "dashboard URL uses configured server")
+onMiddleClick()
+assertEqual(commands[#commands].action, "refresh", "middle click triggers refresh")
+
+print("observer widget tests passed")

@@ -12,6 +12,7 @@ end
 -- an injected Noctalia host: startup remembered login fails due to transport,
 -- periodic update() retries after backoff, and the stored password is not re-saved.
 package.preload["./observer_controller.luau"] = function() return dofile("observer_controller.luau") end
+package.preload["./observer_data.luau"] = function() return dofile("observer_data.luau") end
 package.preload["./auth_client.luau"] = function() return dofile("auth_client.luau") end
 package.preload["./secret_store.luau"] = function() return dofile("secret_store.luau") end
 package.preload["./sha256.luau"] = function() return dofile("sha256.luau") end

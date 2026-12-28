@@ -1,7 +1,14 @@
 --!nonstrict
--- 9Router Observer bar widget: compact status for setup, connection and auth states.
+-- 9Router Observer bar widget: compact authentication and live activity pill,
+-- with last model and usage/quota tooltip details.
 
+local Format = require("./observer_format.luau")
 local STATUS_KEY = "9router-observer.status"
+local DEFAULT_BASE_URL = "http://localhost:20128"
+
+if type(noctalia.setUpdateInterval) == "function" then
+  noctalia.setUpdateInterval(1000)
+end
 
 local currentStatus = {
   status = "connecting",
@@ -9,17 +16,29 @@ local currentStatus = {
   base_url = "",
   auth_mode = "password",
   storage_warning = nil,
+  show_model_label = true,
 }
 
-local function tr(key)
-  local value = noctalia.tr(key)
-  if type(value) == "string" and value ~= "" then return value end
+local function tr(key, params)
+  local value = noctalia.tr(key, params)
+  if type(value) == "string" and value ~= "" then
+    if type(params) == "table" then
+      value = value:gsub("{(%w+)}", function(name)
+        local replacement = params[name]
+        if replacement == nil then return "{" .. name .. "}" end
+        return tostring(replacement)
+      end)
+    end
+    return value
+  end
   return key
 end
 
 local function statusTitle(status)
   local key = "status." .. tostring(status or "connecting")
-  return tr(key)
+  local text = tr(key)
+  if text == key then return tr("panel.unknown") end
+  return text
 end
 
 local function stateStyle(status)
@@ -38,33 +57,113 @@ end
 local function apply(status)
   if type(status) == "table" then currentStatus = status end
   local overall = tostring(currentStatus.status or "connecting")
+  local showLabel = currentStatus.show_model_label
+  if showLabel == nil then
+    showLabel = noctalia.getConfig("show_model_label") ~= false
+  end
+
   local glyph, glyphColor, textColor = stateStyle(overall)
   local text = statusTitle(overall)
+  local rawModel = ""
+  local busy = false
+
+  if overall == "connected" then
+    busy = currentStatus.busy == true
+    if type(currentStatus.display_model) == "string" and currentStatus.display_model ~= "" then
+      rawModel = currentStatus.display_model
+    elseif type(currentStatus.last_model) == "string" and currentStatus.last_model ~= "" then
+      rawModel = currentStatus.last_model
+    end
+    local shortModel = Format.short_model(rawModel)
+    if busy then
+      glyph, glyphColor, textColor = "bolt", "primary", "primary"
+      text = shortModel ~= "" and shortModel or tr("status.working")
+    else
+      glyph, glyphColor, textColor = "route", "primary", "on_surface"
+      if shortModel ~= "" then
+        text = "last: " .. shortModel
+      elseif currentStatus.activity_available == true then
+        text = tr("status.no_requests")
+      else
+        text = tr("status.unavailable")
+        textColor = "on_surface_variant"
+      end
+    end
+  end
 
   barWidget.setGlyph(glyph)
   barWidget.setGlyphColor(glyphColor)
-  barWidget.setText(text)
-  barWidget.setColor(textColor)
+  if showLabel == false then
+    barWidget.setText("")
+  else
+    barWidget.setText(text)
+    barWidget.setColor(textColor)
+  end
 
   local rows = {
-    { tr("panel.title"), text },
+    { tr("panel.title"), statusTitle(overall) },
   }
-  if currentStatus.reason and currentStatus.reason ~= "" then
-    table.insert(rows, { tr("tooltip.details"), tostring(currentStatus.reason) })
-  else
+  local function addRow(label, value)
+    if value ~= nil and value ~= "" then rows[#rows + 1] = { label, tostring(value) } end
+  end
+
+  if type(currentStatus.reason) == "string" and currentStatus.reason ~= "" then
+    addRow(tr("tooltip.details"), currentStatus.reason)
+  elseif overall ~= "connected" then
     local tooltipKey = "tooltip." .. overall
     local tooltipText = tr(tooltipKey)
-    if tooltipText ~= tooltipKey then
-      table.insert(rows, { tr("panel.title"), tooltipText })
+    if tooltipText ~= tooltipKey then addRow(tr("tooltip.details"), tooltipText) end
+  end
+
+  if overall == "connected" then
+    if busy then addRow(tr("tooltip.activity"), tr("status.request_in_flight")) end
+    if rawModel ~= "" then addRow(tr("tooltip.last_model"), rawModel) end
+    if currentStatus.last_provider and currentStatus.last_provider ~= "" then
+      addRow(tr("tooltip.provider"), currentStatus.last_provider)
+    end
+    if not busy and currentStatus.activity_available ~= true then
+      addRow(tr("tooltip.activity"), tr("panel.unavailable"))
+    end
+    if currentStatus.last_fetch_at ~= nil then
+      addRow(tr("tooltip.updated"), Format.format_clock(currentStatus.last_fetch_at))
+    end
+
+    local totals = type(currentStatus.period_totals) == "table"
+      and currentStatus.period_totals.today or nil
+    if type(totals) == "table" then
+      local requests = Format.format_count(totals.requests)
+      local cost = Format.format_cost(totals.cost)
+      if requests ~= nil and cost ~= nil then
+        addRow(tr("tooltip.usage"), tr("panel.requests_cost", {
+          requests = requests,
+          cost = cost,
+        }))
+      else
+        addRow(tr("tooltip.usage"), tr("panel.unavailable"))
+      end
+    else
+      addRow(tr("tooltip.usage"), tr("panel.unavailable"))
+    end
+
+    if currentStatus.quotas_available == true then
+      local count = type(currentStatus.quotas) == "table" and #currentStatus.quotas or 0
+      local quotaText = count > 0
+        and tr("panel.active_accounts", { count = tostring(count) })
+        or tr("panel.no_active_accounts")
+      addRow(tr("tooltip.quotas"), quotaText)
+    else
+      addRow(tr("tooltip.quotas"), tr("panel.unavailable"))
     end
   end
+
   if currentStatus.base_url and currentStatus.base_url ~= "" then
-    table.insert(rows, { tr("tooltip.server"), tostring(currentStatus.base_url) })
+    addRow(tr("tooltip.server"), currentStatus.base_url)
   end
   if currentStatus.storage_warning and currentStatus.storage_warning ~= "" then
-    table.insert(rows, { tr("tooltip.storage"), tostring(currentStatus.storage_warning) })
+    addRow(tr("tooltip.storage"), currentStatus.storage_warning)
   end
-  table.insert(rows, { "", tr("tooltip.open_panel") })
+  rows[#rows + 1] = { "", tr("tooltip.open_panel") }
+
   barWidget.setTooltip(rows)
 end
 
@@ -77,7 +176,13 @@ function onClick()
 end
 
 function onRightClick()
-  noctalia.openSettings()
+  local base = currentStatus.base_url
+  if type(base) ~= "string" or base == "" then base = DEFAULT_BASE_URL end
+  noctalia.runAsync({ "xdg-open", base .. "/dashboard/usage" })
+end
+
+function onMiddleClick()
+  noctalia.state.set("9router-observer.command", { action = "refresh" })
 end
 
 apply(noctalia.state.get(STATUS_KEY))

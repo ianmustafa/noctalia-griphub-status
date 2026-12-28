@@ -1,0 +1,456 @@
+local function assertEqual(actual, expected, message)
+  if actual ~= expected then
+    error((message or "values differ") .. ": got " .. tostring(actual) .. ", expected " .. tostring(expected), 2)
+  end
+end
+local function assertTrue(value, message) assertEqual(value, true, message) end
+
+package.path = "./?.lua;./?.luau;" .. package.path
+package.preload["./observer_format.luau"] = function() return dofile("observer_format.luau") end
+
+local translations = {
+  ["status.unconfigured"] = "Setup needed",
+  ["status.connecting"] = "Connecting…",
+  ["status.connected"] = "Connected",
+  ["status.connection_error"] = "Connection problem",
+  ["status.authentication_required"] = "Login needed",
+  ["status.unavailable"] = "Unavailable",
+  ["status.no_requests"] = "No requests yet",
+  ["status.idle"] = "Idle",
+  ["status.request_in_flight"] = "Request in flight",
+  ["status.working"] = "Working…",
+  ["panel.title"] = "9Router Observer",
+  ["panel.settings"] = "Settings",
+  ["panel.close"] = "Close",
+  ["panel.status_heading"] = "Status",
+  ["panel.server"] = "Server",
+  ["panel.auth_mode"] = "Authentication",
+  ["panel.auth_mode_password"] = "Dashboard password",
+  ["panel.auth_mode_cli_token"] = "CLI token",
+  ["panel.password_label"] = "9Router dashboard password",
+  ["panel.password_placeholder"] = "Enter dashboard password",
+  ["panel.sign_in"] = "Sign in",
+  ["panel.signing_in"] = "Signing in…",
+  ["panel.password_required"] = "Enter a password to sign in.",
+  ["panel.remember_on"] = "Remember password is enabled in Settings: the password will be saved in the system keyring.",
+  ["panel.remember_off"] = "Session-only login: the password will not be saved.",
+  ["panel.storage_warning"] = "Storage warning",
+  ["panel.cli_token_note"] = "Reads local CLI secrets.",
+  ["panel.cli_token_path"] = "CLI secrets folder",
+  ["panel.retry"] = "Retry",
+  ["panel.open_settings"] = "Open settings",
+  ["panel.connected_message"] = "Connected to 9Router.",
+  ["panel.unknown"] = "State unavailable",
+  ["panel.unavailable"] = "Unavailable",
+  ["panel.usage_unavailable"] = "Usage data unavailable.",
+  ["panel.activity_unavailable"] = "Activity data unavailable.",
+  ["panel.models_usage"] = "Model usage",
+  ["panel.no_models_period"] = "No model usage recorded in this period.",
+  ["panel.overview"] = "Overview",
+  ["panel.est_cost"] = "Est. Cost",
+  ["panel.est_cost_sub"] = "Estimated, not actual billing",
+  ["panel.total_requests"] = "Total Requests",
+  ["panel.total_input_tokens"] = "Total Input Tokens",
+  ["panel.cached_tokens_label"] = "Cached Tokens",
+  ["panel.output_tokens"] = "Output Tokens",
+  ["panel.active_now"] = "ACTIVE NOW",
+  ["panel.recent_requests"] = "RECENT REQUESTS",
+  ["panel.recent_count"] = "{count} recent",
+  ["panel.no_recent"] = "No requests recorded yet. Send a prompt through 9Router and it will appear here.",
+  ["panel.quota_tracker"] = "PROVIDER QUOTAS",
+  ["panel.all_providers"] = "All providers",
+  ["panel.filter_provider"] = "Filter",
+  ["panel.quotas_unavailable"] = "Quota data unavailable.",
+  ["panel.quota_account_unavailable"] = "Quota unavailable for this account.",
+  ["panel.no_quotas"] = "No quota data reported for active accounts.",
+  ["panel.quota_used"] = "{used} / {total} used",
+  ["panel.unlimited"] = "Unlimited",
+  ["panel.open_dashboard"] = "Open dashboard",
+  ["panel.refresh"] = "Refresh",
+  ["panel.logout"] = "Log out",
+  ["panel.updated_at"] = "Updated {time} · {url}",
+  ["panel.requests_cost"] = "{requests} reqs · {cost}",
+  ["panel.active_accounts"] = "{count} active",
+  ["panel.no_active_accounts"] = "No active accounts",
+  ["tab.activity"] = "Activity",
+  ["tab.models"] = "Models",
+  ["tab.quotas"] = "Quota Tracker",
+  ["period.today"] = "Today",
+  ["period.24h"] = "24h",
+  ["period.7d"] = "7d",
+  ["period.30d"] = "30d",
+  ["period.60d"] = "60d",
+  ["time.just_now"] = "just now",
+  ["time.seconds_ago"] = "{count}s ago",
+  ["time.minutes_ago"] = "{count}m ago",
+  ["time.hours_ago"] = "{count}h ago",
+  ["time.days_ago"] = "{count}d ago",
+}
+
+local stateValues = {}
+local commandSets = {}
+local activeTabSets = {}
+local runCalls = {}
+local closed = false
+local openedSettings = false
+local rendered = nil
+local config = { show_model_label = true, cli_token_path = "~/.9router" }
+local watchStatus, watchTab
+
+local function makeNode(kind, options, children)
+  return { type = kind, opts = options or {}, children = children }
+end
+
+ui = {
+  row = function(options, children) return makeNode("row", options, children) end,
+  column = function(options, children) return makeNode("column", options, children) end,
+  label = function(options) return makeNode("label", options) end,
+  glyph = function(options) return makeNode("glyph", options) end,
+  button = function(options) return makeNode("button", options) end,
+  input = function(options) return makeNode("input", options) end,
+  separator = function(options) return makeNode("separator", options) end,
+  scroll = function(options, children) return makeNode("scroll", options, children) end,
+  select = function(options) return makeNode("select", options) end,
+}
+
+panel = {
+  render = function(tree) rendered = tree end,
+  close = function() closed = true end,
+}
+
+noctalia = {
+  tr = function(key) return translations[key] or key end,
+  getConfig = function(key) return config[key] end,
+  state = {
+    get = function(key) return stateValues[key] end,
+    set = function(key, value)
+      stateValues[key] = value
+      if key == "9router-observer.command" then
+        commandSets[#commandSets + 1] = value
+      elseif key == "9router-observer.active_tab" then
+        activeTabSets[#activeTabSets + 1] = value
+      end
+    end,
+    watch = function(key, callback)
+      if key == "9router-observer.status" then watchStatus = callback
+      elseif key == "9router-observer.active_tab" then watchTab = callback end
+    end,
+  },
+  openSettings = function() openedSettings = true end,
+  runAsync = function(argv) runCalls[#runCalls + 1] = argv end,
+}
+
+dofile("panel.luau")
+
+local function walk(node, out)
+  if type(node) ~= "table" then return out end
+  out = out or {}
+  out[#out + 1] = node
+  if type(node.children) == "table" then
+    for _, child in ipairs(node.children) do walk(child, out) end
+  end
+  return out
+end
+
+local function renderStatus(nextStatus)
+  stateValues["9router-observer.status"] = nextStatus
+  if watchStatus then watchStatus(nextStatus) end
+  return rendered
+end
+
+local function allText(tree)
+  local parts = {}
+  for _, node in ipairs(walk(tree, {})) do
+    local opts = node.opts or {}
+    if type(opts.text) == "string" then parts[#parts + 1] = opts.text end
+    if type(opts.tooltip) == "string" then parts[#parts + 1] = opts.tooltip end
+  end
+  return table.concat(parts, "\n")
+end
+
+local function findNode(tree, predicate)
+  for _, node in ipairs(walk(tree, {})) do
+    if predicate(node) then return node end
+  end
+  return nil
+end
+
+local function findButton(tree, text)
+  return findNode(tree, function(node)
+    return node.type == "button" and node.opts and node.opts.text == text
+  end)
+end
+
+local function findButtonByGlyph(tree, glyph)
+  return findNode(tree, function(node)
+    return node.type == "button" and node.opts and node.opts.glyph == glyph
+  end)
+end
+
+local function click(node)
+  assertTrue(node ~= nil, "expected clickable node")
+  local handler = node.opts.onClick
+  if type(handler) == "function" then
+    handler()
+  elseif type(handler) == "string" then
+    assertTrue(type(_G[handler]) == "function", "named handler " .. handler .. " exists")
+    _G[handler]()
+  end
+end
+
+local function resetOutputs()
+  commandSets = {}
+  activeTabSets = {}
+  runCalls = {}
+end
+
+-- 1. Auth setup states keep the fresh setup form and never show fabricated data.
+onOpen({})
+local initialText = allText(rendered)
+assertTrue(initialText:find("9Router Observer", 1, true) ~= nil, "panel title")
+assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) ~= nil, "password input shown for setup")
+assertEqual(findButton(rendered, "Activity"), nil, "tabs are not shown before connection")
+
+stateValues["9router-observer.status"] = {
+  status = "unconfigured", reason = "Enter a password to connect",
+  base_url = "http://localhost:20128", auth_mode = "password",
+  remember_password = false, activity_available = false,
+  period_totals = {}, models_usage = {}, quotas = {}, quotas_available = false,
+}
+onOpen({})
+onPasswordChange("panel-password-secret")
+onLogin()
+assertEqual(commandSets[#commandSets].action, "login", "login command sent")
+assertEqual(commandSets[#commandSets].password, "panel-password-secret", "password passed in command")
+assertTrue(not allText(rendered):find("panel-password-secret", 1, true), "password not rendered")
+
+resetOutputs()
+stateValues["9router-observer.status"] = {
+  status = "connection_error", reason = "Unable to reach 9Router",
+  base_url = "http://localhost:20128", auth_mode = "password",
+  remember_password = false, activity_available = false,
+  period_totals = {}, models_usage = {}, quotas = {}, quotas_available = false,
+}
+renderStatus(stateValues["9router-observer.status"])
+assertTrue(allText(rendered):find("Unable to reach 9Router", 1, true) ~= nil, "connection failure reason shown")
+click(findButton(rendered, "Retry"))
+assertEqual(commandSets[1].action, "retry", "retry command sent")
+
+-- 2. Connected without data shows tabs and explicit unavailable states, not zeros.
+resetOutputs()
+local unavailableState = {
+  status = "connected", base_url = "http://localhost:20128",
+  auth_mode = "password", remember_password = false, show_model_label = true,
+  busy = false, display_model = "", last_model = "", last_provider = "",
+  active_requests = {}, recent_requests = {}, activity_available = false,
+  period_totals = {}, models_usage = {}, quotas = {}, quotas_available = false,
+  quota_fetched_at = nil, last_fetch_at = nil,
+}
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(unavailableState)
+local connectedText = allText(rendered)
+assertTrue(connectedText:find("Activity", 1, true) ~= nil, "activity tab shown")
+assertTrue(connectedText:find("Models", 1, true) ~= nil, "models tab shown")
+assertTrue(connectedText:find("Quota Tracker", 1, true) ~= nil, "quotas tab shown")
+assertTrue(connectedText:find("Unavailable", 1, true) ~= nil, "unavailable data labelled")
+assertTrue(connectedText:find("$0.00", 1, true) == nil, "never-fetched cost not shown as zero")
+assertTrue(connectedText:find("0 reqs", 1, true) == nil, "never-fetched requests not shown as zero")
+assertTrue(connectedText:find("No requests yet", 1, true) == nil, "unavailable activity not shown as no requests")
+
+click(findButton(rendered, "Models"))
+assertEqual(activeTabSets[#activeTabSets], "models", "models tab writes active tab state")
+local modelsUnavailable = allText(rendered)
+assertTrue(modelsUnavailable:find("Usage data unavailable.", 1, true) ~= nil, "models unavailable state")
+assertTrue(modelsUnavailable:find("$0.00", 1, true) == nil, "unfetched models show no cost zero")
+
+click(findButton(rendered, "Quota Tracker"))
+assertEqual(activeTabSets[#activeTabSets], "quotas", "quotas tab writes active tab state")
+local quotasUnavailable = allText(rendered)
+assertTrue(quotasUnavailable:find("Quota data unavailable.", 1, true) ~= nil, "quotas unavailable state")
+assertTrue(quotasUnavailable:find("No quota data reported", 1, true) == nil, "unfetched quotas not shown as no quotas")
+
+-- 3. Activity view renders live activity, period usage, recent requests and actions.
+resetOutputs()
+local recentIso = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() - 130)
+local fullState = {
+  status = "connected", base_url = "https://vps.example:20128",
+  auth_mode = "password", remember_password = false, show_model_label = true,
+  busy = true, display_model = "antigravity/claude-sonnet",
+  last_model = "antigravity/claude-sonnet", last_provider = "antigravity",
+  last_timestamp = recentIso, last_fetch_at = os.time(),
+  activity_available = true,
+  active_requests = {
+    { model = "claude-sonnet", provider = "antigravity", account = "work", count = 2 },
+  },
+  recent_requests = {
+    { model = "claude-sonnet", provider = "antigravity", timestamp = recentIso,
+      status = "ok", prompt_tokens = 1500, completion_tokens = 500, cached_tokens = 100, cost = 0.02 },
+    { model = "gpt-5", provider = "openai", timestamp = recentIso,
+      status = "error", prompt_tokens = 20, completion_tokens = 5, cached_tokens = 0, cost = 0 },
+  },
+  period_totals = {
+    today = { requests = 12, cost = 0.5, prompt_tokens = 1500, completion_tokens = 500, cached_tokens = 100 },
+    ["24h"] = { requests = 99, cost = 1.25, prompt_tokens = 2000, completion_tokens = 600, cached_tokens = 10 },
+  },
+  models_usage = {},
+  quotas = {},
+  quotas_available = false,
+  quota_fetched_at = nil,
+}
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(fullState)
+if findButton(rendered, "Activity") then click(findButton(rendered, "Activity")) end
+local activityText = allText(rendered)
+assertTrue(activityText:find("Request in flight", 1, true) ~= nil, "hero shows live activity")
+assertTrue(activityText:find("antigravity/claude-sonnet", 1, true) ~= nil, "hero shows model")
+assertTrue(activityText:find("12", 1, true) ~= nil, "today requests displayed")
+assertTrue(activityText:find("~$0.500", 1, true) ~= nil, "today estimated cost displayed")
+assertTrue(activityText:find("1,500", 1, true) ~= nil, "prompt tokens displayed")
+assertTrue(activityText:find("ACTIVE NOW", 1, true) ~= nil, "active heading displayed")
+assertTrue(activityText:find("work", 1, true) ~= nil, "active account displayed")
+assertTrue(activityText:find("×2", 1, true) ~= nil, "active request count displayed")
+assertTrue(activityText:find("1.5k in", 1, true) ~= nil, "recent input tokens displayed")
+assertTrue(activityText:find("500 out", 1, true) ~= nil, "recent output tokens displayed")
+assertTrue(activityText:find("100 cached", 1, true) ~= nil, "recent cached tokens displayed")
+assertTrue(activityText:find("$0.020", 1, true) ~= nil, "recent cost displayed")
+assertTrue(activityText:find("2m ago", 1, true) ~= nil, "recent age displayed")
+assertTrue(activityText:find("https://vps.example:20128", 1, true) ~= nil, "updated line includes server")
+
+local period24h = findButton(rendered, "24h")
+assertTrue(period24h ~= nil, "24h period button present")
+click(period24h)
+assertTrue(allText(rendered):find("99", 1, true) ~= nil, "selecting 24h updates overview")
+click(findButton(rendered, "Today"))
+assertTrue(allText(rendered):find("12", 1, true) ~= nil, "selecting today restores overview")
+
+click(findButtonByGlyph(rendered, "refresh"))
+assertEqual(commandSets[#commandSets].action, "refresh", "refresh button sends refresh command")
+click(findButtonByGlyph(rendered, "x"))
+assertTrue(closed == true, "close button closes panel")
+
+-- Footer actions on activity view.
+local openDashboardButton = findButton(rendered, "Open dashboard")
+assertTrue(openDashboardButton ~= nil, "open dashboard button present")
+click(openDashboardButton)
+assertEqual(runCalls[#runCalls][1], "xdg-open", "open dashboard uses xdg-open")
+assertEqual(runCalls[#runCalls][2], "https://vps.example:20128/dashboard/usage", "open dashboard URL")
+local logoutButton = findButton(rendered, "Log out")
+assertTrue(logoutButton ~= nil, "logout button present on activity")
+click(logoutButton)
+assertEqual(commandSets[#commandSets].action, "logout", "logout button sends logout command")
+
+-- 4. Models tab renders model breakdown and switches periods, distinguishing unavailable.
+resetOutputs()
+fullState.models_usage = {
+  today = {
+    { model = "claude-sonnet", provider = "antigravity", requests = 10, prompt_tokens = 1500,
+      completion_tokens = 500, cached_tokens = 100, cost = 0.42, last_used = recentIso },
+    { model = "gpt-5", provider = "openai", requests = 2, prompt_tokens = 20,
+      completion_tokens = 5, cached_tokens = 0, cost = 0.01, last_used = recentIso },
+  },
+  ["24h"] = {
+    { model = "gpt-5", provider = "openai", requests = 5, prompt_tokens = 100,
+      completion_tokens = 50, cached_tokens = 0, cost = 0.3, last_used = recentIso },
+  },
+  ["7d"] = {},
+  ["30d"] = { { model = "zero-period-model", provider = "openai", requests = 1, prompt_tokens = 0,
+    completion_tokens = 0, cached_tokens = 0, cost = 0, last_used = recentIso } },
+}
+fullState.period_totals["7d"] = { requests = 0, cost = 0, prompt_tokens = 0, completion_tokens = 0, cached_tokens = 0 }
+click(findButton(rendered, "Models"))
+local modelsText = allText(rendered)
+assertTrue(modelsText:find("Model usage", 1, true) ~= nil, "models heading")
+assertTrue(modelsText:find("claude-sonnet", 1, true) ~= nil, "model name shown")
+assertTrue(modelsText:find("antigravity", 1, true) ~= nil, "model provider shown")
+assertTrue(modelsText:find("10 reqs", 1, true) ~= nil, "model request count shown")
+assertTrue(modelsText:find("$0.420", 1, true) ~= nil, "model cost shown")
+click(findButton(rendered, "24h"))
+local models24Text = allText(rendered)
+assertTrue(models24Text:find("gpt-5", 1, true) ~= nil, "period switch shows 24h models")
+assertTrue(models24Text:find("5 reqs", 1, true) ~= nil, "24h model requests shown")
+assertTrue(models24Text:find("claude-sonnet", 1, true) == nil, "today models not shown in 24h")
+click(findButton(rendered, "7d"))
+assertTrue(allText(rendered):find("No model usage recorded in this period.", 1, true) ~= nil, "fetched empty period says no models")
+click(findButton(rendered, "60d"))
+assertTrue(allText(rendered):find("Usage data unavailable.", 1, true) ~= nil, "unfetched model period stays unavailable")
+assertTrue(allText(rendered):find("$0.00", 1, true) == nil, "unfetched model period shows no zero cost")
+
+-- 5. Quotas tab renders active accounts, aggregation, filter and unavailable account.
+resetOutputs()
+fullState.quotas_available = true
+fullState.quotas = {
+  { id = "a1", provider = "antigravity", name = "Antigravity Work", plan = "Pro", available = true,
+    quotas = {
+      { id = "gemini_session", display_name = "Gemini (5h)", used = 40, total = 100,
+        remaining_percentage = 60, reset_at = "", unlimited = false },
+      { id = "claude_gpt_session", display_name = "Claude & GPT (5h)", used = 90, total = 100,
+        remaining_percentage = 10, reset_at = "", unlimited = false },
+      { id = "unlimited", display_name = "Unlimited Pool", used = 0, total = 1000,
+        remaining_percentage = 100, reset_at = "", unlimited = true },
+    } },
+  { id = "b1", provider = "openai", name = "OpenAI Personal", plan = "", available = false, quotas = {} },
+  { id = "d1", provider = "antigravity", name = "Antigravity Backup", plan = "Free", available = true,
+    quotas = { { id = "gemini_session", display_name = "Gemini (5h)", used = 5, total = 100,
+      remaining_percentage = 95, reset_at = "", unlimited = false } } },
+  { id = "e1", provider = "openai", name = "OpenAI Empty", plan = "Team", available = true, quotas = {} },
+}
+click(findButton(rendered, "Quota Tracker"))
+local quotaText = allText(rendered)
+assertTrue(quotaText:find("PROVIDER QUOTAS", 1, true) ~= nil, "quota heading")
+assertTrue(quotaText:find("Antigravity Work", 1, true) ~= nil, "quota account name")
+assertTrue(quotaText:find("PRO", 1, true) ~= nil, "quota plan uppercase")
+assertTrue(quotaText:find("Gemini (5h)", 1, true) ~= nil, "quota display name")
+assertTrue(quotaText:find("60%", 1, true) ~= nil, "quota remaining percentage")
+assertTrue(quotaText:find("40 / 100 used", 1, true) ~= nil, "quota used/total detail")
+assertTrue(quotaText:find("Unlimited", 1, true) ~= nil, "unlimited quota labelled")
+assertTrue(quotaText:find("Quota unavailable for this account.", 1, true) ~= nil, "failed account unavailable")
+assertTrue(quotaText:find("No quota data reported for active accounts.", 1, true) ~= nil, "empty successful account message")
+
+-- Filter dropdown only appears when multiple providers exist.
+local selectNode = findNode(rendered, function(node) return node.type == "select" end)
+assertTrue(selectNode ~= nil, "provider filter shown")
+assertEqual(selectNode.opts.options[1], "All providers", "filter includes all option")
+assertEqual(selectNode.opts.options[2], "Antigravity", "filter includes provider label")
+assertEqual(selectNode.opts.options[3], "Openai", "filter includes second provider")
+selectNode.opts.onChange(1)
+local filteredText = allText(rendered)
+assertTrue(filteredText:find("Antigravity Work", 1, true) ~= nil, "filtered shows selected provider")
+assertTrue(filteredText:find("Antigravity Backup", 1, true) ~= nil, "filtered keeps provider accounts")
+assertTrue(filteredText:find("OpenAI Personal", 1, true) == nil, "filtered hides other provider")
+assertTrue(allText(rendered):find("Quota unavailable for this account.", 1, true) == nil, "filtered hides other provider failure")
+-- Reset filter to all.
+selectNode = findNode(rendered, function(node) return node.type == "select" end)
+selectNode.opts.onChange(0)
+assertTrue(allText(rendered):find("OpenAI Personal", 1, true) ~= nil, "all providers filter restored")
+
+-- Quota refresh control targets quota-only refresh even on quota tab.
+resetOutputs()
+local quotaRefresh = findButton(rendered, "Refresh")
+assertTrue(quotaRefresh ~= nil, "quota view has refresh button")
+click(quotaRefresh)
+assertEqual(commandSets[#commandSets].action, "refresh_quotas", "quota refresh sends quota-only command")
+
+-- 6. IPC navigation and actions mirror Monitor controls.
+resetOutputs()
+onIpc("set-tab", "models")
+assertTrue(allText(rendered):find("Model usage", 1, true) ~= nil, "IPC set-tab models")
+onIpc("next-tab", nil)
+assertTrue(allText(rendered):find("PROVIDER QUOTAS", 1, true) ~= nil, "IPC next-tab quotas")
+onIpc("prev-tab", nil)
+assertTrue(allText(rendered):find("Model usage", 1, true) ~= nil, "IPC prev-tab models")
+onIpc("activity", nil)
+assertTrue(allText(rendered):find("Request in flight", 1, true) ~= nil, "IPC direct activity tab")
+onIpc("refresh", nil)
+assertEqual(commandSets[#commandSets].action, "refresh", "IPC refresh action")
+onIpc("open-dashboard", nil)
+assertEqual(runCalls[#runCalls][2], "https://vps.example:20128/dashboard/usage", "IPC open-dashboard action")
+onIpc("logout", nil)
+assertEqual(commandSets[#commandSets].action, "logout", "IPC logout action")
+
+-- Saved active tab is restored when the panel opens.
+resetOutputs()
+stateValues["9router-observer.active_tab"] = "quotas"
+onOpen({})
+assertTrue(allText(rendered):find("PROVIDER QUOTAS", 1, true) ~= nil, "saved active tab restored on open")
+
+print("observer panel tests passed")
