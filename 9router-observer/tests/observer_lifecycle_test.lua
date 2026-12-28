@@ -595,7 +595,7 @@ do
   assertEqual(initialStream.stopped, true, "silent initial stream stopped before replacement")
 end
 
--- 4c. A retry delay escalated by earlier failures does not stack with the 50 s
+-- 4c. A retry delay escalated by earlier failures does not stack with the 35 s
 -- start deadline of a silently accepted replacement stream across reachability,
 -- while the replacement still waits a paced delay after the start timeout.
 do
@@ -640,14 +640,14 @@ do
   assertTrue(freshAt - reachableAt <= 60,
     "escalated retry delay plus start timeout stays within one minute, recovered at "
       .. tostring(freshAt))
-  assertTrue(replacementAt ~= nil and replacementAt - reachableAt >= 52,
-    "silent stream replacement keeps a paced post-timeout delay")
+  assertTrue(replacementAt ~= nil and replacementAt - reachableAt >= 37,
+    "silent stream replacement keeps a paced start deadline plus initial retry")
   assertEqual(silent.stopped, true, "escalated silent stream stopped before replacement")
 end
 
 -- 4d. Worst bounded request path: a request that stalls across reachability at
--- the capped retry delay is replaced by the 35 s watchdog and retried 20 s
--- later, still reaching fresh status within one minute.
+-- the capped retry delay is replaced by the 35 s watchdog on the next 1 s tick
+-- and retried 20 s later, still reaching fresh status within one minute.
 do
   local h = newHarness({ now = 9000 })
   h.controller:start()
@@ -695,7 +695,7 @@ do
   local stalledRequest = h.pendingStats("today")
   assertTrue(stalledRequest ~= nil, "capped-delay retry starts at 9050")
   local stalledAt = 9050
-  local reachableAt = 9051
+  local reachableAt = stalledAt
   local freshAt = nil
   for at = reachableAt, reachableAt + 60 do
     h.setNow(at)
@@ -724,7 +724,73 @@ do
   end
   assertTrue(freshAt ~= nil, "stalled request recovers fresh status")
   assertTrue(freshAt - reachableAt <= 60,
-    "worst bounded watchdog plus capped backoff stays within one minute")
+    "worst bounded watchdog plus tick plus capped backoff stays within one minute")
+end
+
+-- 4e. Connectivity returning immediately after the capped stream retry is
+-- scheduled must still honor the paced wait, and the silent replacement stream's
+-- start deadline plus retry must fit the combined one-minute budget including
+-- the one-second update tick.
+do
+  local h = newHarness({ now = 9500, config = { refresh_seconds = 120 } })
+  h.controller:start()
+  h.processOnline()
+  assertTrue(h.isFresh(), "baseline fresh before capped retry across reachability")
+
+  local failureAt = 9530
+  for _, at in ipairs({ 9500, 9502, 9506, 9514, failureAt }) do
+    h.setNow(at)
+    h.controller:update()
+    local stream = h.latestStream()
+    assertTrue(stream ~= nil, "stream active before failure at " .. tostring(at))
+    stream.close({ ok = false, status = 0 })
+  end
+  assertEqual(#h.streamCalls, 5, "escalated failures reached capped retry chain")
+
+  local retryDueAt = failureAt + 20
+  -- Connectivity returns immediately after the failure callback scheduled the
+  -- capped retry; the next tick must still honor the full paced wait.
+  local reachableAt = failureAt
+  h.setNow(reachableAt)
+  h.controller:update()
+  assertEqual(#h.streamCalls, 5, "reachability just after capped schedule keeps paced wait")
+  assertNil(h.latestStream(), "no stream starts before capped retry deadline")
+
+  local silent = nil
+  local startedAt = nil
+  local replacementAt = nil
+  local freshAt = nil
+  for at = reachableAt + 1, reachableAt + 60 do
+    h.setNow(at)
+    h.controller:update()
+    local stream = h.latestStream()
+    if silent == nil then
+      if at < retryDueAt then
+        assertNil(stream, "capped retry stays paced before " .. tostring(retryDueAt))
+      elseif stream ~= nil then
+        silent = stream
+        startedAt = at
+      end
+    elseif stream ~= nil and stream ~= silent then
+      replacementAt = replacementAt or at
+      h.sendSnapshot(stream)
+    end
+    local state = h.controller:getState()
+    if state.activity_freshness == "fresh"
+      and (state.activity_updated_at or 0) >= reachableAt then
+      freshAt = at
+      break
+    end
+  end
+  assertEqual(startedAt, retryDueAt, "capped retry starts on its scheduled deadline")
+  assertTrue(silent ~= nil, "silent stream accepted at capped retry deadline")
+  assertTrue(freshAt ~= nil, "silent stream after capped retry recovers within one minute")
+  assertTrue(freshAt - reachableAt <= 60,
+    "capped backoff plus silent start deadline plus retry stays within one minute, recovered at "
+      .. tostring(freshAt))
+  assertTrue(replacementAt ~= nil and replacementAt - startedAt >= 37,
+    "silent stream replacement keeps the paced start deadline and retry")
+  assertEqual(silent.stopped, true, "silent stream after capped retry stopped before replacement")
 end
 
 -- 5. Repeated manual refreshes bound real authentication operations, not just

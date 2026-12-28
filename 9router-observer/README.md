@@ -135,17 +135,19 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   liveness clock. An idle stream that only receives heartbeats stays connected
   and is never treated as failed just because no request activity occurred.
 - **Silent streams are replaced.** A stream that receives no line for 50 s
-  after its last line (allowing one missed 25 s heartbeat plus slack) or 50 s
+  after its last line (allowing one missed 25 s heartbeat plus slack) or 35 s
   before its first line is stopped and replaced with bounded reconnect backoff
   (2 s, doubling to 20 s, reset by a received line). A stream that never
   delivers its first line resets a previously escalated backoff before the
-  reconnect delay, so its 50 s start deadline plus the initial 2 s retry stays
-  inside the one-minute target instead of stacking a 20 s backoff on top. A
-  slow server or lifecycle can still delay the first line, but the deadline
-  itself no longer exceeds the one-minute target. This is also the conservative
-  fallback when a server or proxy provides no usable heartbeat evidence. If
-  stream support is unavailable, Observer reports reconnecting and keeps using
-  periodic REST polls.
+  reconnect delay. Even when a capped 20 s reconnect wait was scheduled just
+  before connectivity returned, the 35 s start deadline plus one 1 s update
+  tick plus the initial 2 s retry stays within one minute (20 + 35 + 1 + 2 =
+  58 s). The 35 s deadline still leaves 10 s beyond the 25 s heartbeat interval
+  for a first line. A slow server or lifecycle can still delay the first line,
+  but the combined deadline no longer exceeds the one-minute target. This is
+  also the conservative fallback when a server or proxy provides no usable
+  heartbeat evidence. If stream support is unavailable, Observer reports
+  reconnecting and keeps using periodic REST polls.
 - **Requests have watchdogs and real concurrency bounds.** Usage and quota HTTP
   requests are abandoned logically after 35 s without a callback and retried
   with the same 2–20 s paced backoff. Per-cycle work is sequential (five usage
@@ -193,17 +195,20 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
 
 - Auth and logical request retry waits cap at 20 s; login `curl` is bounded at
   15 s (20 s subprocess timeout) and the plugin cycle watchdog is 35 s, so the
-  bounded callback-loss path is 35 + 20 = 55 s, under one minute. Normal
-  reachable responses finish much sooner. This assumes the host eventually
-  delivers a callback (the reviewed native client's 30 s transport timeout
-  normally does); a host that never completes or calls back an HTTP request
-  cannot be cancelled or timed out by the plugin and will block queued HTTP work
-  once the six physical slots are occupied.
+  bounded callback-loss path including one 1 s update tick is 35 + 1 + 20 =
+  56 s, under one minute. Normal reachable responses finish much sooner. This
+  assumes the host eventually delivers a callback (the reviewed native client's
+  30 s transport timeout normally does); a host that never completes or calls
+  back an HTTP request cannot be cancelled or timed out by the plugin and will
+  block queued HTTP work once the six physical slots are occupied.
 - Silent-stream liveness is 50 s plus the initial 2 s reconnect delay = 52 s
-  from the last line. Reconnect waits cap at 20 s after repeated failures.
-- The stream-start deadline is also 50 s, so an accepted connection that never
-  sends its initial line is replaced after the 50 s deadline plus the 2 s
-  initial reconnect delay, inside the one-minute target. A slow server,
+  from the last line, or at most 53 s including the 1 s update tick. Reconnect
+  waits cap at 20 s after repeated failures, and 25 s heartbeats keep idle
+  streams alive.
+- The stream-start deadline is 35 s, still above the 25 s heartbeat interval
+  with 10 s slack. It works with a capped 20 s reconnect wait, the 1 s update
+  tick and the initial 2 s retry to keep the worst-case combined budget at
+  20 + 35 + 1 + 2 = 58 s, inside the one-minute target. A slow server,
   buffering reverse proxy or rate limiting can still prevent any line from
   arriving on every attempt; configure `proxy_buffering off` and treat that as
   an external limitation rather than weakening the deadlines or claiming a
@@ -211,9 +216,11 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   tracked separately and has not been performed in this offline environment.
 - Automated controlled-clock checks assert fresh status within 60 s of
   reachability for delayed boot connectivity, sustained outage retry, silent
-  stream replacement and a silent initial stream start, and cover wake recovery
-  with `onResume()` and with no resume callback at all. They also assert the
-  physical HTTP concurrency cap while watchdogs and repeated refreshes run.
+  stream replacement, a silent initial stream start and a silent stream after
+  a capped reconnect wait scheduled just before reachability, and cover wake
+  recovery with `onResume()` and with no resume callback at all. They account
+  for the 1 s update tick in the watchdog and deadline budgets and also assert
+  the physical HTTP concurrency cap while watchdogs and repeated refreshes run.
 
 ## Authentication modes
 
@@ -350,7 +357,8 @@ and checked-in fixtures. Recovery and lifecycle tests cover idle heartbeats,
 silent stream stalls, request watchdogs, late/superseded responses, partial
 usage and quota failures, paced retry backoff, supported stream frames,
 delayed boot connectivity, onResume-driven checks, wall-clock no-resume wake
-fallback, wakes and network interruptions against the one-minute fresh-status
-target, and repeated refreshes with bounded real HTTP/auth concurrency. External
-commands declared in `plugin.toml` are `curl`, `secret-tool` and `xdg-open`;
-`secret-tool` is optional at runtime.
+fallback, wakes, network interruptions and capped-backoff recovery across
+reachability against the one-minute fresh-status target including update-tick
+granularity, and repeated refreshes with bounded real HTTP/auth concurrency.
+External commands declared in `plugin.toml` are `curl`, `secret-tool` and
+`xdg-open`; `secret-tool` is optional at runtime.

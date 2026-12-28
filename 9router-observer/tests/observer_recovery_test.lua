@@ -642,11 +642,11 @@ do
   assertEqual(#h.streamCalls, 1, "initial stream active")
   assertEqual(h.streamCalls[1].stopped, false, "initial stream not stopped")
 
-  h.setNow(8050)
+  h.setNow(8035)
   h.data:update()
   assertEqual(#h.streamCalls, 1, "stream start deadline is inclusive")
   assertEqual(h.streamCalls[1].stopped, false, "stream at start deadline still active")
-  h.setNow(8051)
+  h.setNow(8036)
   h.data:update()
   assertEqual(h.streamCalls[1].stopped, true, "silent stream stopped within one-minute target")
   local silent = h.data:snapshot()
@@ -654,7 +654,7 @@ do
   assertTrue(silent.activity_reason ~= nil and silent.activity_reason ~= "", "stream fallback reason recorded")
   assertEqual(silent.reconnecting, true, "silent stream reports reconnecting")
 
-  h.setNow(8053)
+  h.setNow(8038)
   h.data:update()
   assertEqual(#h.streamCalls, 2, "silent stream replaced after initial backoff")
   sendStreamFrame(h.streamCalls[2], "stream-start-recovered")
@@ -664,17 +664,17 @@ do
   assertTrue(recoveredAt ~= nil and recoveredAt - 8000 <= 60,
     "initial silent stream recovers fresh within one minute, got " .. tostring(recoveredAt))
   h.streamCalls[2].onClose({ ok = true, status = 200 })
-  h.setNow(8054)
+  h.setNow(8039)
   h.data:update()
   assertEqual(#h.streamCalls, 2, "second consecutive failure waits backoff")
-  h.setNow(8055)
+  h.setNow(8040)
   h.data:update()
   assertEqual(#h.streamCalls, 3, "second consecutive failure backs off to 4s")
   h.streamCalls[3].onClose({ ok = true, status = 200 })
-  h.setNow(8058)
+  h.setNow(8043)
   h.data:update()
   assertEqual(#h.streamCalls, 3, "third consecutive failure waits backoff")
-  h.setNow(8059)
+  h.setNow(8044)
   h.data:update()
   assertEqual(#h.streamCalls, 4, "third consecutive failure backs off to 8s")
 
@@ -682,15 +682,15 @@ do
   h.streamCalls[4].onLine(": ping")
   h.streamCalls[4].onLine("")
   h.streamCalls[4].onClose({ ok = true, status = 200 })
-  h.setNow(8060)
+  h.setNow(8045)
   h.data:update()
   assertEqual(#h.streamCalls, 4, "post-heartbeat failure waits initial backoff")
-  h.setNow(8061)
+  h.setNow(8046)
   h.data:update()
   assertEqual(#h.streamCalls, 5, "post-heartbeat failure resets backoff to 2s")
 
   -- Repeated failures double up to the 20s cap.
-  local expectedNext = { 8065, 8073, 8089, 8109, 8129 }
+  local expectedNext = { 8050, 8058, 8074, 8094, 8114 }
   local expectedStreams = { 6, 7, 8, 9, 10 }
   for index, nextAt in ipairs(expectedNext) do
     h.streamCalls[#h.streamCalls].onClose({ ok = true, status = 200 })
