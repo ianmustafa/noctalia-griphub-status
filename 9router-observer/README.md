@@ -18,7 +18,9 @@ state or keyring entries.
   `/api/providers` plus `/api/usage/<connectionId>` for provider quotas.
   Older 9Router versions are best-effort only, not a release requirement.
   Compatibility has been checked against source and offline fixtures, not yet
-  against a live VPS.
+  against a live VPS. The stream liveness and reconciliation details below
+  follow the documented 0.6.5 `: ping` heartbeat (25 s) and unnamed stats
+  snapshots, named `event: activity` frames, and REST usage/quota routes.
 - **Noctalia v5.4.0** or newer is required by `plugin_api = 43`. This is the
   target baseline, not a silent raise to API 47/48. Password input uses the
   panel's masked input and the optional keyring uses `secret-tool`, so no API 47
@@ -93,6 +95,53 @@ stored entry is cleared if the replacement is rejected. A failed substitution
 of the password still leaves the connection usable for the current run and
 keeps its storage warning visible after session renewal.
 
+### Stalled work recovery and independent freshness
+
+Observer keeps stream liveness separate from activity and from server
+reachability:
+
+- **Idle heartbeats are healthy.** Every received stream line, including the
+  9Router `: ping` comment and blank SSE frame separators, resets the line
+  liveness clock. An idle stream that only receives heartbeats stays connected
+  and is never treated as failed just because no request activity occurred.
+- **Silent streams are replaced.** A stream that receives no line for 65 s
+  after its last line (or 75 s before its first line, to allow the initial heavy
+  snapshot) is stopped and replaced with bounded reconnect backoff (2 s,
+  doubling to 30 s, reset by a received line). This is also the conservative
+  fallback when a server or proxy provides no usable heartbeat evidence. If
+  stream support is unavailable, Observer reports reconnecting and keeps using
+  periodic REST polls.
+- **Requests have watchdogs.** Usage and quota HTTP requests are abandoned
+  after 35 s without a callback and retried with the same 2–30 s paced backoff.
+  Per-cycle work is sequential (five usage periods, then active quota accounts)
+  and data HTTP concurrency is capped at 6 requests. Superseded results are
+  rejected by generation invalidation; repeated refreshes coalesce queued work
+  so only the latest generation runs. A manual Refresh restarts stream, usage
+  and quota work immediately.
+- **Supported 0.6.5 frames are reconciled.** Unnamed `data:` frames overlay only
+  live `activeRequests`/`recentRequests` fields; stream all-period totals never
+  overwrite period REST totals. `event: activity` provider arrays are parsed
+  separately, comments/blank separators are liveness only, and unknown named
+  events are ignored. Usage totals/models and provider quotas are refreshed
+  independently by REST polling, so one failing kind does not hide or stale the
+  others.
+- **Freshness is per kind.** Published state carries
+  `activity_freshness`, `usage_freshness` and `quotas_freshness` (`fresh`,
+  `stale`, or `unavailable`), per-kind reasons and last-success times
+  (`activity_updated_at`, `usage_updated_at`, `quota_fetched_at` /
+  `quotas_updated_at`), per-period `period_freshness`/`period_updated_at`, and a
+  `reconnecting` flag. Failed refreshes preserve last-known values marked stale;
+  never-fetched values stay unavailable rather than becoming zero. Stale
+  active requests are cleared so the bar never appears busy on stale activity.
+  The panel and tooltips show stale/reconnecting details and reasons; stale
+  quota accounts keep their last-known values marked stale.
+
+These timing defaults are internal and are not user settings. They are chosen
+for the 9Router 0.6.5 25 s heartbeat and the one-minute freshness target; a
+buffering reverse proxy can withhold pings and cause stream replacement until
+`proxy_buffering off` is configured, and live VPS/Tailscale validation is
+tracked separately.
+
 ## Authentication modes
 
 ### Dashboard password
@@ -156,7 +205,9 @@ UI or published state and no secrets are written to disk for this mode.
   active/recent requests and the last model, while period usage and quotas come
   from periodic REST snapshots. Heartbeats (`: ping`) keep the stream alive
   without being mistaken for activity, and named `event: activity` frames are
-  parsed separately rather than overwriting stats.
+  parsed separately rather than overwriting stats. During a stream or request
+  outage, previously fetched values remain visible but are labelled stale, and
+  the panel shows reconnecting details and failure reasons.
 
 ## States and privacy
 
@@ -193,10 +244,11 @@ would silently raise the API 43 target.
   settings remain Observer's fresh setup (`auth_mode`, `base_url`,
   `remember_password`, `cli_token_path`) and the password itself is not a
   setting.
-- Stalled-stream watchdogs, independent stale marking during outages, paced
-  retry/backoff for data requests beyond authentication recovery, and boot/wake
-  recovery are follow-up slices; this slice provides the Monitor-derived views
-  and baseline snapshot/stream refresh alongside authentication recovery.
+- Stalled-stream and request recovery, independent stale marking, paced data
+  retry/backoff, and repeated-refresh bounds are included in Observer. Boot and
+  wake recovery (resume callbacks and no-callback lifecycle checks) remains a
+  follow-up slice; the periodic watchdogs and backoff defaults already run from
+  service updates.
 
 ## Tests
 
@@ -207,6 +259,7 @@ credentials required):
 lua tests/observer_controller_test.lua
 lua tests/observer_controller_data_test.lua
 lua tests/observer_data_test.lua
+lua tests/observer_recovery_test.lua
 lua tests/observer_format_test.lua
 lua tests/observer_widget_test.lua
 lua tests/observer_panel_test.lua
@@ -217,6 +270,9 @@ lua tests/service_auth_wiring_test.lua
 python3 tests/plugin_metadata_test.py
 ```
 
-Tests use injected HTTP, subprocess, stream and secret-store adapters and
-checked-in fixtures. External commands declared in `plugin.toml` are `curl`,
-`secret-tool` and `xdg-open`; `secret-tool` is optional at runtime.
+Tests use injected HTTP, subprocess, stream, clock and secret-store adapters
+and checked-in fixtures. Recovery tests cover idle heartbeats, silent stream
+stalls, request watchdogs, late/superseded responses, partial usage and quota
+failures, paced retry backoff, supported stream frames and repeated refreshes
+with bounded concurrency. External commands declared in `plugin.toml` are
+`curl`, `secret-tool` and `xdg-open`; `secret-tool` is optional at runtime.

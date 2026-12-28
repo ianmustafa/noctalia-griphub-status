@@ -7,6 +7,7 @@ local DEFAULT_CLI_TOKEN_PATH = "~/.9router"
 local CLI_TOKEN_SALT = "9r-cli-auth"
 local INITIAL_RETRY_SECONDS = 2
 local MAX_RETRY_SECONDS = 30
+local AUTH_REQUEST_TIMEOUT_SECONDS = 35
 
 local function trim(value)
   return tostring(value or ""):match("^%s*(.-)%s*$")
@@ -105,6 +106,7 @@ function M.new(adapters)
     credentialStored = false,
     eraseOnReject = false,
     credential_epoch = 0,
+    pendingAuthAt = nil,
     retry_at = nil,
     retry_delay = 0,
     cliToken = nil,
@@ -223,15 +225,20 @@ function M.new(adapters)
 
   function self:startLogin(password, generation)
     self.loginInFlight = true
+    self.pendingAuthAt = nil
     self:setState("connecting", "Signing in")
     if type(login) ~= "function" then
       self.loginInFlight = false
       self:setState("connection_error", "Login is unavailable")
       return
     end
-    login(self.base_url, password, function(result)
+    self.pendingAuthAt = self:now()
+    local delivered = false
+    local function onLoginResult(result)
+      delivered = true
       if generation ~= self.generation then return end
       self.loginInFlight = false
+      self.pendingAuthAt = nil
       local outcome = type(result) == "table" and result.outcome or "connection_error"
       if outcome == "success" and type(result.cookie) == "string" and result.cookie ~= "" then
         self.sessionCookie = result.cookie
@@ -313,7 +320,15 @@ function M.new(adapters)
         self:setState("connection_error", result and result.reason or "Unable to reach 9Router")
         self:scheduleRetry()
       end
-    end)
+    end
+    local ok, accepted = pcall(login, self.base_url, password, onLoginResult)
+    if (not ok or accepted == false) and not delivered and generation == self.generation then
+      self.loginInFlight = false
+      self.pendingAuthAt = nil
+      self.sessionCookie = nil
+      self:setState("connection_error", "Could not start login request")
+      self:scheduleRetry()
+    end
   end
 
   function self:probeCliToken(generation)
@@ -334,10 +349,12 @@ function M.new(adapters)
       self:setState("connection_error", "Unable to start request to 9Router")
       return
     end
+    self.pendingAuthAt = self:now()
     local called = false
     local function completed(response)
       called = true
       if generation ~= self.generation then return end
+      self.pendingAuthAt = nil
       local status = type(response) == "table" and tonumber(response.status) or nil
       if type(response) ~= "table" or response.ok == false then
         self:setState("connection_error", "Unable to reach 9Router")
@@ -365,6 +382,7 @@ function M.new(adapters)
     local ok, accepted = pcall(http, request, completed)
     if not ok then accepted = false end
     if not called and accepted == false and generation == self.generation then
+      self.pendingAuthAt = nil
       self:setState("connection_error", "Unable to start request to 9Router")
       self:scheduleRetry()
     end
@@ -379,6 +397,7 @@ function M.new(adapters)
     self.generation = self.generation + 1
     local generation = self.generation
     self.loginInFlight = false
+    self.pendingAuthAt = nil
     self.sessionCookie = nil
     self.currentPassword = nil
     self.credentialStored = false
@@ -510,7 +529,24 @@ function M.new(adapters)
     return true
   end
 
+  function self:expireStalledAuth()
+    if self.pendingAuthAt == nil then return false end
+    if self:now() - self.pendingAuthAt <= AUTH_REQUEST_TIMEOUT_SECONDS then return false end
+    self.pendingAuthAt = nil
+    self.loginInFlight = false
+    self.sessionCookie = nil
+    self.generation = self.generation + 1
+    if self.auth_mode == "cli_token" then
+      self:setState("connection_error", "CLI token check timed out")
+    else
+      self:setState("connection_error", "Login request timed out")
+    end
+    self:scheduleRetry()
+    return true
+  end
+
   function self:tick()
+    if self:expireStalledAuth() then return false end
     if self.loginInFlight then return false end
     if self.retry_at == nil or self:now() < self.retry_at then return false end
     self.retry_at = nil
@@ -595,6 +631,25 @@ function M.new(adapters)
     if self.status == "connected" and data ~= nil and type(data.refresh) == "function" then
       return data:refresh()
     end
+    if self.loginInFlight or self.pendingAuthAt ~= nil or self.status == "connecting" then
+      self.generation = self.generation + 1
+      local generation = self.generation
+      self.loginInFlight = false
+      self.pendingAuthAt = nil
+      self.sessionCookie = nil
+      self:clearRetry()
+      if self.auth_mode == "cli_token" and self.cliToken ~= nil then
+        self:probeCliToken(generation)
+        return true
+      end
+      if self.auth_mode == "password" and type(self.currentPassword) == "string"
+        and self.currentPassword ~= "" then
+        self:startLogin(self.currentPassword, generation)
+        return true
+      end
+      self:initialize()
+      return true
+    end
     self:retry()
     return true
   end
@@ -610,6 +665,7 @@ function M.new(adapters)
     self.generation = self.generation + 1
     local generation = self.generation
     self.loginInFlight = false
+    self.pendingAuthAt = nil
     self.sessionCookie = nil
     self.currentPassword = nil
     self.credentialStored = false
@@ -655,6 +711,7 @@ function M.new(adapters)
     self.generation = self.generation + 1
     self.credential_epoch = self.credential_epoch + 1
     self.loginInFlight = false
+    self.pendingAuthAt = nil
     self:clearRetry()
     self.sessionCookie = nil
     self.currentPassword = nil

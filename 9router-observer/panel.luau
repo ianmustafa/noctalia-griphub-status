@@ -29,10 +29,18 @@ local status = {
   active_requests = {},
   recent_requests = {},
   activity_available = false,
+  activity_freshness = "unavailable",
+  activity_reason = nil,
   period_totals = {},
   models_usage = {},
+  period_freshness = {},
+  usage_freshness = "unavailable",
+  usage_reason = nil,
   quotas = {},
   quotas_available = false,
+  quotas_freshness = "unavailable",
+  quotas_reason = nil,
+  reconnecting = false,
 }
 
 local password = ""
@@ -75,6 +83,105 @@ end
 local function authModeLabel(mode)
   if mode == "cli_token" then return tr("panel.auth_mode_cli_token") end
   return tr("panel.auth_mode_password")
+end
+
+local function freshnessOf(available, explicit)
+  if explicit == "fresh" or explicit == "stale" or explicit == "unavailable" or explicit == "reconnecting" then
+    return explicit
+  end
+  if available == true then return "fresh" end
+  return "unavailable"
+end
+
+local function usageFreshness()
+  local explicit = status.usage_freshness
+  if explicit == "fresh" or explicit == "stale" or explicit == "unavailable" or explicit == "reconnecting" then
+    return explicit
+  end
+  local totals = type(status.period_totals) == "table" and status.period_totals or {}
+  if next(totals) ~= nil then return "fresh" end
+  return "unavailable"
+end
+
+local function periodIsStale(period)
+  if usageFreshness() == "stale" then return true end
+  local map = type(status.period_freshness) == "table" and status.period_freshness or {}
+  return map[period] == "stale"
+end
+
+local function staleMarker()
+  return ui.label({
+    text = tr("panel.stale"),
+    fontSize = 10,
+    fontWeight = "bold",
+    color = "on_surface_variant",
+  })
+end
+
+local function renderFreshnessBanner()
+  local activityState = freshnessOf(status.activity_available, status.activity_freshness)
+  local usageState = usageFreshness()
+  local quotasState = freshnessOf(status.quotas_available, status.quotas_freshness)
+  local reconnecting = status.reconnecting == true
+  local anyStale = activityState == "stale" or usageState == "stale" or quotasState == "stale"
+  if not reconnecting and not anyStale then return nil end
+
+  local children = {
+    ui.label({
+      text = reconnecting and tr("panel.reconnecting") or tr("panel.stale"),
+      fontSize = 11,
+      fontWeight = "bold",
+      color = "on_surface_variant",
+    }),
+  }
+  local function staleReason(reason)
+    if type(reason) == "string" and reason ~= "" then return reason end
+    return tr("panel.stale")
+  end
+  local function withLastUpdated(text, updatedAt)
+    local clock = Format.format_clock(updatedAt)
+    if clock == nil then return text end
+    return text .. " · " .. tr("panel.last_updated_at", { time = clock })
+  end
+  if activityState == "stale" then
+    children[#children + 1] = ui.label({
+      text = withLastUpdated(
+        tr("panel.activity_stale", { reason = staleReason(status.activity_reason) }),
+        status.activity_updated_at or status.last_fetch_at
+      ),
+      fontSize = 11,
+      color = "on_surface",
+    })
+  end
+  if usageState == "stale" then
+    children[#children + 1] = ui.label({
+      text = withLastUpdated(
+        tr("panel.usage_stale", { reason = staleReason(status.usage_reason) }),
+        status.usage_updated_at or status.last_fetch_at
+      ),
+      fontSize = 11,
+      color = "on_surface",
+    })
+  end
+  if quotasState == "stale" then
+    children[#children + 1] = ui.label({
+      text = withLastUpdated(
+        tr("panel.quotas_stale", { reason = staleReason(status.quotas_reason) }),
+        status.quotas_updated_at or status.quota_fetched_at
+      ),
+      fontSize = 11,
+      color = "on_surface",
+    })
+  end
+  return ui.column({
+    key = "observer-freshness-banner",
+    fill = "surface_container/0.4",
+    border = "on_surface_variant/0.3",
+    borderWidth = 1,
+    radius = 8,
+    padding = 10,
+    gap = 4,
+  }, children)
 end
 
 local function sendCommand(command)
@@ -259,8 +366,10 @@ end
 
 local function renderActivityView()
   local items = {}
-  local busy = status.busy == true
-  local activeList = type(status.active_requests) == "table" and status.active_requests or {}
+  local activityState = freshnessOf(status.activity_available, status.activity_freshness)
+  local busy = status.busy == true and activityState ~= "stale" and activityState ~= "unavailable"
+  local activeList = (activityState == "fresh" and type(status.active_requests) == "table")
+    and status.active_requests or {}
   local recentList = type(status.recent_requests) == "table" and status.recent_requests or {}
   local activityAvailable = status.activity_available == true
 
@@ -273,9 +382,22 @@ local function renderActivityView()
 
   local metaText = busy and tr("status.request_in_flight") or tr("status.idle")
   local metaColor = busy and "primary" or "secondary"
+  if activityState == "stale" then
+    metaText = tr("panel.stale")
+    metaColor = "on_surface_variant"
+  elseif activityState == "unavailable" then
+    metaText = tr("panel.unavailable")
+    metaColor = "on_surface_variant"
+  end
   local heroDetail = displayModel
   if heroDetail == "" then
-    heroDetail = activityAvailable and tr("status.no_requests") or tr("panel.unavailable")
+    if activityState == "fresh" then
+      heroDetail = tr("status.no_requests")
+    elseif activityState == "stale" then
+      heroDetail = tr("panel.stale")
+    else
+      heroDetail = tr("panel.unavailable")
+    end
   end
 
   local heroChildren = {
@@ -299,9 +421,15 @@ local function renderActivityView()
   }, heroChildren)
   items[#items + 1] = ui.separator({ key = "activity-sep-1" })
 
+  local overviewTitle = {
+    ui.label({ text = tr("panel.overview"), fontWeight = "bold", fontSize = 12, color = "on_surface_variant" }),
+  }
+  if periodIsStale(selected_overview_period) then
+    overviewTitle[#overviewTitle + 1] = staleMarker()
+  end
   local overviewChildren = {
     ui.row({ align = "center", justify = "space_between", gap = 8 }, {
-      ui.label({ text = tr("panel.overview"), fontWeight = "bold", fontSize = 12, color = "on_surface_variant" }),
+      ui.row({ align = "center", gap = 6 }, overviewTitle),
       periodButtons(selected_overview_period, function(period) selected_overview_period = period end),
     }),
   }
@@ -474,9 +602,15 @@ local function renderModelsView()
   local periodModels = modelsMap[selected_models_period]
   local totals = totalsMap[selected_models_period]
 
+  local modelsTitle = {
+    ui.label({ text = tr("panel.models_usage"), fontWeight = "bold", fontSize = 12, color = "on_surface_variant" }),
+  }
+  if periodIsStale(selected_models_period) then
+    modelsTitle[#modelsTitle + 1] = staleMarker()
+  end
   local children = {
     ui.row({ align = "center", justify = "space_between", gap = 8 }, {
-      ui.label({ text = tr("panel.models_usage"), fontWeight = "bold", fontSize = 12, color = "on_surface_variant" }),
+      ui.row({ align = "center", gap = 6 }, modelsTitle),
       periodButtons(selected_models_period, function(period) selected_models_period = period end),
     }),
   }
@@ -664,6 +798,9 @@ local function renderQuotasView()
             color = "primary",
           })
         end
+        if connection.stale == true or connection.freshness == "stale" then
+          headerItems[#headerItems + 1] = staleMarker()
+        end
         cardChildren[#cardChildren + 1] = ui.row({ align = "center", gap = 6 }, headerItems)
 
         if connection.available ~= true then
@@ -772,6 +909,10 @@ function render()
   local content = { renderHeader() }
   local warning = renderStorageWarning()
   if warning ~= nil then content[#content + 1] = warning end
+  if overall == "connected" then
+    local freshnessBanner = renderFreshnessBanner()
+    if freshnessBanner ~= nil then content[#content + 1] = freshnessBanner end
+  end
 
   if overall == "connected" then
     content[#content + 1] = renderTabs()

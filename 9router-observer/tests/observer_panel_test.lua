@@ -72,6 +72,12 @@ local translations = {
   ["panel.requests_cost"] = "{requests} reqs · {cost}",
   ["panel.active_accounts"] = "{count} active",
   ["panel.no_active_accounts"] = "No active accounts",
+  ["panel.stale"] = "Stale",
+  ["panel.reconnecting"] = "Reconnecting…",
+  ["panel.activity_stale"] = "Activity is stale: {reason}",
+  ["panel.usage_stale"] = "Usage is stale: {reason}",
+  ["panel.quotas_stale"] = "Quotas are stale: {reason}",
+  ["panel.last_updated_at"] = "last updated {time}",
   ["tab.activity"] = "Activity",
   ["tab.models"] = "Models",
   ["tab.quotas"] = "Quota Tracker",
@@ -452,5 +458,82 @@ resetOutputs()
 stateValues["9router-observer.active_tab"] = "quotas"
 onOpen({})
 assertTrue(allText(rendered):find("PROVIDER QUOTAS", 1, true) ~= nil, "saved active tab restored on open")
+
+-- 7. Stale last-known data is visibly marked stale with reasons while never
+-- presenting stale activity as currently running.
+resetOutputs()
+local staleState = {
+  status = "connected", base_url = "https://vps.example:20128",
+  auth_mode = "password", remember_password = false, show_model_label = true,
+  busy = true, display_model = "antigravity/claude-sonnet",
+  last_model = "antigravity/claude-sonnet", last_provider = "antigravity",
+  last_timestamp = recentIso, last_fetch_at = os.time(),
+  activity_available = true, activity_freshness = "stale",
+  activity_reason = "Activity stream stalled",
+  active_requests = {},
+  recent_requests = {
+    { model = "claude-sonnet", provider = "antigravity", timestamp = recentIso,
+      status = "ok", prompt_tokens = 1500, completion_tokens = 500, cached_tokens = 100, cost = 0.02 },
+  },
+  period_totals = {
+    today = { requests = 12, cost = 0.5, prompt_tokens = 1500, completion_tokens = 500, cached_tokens = 100 },
+  },
+  models_usage = {},
+  period_freshness = { today = "stale" },
+  usage_freshness = "stale",
+  usage_reason = "Timed out waiting for usage data",
+  quotas_available = true,
+  quotas_freshness = "stale",
+  quotas_reason = "Some quota accounts could not be refreshed",
+  quotas = {
+    { id = "a1", provider = "antigravity", name = "Antigravity Work", plan = "Pro",
+      available = true, freshness = "stale", stale = true,
+      quotas = { { id = "gemini_session", display_name = "Gemini (5h)", used = 40, total = 100,
+        remaining_percentage = 60, reset_at = "", unlimited = false } } },
+  },
+  quota_fetched_at = os.time(),
+  reconnecting = true,
+}
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(staleState)
+if findButton(rendered, "Activity") then click(findButton(rendered, "Activity")) end
+local staleActivityText = allText(rendered)
+assertTrue(staleActivityText:find("Reconnecting…", 1, true) ~= nil, "panel shows reconnecting banner")
+assertTrue(staleActivityText:find("Activity is stale: Activity stream stalled", 1, true) ~= nil,
+  "panel shows activity stale reason")
+assertTrue(staleActivityText:find("Usage is stale: Timed out waiting for usage data", 1, true) ~= nil,
+  "panel shows usage stale reason")
+assertTrue(staleActivityText:find("Quotas are stale: Some quota accounts could not be refreshed", 1, true) ~= nil,
+  "panel shows quota stale reason")
+assertTrue(staleActivityText:find("Request in flight", 1, true) == nil,
+  "stale activity is not shown as running")
+assertTrue(staleActivityText:find("Stale", 1, true) ~= nil, "overview marks stale usage")
+assertTrue(staleActivityText:find("12", 1, true) ~= nil, "stale last-known usage value visible")
+assertTrue(staleActivityText:find("claude-sonnet", 1, true) ~= nil, "stale last model visible")
+
+click(findButton(rendered, "Models"))
+local staleModelsText = allText(rendered)
+assertTrue(staleModelsText:find("Stale", 1, true) ~= nil, "models view marks stale usage")
+
+click(findButton(rendered, "Quota Tracker"))
+local staleQuotaText = allText(rendered)
+assertTrue(staleQuotaText:find("Gemini (5h)", 1, true) ~= nil, "stale last-known quota value visible")
+assertTrue(staleQuotaText:find("Stale", 1, true) ~= nil, "stale account marked stale")
+
+click(findButton(rendered, "Activity"))
+local recoveredStatus = {
+  status = "connected", base_url = "https://vps.example:20128",
+  auth_mode = "password", remember_password = false, show_model_label = true,
+  busy = true, display_model = "openai/gpt-5", last_model = "openai/gpt-5",
+  last_provider = "openai", activity_available = true, activity_freshness = "fresh",
+  active_requests = { { model = "openai/gpt-5", provider = "openai", count = 1 } },
+  recent_requests = {}, period_totals = {}, models_usage = {},
+  usage_freshness = "fresh", quotas_available = false, quotas_freshness = "unavailable",
+  quotas = {}, reconnecting = false,
+}
+renderStatus(recoveredStatus)
+local recoveredText = allText(rendered)
+assertTrue(recoveredText:find("Reconnecting…", 1, true) == nil, "fresh state clears reconnecting banner")
+assertTrue(recoveredText:find("Request in flight", 1, true) ~= nil, "fresh state shows live activity")
 
 print("observer panel tests passed")

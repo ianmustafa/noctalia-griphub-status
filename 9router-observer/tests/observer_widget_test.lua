@@ -41,6 +41,13 @@ local translations = {
   ["panel.requests_cost"] = "{requests} reqs · {cost}",
   ["panel.active_accounts"] = "{count} active",
   ["panel.no_active_accounts"] = "No active accounts",
+  ["status.stale"] = "Stale",
+  ["status.reconnecting"] = "Reconnecting…",
+  ["tooltip.status"] = "Status",
+  ["panel.stale"] = "Stale",
+  ["panel.reconnecting"] = "Reconnecting…",
+  ["panel.stale_suffix"] = "{value} (stale)",
+  ["panel.stale_detail"] = "Stale: {reason}",
 }
 
 local state = {}
@@ -217,5 +224,70 @@ assertEqual(opened[1][1], "xdg-open", "right click opens dashboard with xdg-open
 assertEqual(opened[1][2], "https://vps.example:20128/dashboard/usage", "dashboard URL uses configured server")
 onMiddleClick()
 assertEqual(commands[#commands].action, "refresh", "middle click triggers refresh")
+
+-- 7. Stale last-known data is marked stale without showing stale activity as live.
+local stale = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = true,
+  display_model = "claude-sonnet",
+  last_model = "antigravity/claude-sonnet",
+  last_provider = "antigravity",
+  activity_available = true,
+  activity_freshness = "stale",
+  activity_reason = "Activity stream stalled",
+  show_model_label = true,
+  period_totals = {
+    today = { requests = 12, cost = 0.5, prompt_tokens = 100, completion_tokens = 40, cached_tokens = 10 },
+  },
+  usage_freshness = "stale",
+  usage_reason = "Timed out waiting for usage data",
+  quotas_available = true,
+  quotas_freshness = "stale",
+  quotas = { { id = "a" } },
+  quotas_reason = "Some quota accounts could not be refreshed",
+  reconnecting = true,
+  active_requests = {},
+  recent_requests = {},
+})
+assertEqual(stale.glyph, "cloud-off", "stale/reconnecting activity glyph is not live")
+assertEqual(stale.color, "on_surface_variant", "stale bar text is muted")
+assertEqual(stale.text, "last: claude-sonnet", "stable last model remains visible")
+local staleTip = tooltipText()
+assertTrue(contains(staleTip, "Reconnecting…"), "tooltip shows reconnecting status")
+assertTrue(contains(staleTip, "Stale: Activity stream stalled"), "tooltip shows activity stale reason")
+assertTrue(contains(staleTip, "12 reqs · $0.500 (stale)"), "stale usage marked stale")
+assertTrue(contains(staleTip, "1 active (stale)"), "stale quotas marked stale")
+assertTrue(not contains(staleTip, "Request in flight"), "stale tooltip does not show live busy")
+
+local staleNoModel = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = false,
+  last_model = "",
+  activity_available = true,
+  activity_freshness = "stale",
+  show_model_label = true,
+  reconnecting = false,
+  period_totals = {},
+  quotas_available = false,
+})
+assertEqual(staleNoModel.text, "Stale", "stale no-model bar shows compact stale text")
+assertEqual(staleNoModel.glyph, "cloud-off", "stale no-model glyph")
+
+local reconnectingNoModel = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = false,
+  last_model = "",
+  activity_available = false,
+  activity_freshness = "unavailable",
+  show_model_label = true,
+  reconnecting = true,
+  period_totals = {},
+  quotas_available = false,
+})
+assertEqual(reconnectingNoModel.text, "Reconnecting…", "reconnecting no-data bar shows compact reconnecting text")
+assertEqual(reconnectingNoModel.glyph, "cloud-off", "reconnecting glyph")
 
 print("observer widget tests passed")

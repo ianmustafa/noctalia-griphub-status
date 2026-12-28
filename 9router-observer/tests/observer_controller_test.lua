@@ -850,4 +850,74 @@ do
   assertSecretsAbsent(h.emits, { stored, "replacement-retry-secret", "retry-cookie" }, "manual retry state")
 end
 
+-- 25. Stalled authentication requests are bounded by a watchdog, replaced with
+-- paced retries, and late responses from superseded attempts are ignored.
+do
+  local h = newHarness({ config = config({ remember_password = false }), now = 100 })
+  h.controller:start()
+  assertTrue(h.controller:login("stalled-login-secret"), "login accepted")
+  assertEqual(#h.loginCalls, 1, "login request started")
+  local firstCallback = h.loginCalls[1].callback
+  h.setNow(135)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connecting", "login watchdog deadline is inclusive")
+  assertEqual(#h.loginCalls, 1, "login at deadline is still in flight")
+  h.setNow(136)
+  h.controller:tick()
+  local timedOut = h.controller:getState()
+  assertEqual(timedOut.status, "connection_error", "stalled login becomes connection error")
+  assertTrue(contains(timedOut.reason, "timed out"), "stalled login reason mentions timeout")
+  assertEqual(#h.loginCalls, 1, "watchdog waits paced retry after timeout")
+  h.setNow(138)
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 2, "stalled login retried after initial backoff")
+  assertEqual(h.loginCalls[2].password, "stalled-login-secret", "retry uses current password")
+  firstCallback({ outcome = "success", cookie = "auth_token=late-old-cookie" })
+  assertEqual(h.controller:getState().status, "connecting", "late superseded login response ignored")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=recovered-login-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "retry recovers login")
+  assertSecretsAbsent(h.emits, { "stalled-login-secret", "late-old-cookie", "recovered-login-cookie" }, "stalled login emits")
+
+  local files = {
+    ["/cli/machine-id"] = "observer-machine",
+    ["/cli/auth/cli-secret"] = "local-cli-secret",
+  }
+  local cli = newHarness({
+    config = config({ auth_mode = "cli_token", cli_token_path = "/cli", remember_password = false }),
+    files = files,
+    now = 100,
+  })
+  cli.controller:start()
+  assertEqual(#cli.httpCalls, 1, "CLI probe started")
+  local firstProbe = cli.httpCalls[1].callback
+  cli.setNow(135)
+  cli.controller:tick()
+  assertEqual(cli.controller:getState().status, "connecting", "CLI watchdog deadline is inclusive")
+  cli.setNow(136)
+  cli.controller:tick()
+  local cliTimedOut = cli.controller:getState()
+  assertEqual(cliTimedOut.status, "connection_error", "stalled CLI probe becomes connection error")
+  assertTrue(contains(cliTimedOut.reason, "timed out"), "stalled CLI probe reason mentions timeout")
+  assertEqual(#cli.httpCalls, 1, "stalled CLI probe waits paced retry")
+  cli.setNow(138)
+  cli.controller:tick()
+  assertEqual(#cli.httpCalls, 2, "stalled CLI probe retried after initial backoff")
+  firstProbe({ ok = true, status = 200, body = "{}" })
+  assertEqual(cli.controller:getState().status, "connecting", "late superseded CLI probe response ignored")
+  cli.httpCalls[2].callback({ ok = true, status = 200, body = "{}" })
+  assertEqual(cli.controller:getState().status, "connected", "CLI probe retry connects")
+
+  -- A user refresh restarts a stuck auth request immediately.
+  local manual = newHarness({ config = config({ remember_password = false }), now = 200 })
+  manual.controller:start()
+  manual.controller:login("manual-stalled-secret")
+  assertEqual(#manual.loginCalls, 1, "manual stalled login started")
+  assertTrue(manual.controller:refresh(), "refresh accepted while connecting")
+  assertEqual(#manual.loginCalls, 2, "refresh restarts stuck login immediately")
+  manual.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=manual-old-cookie" })
+  assertEqual(manual.controller:getState().status, "connecting", "old login ignored after manual refresh")
+  manual.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=manual-new-cookie" })
+  assertEqual(manual.controller:getState().status, "connected", "manual refreshed login connects")
+end
+
 print("observer controller setup and auth state tests passed")
