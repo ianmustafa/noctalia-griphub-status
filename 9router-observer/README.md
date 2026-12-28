@@ -188,6 +188,13 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   active requests are cleared so the bar never appears busy on stale activity.
   The panel and tooltips show stale/reconnecting details and reasons; stale
   quota accounts keep their last-known values marked stale.
+- **Unsupported quota accounts stay local to the account.** 9Router 0.6.5
+  answers `/api/usage/<connectionId>` with HTTP 200
+  `{ message: "Usage not available for this connection" }` for active
+  connections whose provider has no usage API. Observer keeps those connections
+  listed as unavailable without marking the quota snapshot stale, recording a
+  failure reason or entering reconnecting backoff; supported accounts in the
+  same cycle stay fresh.
 
 These timing defaults are internal and are not user settings. They are chosen
 for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target after

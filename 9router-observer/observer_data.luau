@@ -805,6 +805,12 @@ function M.new(adapters)
     return sharedFailureReason(code) or "Invalid quota response"
   end
 
+  local function isUnsupportedQuotaResponse(quotaData)
+    return type(quotaData) == "table"
+      and type(quotaData.quotas) ~= "table"
+      and quotaData.message == "Usage not available for this connection"
+  end
+
   local function fetchQuotas(gen)
     quotaGeneration = quotaGeneration + 1
     local qgen = quotaGeneration
@@ -993,6 +999,11 @@ function M.new(adapters)
             entry.quotas = normalizeProviderQuotas(item.provider, quotaData.quotas)
             entry.updated_at = now()
             results[#results + 1] = entry
+          elseif responseStatusValue ~= nil and isUnsupportedQuotaResponse(quotaData) then
+            -- The connection completed normally but its provider has no usage
+            -- API; keep the account listed as unavailable without making the
+            -- whole quota snapshot stale or retrying as a failure.
+            results[#results + 1] = baseEntry(item)
           else
             local reason = responseStatusValue == nil and quotaRequestFailureReason(quotaResponse)
               or "Invalid quota response"
