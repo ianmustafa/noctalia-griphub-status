@@ -1,6 +1,6 @@
 id = "ianmustafa/griphub-status"
 name = "Griphub Status"
-version = "0.1.1"
+version = "0.2.0"
 plugin_api = 24
 author = "ianmustafa"
 license = "MIT"

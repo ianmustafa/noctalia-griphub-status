@@ -1,9 +1,9 @@
 # Griphub Status
 
 `ianmustafa/griphub-status` is a community-maintained Noctalia plugin. It is
-not produced, maintained, or endorsed by Noctalia, and this repository does
-not claim official catalog inclusion. It is structured for review and
-submission to `noctalia-dev/community-plugins`.
+not official Noctalia, and is not produced, maintained, or endorsed by
+Noctalia. This repository does not claim official catalog inclusion. It is
+structured for review and submission to `noctalia-dev/community-plugins`.
 
 ## Setup
 
@@ -16,7 +16,7 @@ submission to `noctalia-dev/community-plugins`.
    plugin API 47 and is not used, to keep the plugin compatible with older
    shells.
 4. Place the bar widget wherever you want it. An empty token keeps the widget
-   neutral and shows `Token not configured`; it does not make a request or
+   neutral and shows 🗘 instead of a balance; it does not make a request or
    display a fabricated zero balance.
 
 The plugin reads the token only through the Noctalia settings API and sends it
@@ -28,7 +28,7 @@ acceptance tests.
 ## Settings
 
 - **Refresh interval**: 1 second through 24 hours, default 30 seconds. A
-  one-time warning appears when the interval is below 30 seconds because that
+  one-time warning appears when the interval is below 15 seconds because that
   setting increases API traffic. Refresh ticks never overlap an in-flight
   request, and the first fetch runs immediately at startup.
 - **Decimal precision**: 0 through 4 decimal places, default 1. Values below
@@ -65,6 +65,39 @@ Clicking the widget opens the fixed Griphub portal:
 
 The click carries no token, query string, or fragment. The only external
 command used for this action is `xdg-open`, declared in `plugin.toml`.
+
+## Force refresh (right-click)
+
+Right-clicking the widget forces a refresh immediately, without waiting for the
+next scheduled tick:
+
+- `🗘` is the placeholder glyph meaning "no value to show yet" — an
+  unconfigured token, a first fetch still pending, or a first fetch that
+  failed. The configured `glyph` is always shown alongside it.
+- While a forced refresh is running, the bar appends `🗘` to the current value
+  (`⚡32.6🗘`), so the last known balance stays readable while the request is in
+  flight.
+- The hover shows `Refreshing...` on its own line below the balance, when a
+  balance is already known.
+
+A forced refresh abandons any in-flight request: the earlier response is
+ignored rather than allowed to overwrite the newer one. It therefore recovers
+the widget even when a previous request never completed.
+
+## Recovering after sleep
+
+Some shells stop delivering `update()` ticks, or drop an HTTP callback, after
+the machine wakes from sleep. Two mechanisms cover this:
+
+- **Watchdog**: if a request is still outstanding after `3 × refresh interval`,
+  with a floor of 30 seconds, the next tick replaces it with a fresh request.
+- **Right-click**: always issues a request, even when the request latch is
+  stuck, so it is the reliable manual escape hatch.
+
+The watchdog only runs while the shell keeps calling `update()`. If the shell
+stops ticking entirely, right-click is the recovery path. A widget-level
+suspend/resume hook would be the complete fix, but that requires plugin API 48
+and is unavailable on older shells.
 
 ## Development and catalog posture
 

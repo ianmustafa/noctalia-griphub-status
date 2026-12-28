@@ -5,6 +5,7 @@ local function assertTrue(value, message) assertEqual(value, true, message) end
 
 package.path = "./?.lua;./?.luau;" .. package.path
 local Controller = require("widget_controller")
+local PLACEHOLDER = "\u{1F5D8}"
 local config = { token = "", refresh_seconds = 30, precision = 1, glyph = "lightning" }
 local requests, callbacks, notifications, portals, renders = {}, {}, {}, {}, {}
 local interval
@@ -27,7 +28,8 @@ local controller = Controller.new({
 
 -- An absent token is neutral and does not infer a zero balance or make a request.
 controller:start()
-assertEqual(renders[#renders].text, "—", "missing token is neutral")
+assertEqual(renders[#renders].text, PLACEHOLDER, "missing token is neutral")
+assertEqual(renders[#renders].placeholder, true, "missing token is a placeholder")
 assertEqual(renders[#renders].remaining, nil, "missing token has no balance")
 assertEqual(renders[#renders].hover, "Token not configured", "missing token tooltip")
 assertEqual(#requests, 0, "missing token does not request")
@@ -115,6 +117,7 @@ config.refresh_seconds = 0
 controller:onConfigChanged()
 assertEqual(interval, 1000, "interval is bounded at one second")
 assertEqual(#notifications, 1, "low interval warning is emitted once")
+assertEqual(notifications[1].body:find("15 seconds", 1, true) ~= nil, true, "warning names the 15 second threshold")
 controller:tick()
 assertEqual(#notifications, 1, "low interval warning is deduplicated")
 
@@ -317,7 +320,7 @@ local neutral = Controller.new({
 neutral:start()
 neutralCallbacks[1]({ ok = false, status = 500 })
 assertEqual(neutral:getState().remaining, nil, "failed first fetch has no balance")
-assertEqual(neutral:getState().text, "—", "failed first fetch stays neutral")
+assertEqual(neutral:getState().text, PLACEHOLDER, "failed first fetch stays neutral")
 
 print("refresh lifecycle tests passed")
 -- Balance formatting and active-batch tooltip boundaries use the controller seam.
@@ -375,3 +378,237 @@ local emptyBatchState = presentation(4, 1, { creditsBalance = 4, batches = {
 } }, function() return 100 end)
 assertEqual(emptyBatchState.hover:find("Active batches:", 1, true), nil, "empty active breakdown omitted")
 print("formatting and batch tests passed")
+
+-- Force refresh abandons an in-flight request, survives a lost callback, and recovers the widget.
+local forceConfig = { token = "force-secret", refresh_seconds = 30, precision = 1, glyph = "lightning" }
+local forceRequests, forceCallbacks, forceRenders = {}, {}, {}
+local forceNow = 1000
+local forced = Controller.new({
+  host = {
+    getConfig = function(_, key) return forceConfig[key] end,
+    setUpdateInterval = function() end,
+    render = function(_, state) forceRenders[#forceRenders + 1] = state end,
+  },
+  now = function() return forceNow end,
+  http = function(request, callback)
+    forceRequests[#forceRequests + 1] = request
+    forceCallbacks[#forceCallbacks + 1] = callback
+    return true
+  end,
+})
+forced:start()
+assertEqual(forced:getState().refreshing, false, "ordinary refresh is not marked as a force refresh")
+assertEqual(forced:getState().placeholder, true, "first fetch shows the placeholder while loading")
+forceCallbacks[1]({ ok = true, status = 200, body = { account = { creditsBalance = 32.55458 } } })
+assertEqual(forced:getState().text, "32.6", "loaded bar shows the value")
+assertEqual(forced:getState().placeholder, false, "a loaded value is not a placeholder")
+
+-- A scheduled tick goes unanswered: the latch blocks later ticks, but right-click still recovers.
+forceNow = 1030
+forced:tick()
+assertEqual(#forceRequests, 2, "scheduled tick starts the request that will be lost")
+forceNow = 1040
+forced:tick()
+assertEqual(#forceRequests, 2, "an unanswered in-flight request still blocks ordinary ticks")
+forced:rightClick()
+assertEqual(#forceRequests, 3, "right click issues a request despite the stuck latch")
+local forceState = forced:getState()
+assertEqual(forceState.refreshing, true, "force refresh is marked")
+assertEqual(forceState.text, "32.6", "force refresh keeps the known value in the bar")
+assertEqual(forceState.bar, "32.6" .. PLACEHOLDER, "the bar appends the refreshing marker")
+assertEqual(forceState.hover, "32.55458\n" .. PLACEHOLDER .. " Refreshing...", "refreshing note sits below the balance")
+-- The abandoned callback is inert and must not clobber the fresh request.
+forceCallbacks[2]({ ok = true, status = 200, body = { account = { creditsBalance = 1 } } })
+assertEqual(forced:getState().refreshing, true, "abandoned response does not clear the marker")
+assertEqual(forced:getState().remaining, 32.55458, "abandoned response does not overwrite the balance")
+forceCallbacks[3]({ ok = true, status = 200, body = { account = { creditsBalance = 40 } } })
+assertEqual(forced:getState().refreshing, false, "completed force refresh clears the marker")
+assertEqual(forced:getState().text, "40.0", "completed force refresh updates the value")
+assertEqual(forced:getState().bar, "40.0", "completed force refresh drops the bar marker")
+assertEqual(forced:getState().hover:find("Refreshing...", 1, true), nil, "completed force refresh drops the note")
+
+-- A failed force refresh falls back to the ordinary stale rendering.
+forced:rightClick()
+forceCallbacks[4]({ ok = false, status = 503 })
+assertEqual(forced:getState().refreshing, false, "failed force refresh clears the marker")
+assertEqual(forced:getState().stale, true, "failed force refresh keeps the value stale")
+assertTrue(forced:getState().hover:find("Service unavailable", 1, true) ~= nil, "failed force refresh reports the class")
+
+-- A force refresh with no known value keeps the placeholder and announces itself.
+local bareRequests, bareCallbacks, bareRenders = {}, {}, {}
+local bare = Controller.new({
+  host = {
+    getConfig = function(_, key) return ({ token = "bare-secret", refresh_seconds = 30, precision = 1, glyph = "lightning" })[key] end,
+    render = function(_, state) bareRenders[#bareRenders + 1] = state end,
+  },
+  http = function(request, callback)
+    bareRequests[#bareRequests + 1] = request
+    bareCallbacks[#bareCallbacks + 1] = callback
+    return true
+  end,
+})
+bare:start()
+bare:rightClick()
+assertEqual(#bareRequests, 2, "force refresh on a first load still requests")
+assertEqual(bare:getState().text, PLACEHOLDER, "no known value keeps the placeholder")
+assertEqual(bare:getState().bar, PLACEHOLDER .. PLACEHOLDER, "the placeholder keeps its trailing marker while refreshing")
+assertEqual(bare:getState().refreshing, true, "no known value still marks the force refresh")
+assertEqual(bareRenders[#bareRenders].hover, PLACEHOLDER .. " Refreshing...", "placeholder hover announces the refresh")
+
+-- An unconfigured widget cannot force a request and stays neutral.
+local emptyForce = Controller.new({
+  host = { getConfig = function() return "" end, render = function() end },
+  http = function() error("unconfigured widget must not request") end,
+})
+emptyForce:rightClick()
+assertEqual(emptyForce:getState().status, "unconfigured", "force refresh without a token stays neutral")
+
+print("force refresh tests passed")
+
+-- The watchdog recovers a lost callback automatically once the deadline passes.
+local function watchdogController(seconds)
+  local settings = { token = "watchdog-secret", refresh_seconds = seconds, precision = 1, glyph = "lightning" }
+  local requestsForCase, callbacksForCase = {}, {}
+  local clock = 5000
+  local case = Controller.new({
+    host = {
+      getConfig = function(_, key) return settings[key] end,
+      setUpdateInterval = function() end,
+      render = function() end,
+    },
+    now = function() return clock end,
+    http = function(request, callback)
+      requestsForCase[#requestsForCase + 1] = request
+      callbacksForCase[#callbacksForCase + 1] = callback
+      return true
+    end,
+  })
+  return case, requestsForCase, callbacksForCase, function(value) clock = value end
+end
+
+local watched, watchedRequests, watchedCallbacks, setWatchdogClock = watchdogController(30)
+watched:start()
+setWatchdogClock(5089)
+watched:tick()
+assertEqual(#watchedRequests, 1, "a request inside its deadline is not treated as lost")
+setWatchdogClock(5090)
+watched:tick()
+assertEqual(#watchedRequests, 1, "a request exactly at its deadline is still in flight")
+setWatchdogClock(5091)
+watched:tick()
+assertEqual(#watchedRequests, 2, "a request past its deadline is replaced")
+assertEqual(watched:getState().refreshing, true, "watchdog recovery announces the refresh")
+-- The replaced request's callback is inert.
+watchedCallbacks[1]({ ok = true, status = 200, body = { account = { creditsBalance = 99 } } })
+assertEqual(watched:getState().remaining, nil, "a lost request cannot resurrect a value after recovery")
+
+-- Below the 30 second floor the deadline stays at 30 seconds rather than tightening.
+local short, shortRequests, _, setShortClock = watchdogController(1)
+short:start()
+setShortClock(5010)
+short:tick()
+assertEqual(#shortRequests, 1, "short intervals keep the 30 second floor")
+setShortClock(5030)
+short:tick()
+assertEqual(#shortRequests, 1, "short intervals hold until the floor is exceeded")
+setShortClock(5031)
+short:tick()
+assertEqual(#shortRequests, 2, "short intervals recover just past the floor")
+
+-- Between the warning threshold and the 30 second floor, the deadline scales as 3 * interval.
+local mid, midRequests, _, setMidClock = watchdogController(20)
+mid:start()
+setMidClock(5059)
+mid:tick()
+assertEqual(#midRequests, 1, "a 20 second interval holds inside its 60 second deadline")
+setMidClock(5060)
+mid:tick()
+assertEqual(#midRequests, 1, "a 20 second interval holds at its 60 second deadline")
+setMidClock(5061)
+mid:tick()
+assertEqual(#midRequests, 2, "a 20 second interval recovers just past its 60 second deadline")
+
+-- A completed request resets the deadline so ordinary ticks stay quiet.
+local fresh, freshRequests, freshCallbacks, setFreshClock = watchdogController(30)
+fresh:start()
+setFreshClock(5010)
+freshCallbacks[1]({ ok = true, status = 200, body = { account = { creditsBalance = 7 } } })
+setFreshClock(5090)
+fresh:tick()
+assertEqual(#freshRequests, 2, "a completed request allows the next scheduled fetch")
+setFreshClock(5095)
+fresh:tick()
+assertEqual(#freshRequests, 2, "the new request gates overlapping ticks again")
+
+print("watchdog tests passed")
+
+-- The warning threshold is 15 seconds, inclusive at the boundary.
+for _, seconds in ipairs({ 60, 16, 15, 14, 1 }) do
+  local settings = { token = "", refresh_seconds = seconds, precision = 1, glyph = "lightning" }
+  local noted = {}
+  local case = Controller.new({
+    host = {
+      getConfig = function(_, key) return settings[key] end,
+      setUpdateInterval = function() end,
+      render = function() end,
+    },
+    notify = function(_, body) noted[#noted + 1] = body end,
+  })
+  case:start()
+  local expected = seconds < 15 and 1 or 0
+  assertEqual(#noted, expected, "warning count for a " .. seconds .. " second interval")
+  if expected == 1 then
+    assertTrue(noted[1]:find("15 seconds", 1, true) ~= nil, "warning names the 15 second threshold")
+  end
+end
+
+print("warning threshold tests passed")
+
+-- Force refresh with an empty token invalidates the outstanding generation.
+local emptiedConfig = { token = "emptied-secret", refresh_seconds = 30, precision = 1, glyph = "lightning" }
+local emptiedCallbacks = {}
+local emptied = Controller.new({
+  host = {
+    getConfig = function(_, key) return emptiedConfig[key] end,
+    render = function() end,
+  },
+  http = function(_, callback)
+    emptiedCallbacks[#emptiedCallbacks + 1] = callback
+    return true
+  end,
+})
+emptied:start()
+assertEqual(#emptiedCallbacks, 1, "configured start issues a request")
+emptiedConfig.token = ""
+emptied:rightClick()
+assertEqual(emptied:getState().status, "unconfigured", "force refresh without a token becomes unconfigured")
+emptiedCallbacks[1]({ ok = true, status = 200, body = { account = { creditsBalance = 77 } } })
+assertEqual(emptied:getState().status, "unconfigured", "late response after token removal stays unconfigured")
+assertEqual(emptied:getState().remaining, nil, "late response after token removal cannot restore a balance")
+print("force refresh token invalidation tests passed")
+
+-- Repeated force refreshes do not accumulate tooltip refreshing lines.
+local repeatConfig = { token = "repeat-secret", refresh_seconds = 30, precision = 1, glyph = "lightning" }
+local repeatRequests, repeatCallbacks = {}, {}
+local repeated = Controller.new({
+  host = {
+    getConfig = function(_, key) return repeatConfig[key] end,
+    render = function() end,
+  },
+  http = function(request, callback)
+    repeatRequests[#repeatRequests + 1] = request
+    repeatCallbacks[#repeatCallbacks + 1] = callback
+    return true
+  end,
+})
+repeated:start()
+repeatCallbacks[1]({ ok = true, status = 200, body = { account = { creditsBalance = 12.5 } } })
+repeated:rightClick()
+repeated:rightClick()
+repeated:rightClick()
+assertEqual(#repeatRequests, 4, "each force refresh issues a request")
+local repeatedState = repeated:getState()
+assertEqual(select(2, repeatedState.hover:gsub("Refreshing%.%.%.", "")), 1, "refreshing note appears once")
+assertEqual(repeatedState.hover, "12.5\n" .. PLACEHOLDER .. " Refreshing...", "refreshing note is not duplicated")
+assertEqual(repeatedState.bar, "12.5" .. PLACEHOLDER, "bar carries a single refreshing marker")
+print("repeated force refresh tests passed")
