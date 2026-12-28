@@ -10,7 +10,7 @@ local DEFAULT_BUSY_HOLD_SECONDS = 12
 local MIN_POLL_SECONDS = 6
 local HEARTBEAT_SECONDS = 25
 local STREAM_LINE_TIMEOUT_SECONDS = 50
-local STREAM_START_TIMEOUT_SECONDS = 75
+local STREAM_START_TIMEOUT_SECONDS = 50
 local REQUEST_TIMEOUT_SECONDS = 35
 local RETRY_INITIAL_SECONDS = 2
 local RETRY_MAX_SECONDS = 20
@@ -447,6 +447,19 @@ function M.new(adapters)
     end
   end
 
+  local function settleLogicalItem(item)
+    if item.finished or item.settled then return end
+    item.settled = true
+    item.cancelled = true
+    item.callback = nil
+    if not item.active then
+      item.finished = true
+      for index = #httpQueue, 1, -1 do
+        if httpQueue[index] == item then table.remove(httpQueue, index) end
+      end
+    end
+  end
+
   local function submitHttp(kind, request, callback, isCurrent, onStart)
     for index = #httpQueue, 1, -1 do
       local queued = httpQueue[index]
@@ -473,31 +486,10 @@ function M.new(adapters)
     }
     local handle = {}
     function handle.cancel()
-      if item.finished or item.settled then return end
-      item.settled = true
-      item.cancelled = true
-      item.callback = nil
-      if not item.active then
-        item.finished = true
-        for index = #httpQueue, 1, -1 do
-          if httpQueue[index] == item then table.remove(httpQueue, index) end
-        end
-      end
+      settleLogicalItem(item)
     end
     function handle.abandon()
-      if item.finished then return end
-      item.finished = true
-      item.settled = true
-      item.cancelled = true
-      item.callback = nil
-      if item.active then
-        releaseHttpItem(item)
-        pumpHttpQueue()
-      else
-        for index = #httpQueue, 1, -1 do
-          if httpQueue[index] == item then table.remove(httpQueue, index) end
-        end
-      end
+      settleLogicalItem(item)
     end
     item.handle = handle
     if activeHttpCount >= MAX_CONCURRENT_HTTP_REQUESTS then
@@ -508,29 +500,21 @@ function M.new(adapters)
     return handle
   end
 
+  -- The plugin host API has no way to cancel noctalia.http(): callbacks may be
+  -- ignored after a watchdog timeout, but the physical concurrency slot stays
+  -- occupied until the host callback actually finishes the request.
   local function pruneHttpItems(current)
-    local expired = {}
     for item in pairs(activeHttpItems) do
-      if not item.finished and item.startedAt ~= nil
+      if not item.finished and not item.settled and item.startedAt ~= nil
         and current - item.startedAt > REQUEST_TIMEOUT_SECONDS then
-        expired[#expired + 1] = item
+        settleLogicalItem(item)
       end
-    end
-    if #expired > 0 then
-      for _, item in ipairs(expired) do
-        item.finished = true
-        item.settled = true
-        item.cancelled = true
-        item.callback = nil
-        releaseHttpItem(item)
-      end
-      pumpHttpQueue()
     end
   end
 
   -- Supersede generation-bound work without forgetting physical in-flight
   -- requests: callbacks may still be ignored, but their concurrency slot stays
-  -- occupied until the host callback or watchdog releases it.
+  -- occupied until the host callback releases it.
   local function invalidateHttpWork()
     for _, item in ipairs(httpQueue) do
       item.finished = true
@@ -736,14 +720,18 @@ function M.new(adapters)
     return status
   end
 
-  local function usageFailureReason(response)
-    local code = responseCode(response)
+  local function sharedFailureReason(code)
     if code == nil then return "Unable to reach 9Router" end
     if code == 429 then return "9Router is rate limiting requests" end
-    if code == 404 or code == 405 or code == 501 then return "9Router usage API is unavailable" end
     if code >= 500 and code < 600 then return "9Router server error (HTTP " .. tostring(code) .. ")" end
     if code < 200 or code >= 300 then return "Unexpected response from 9Router" end
-    return "Invalid usage response"
+    return nil
+  end
+
+  local function usageFailureReason(response)
+    local code = responseCode(response)
+    if code == 404 or code == 405 or code == 501 then return "9Router usage API is unavailable" end
+    return sharedFailureReason(code) or "Invalid usage response"
   end
 
   local function notifyUnauthorized(gen, reason)
@@ -812,11 +800,7 @@ function M.new(adapters)
   local function quotaRequestFailureReason(response)
     local code = responseCode(response)
     if code == 401 or code == 403 then return "Quota account authorization failed" end
-    if code == nil then return "Unable to reach 9Router" end
-    if code == 429 then return "9Router is rate limiting requests" end
-    if code >= 500 and code < 600 then return "9Router server error (HTTP " .. tostring(code) .. ")" end
-    if code < 200 or code >= 300 then return "Unexpected response from 9Router" end
-    return "Invalid quota response"
+    return sharedFailureReason(code) or "Invalid quota response"
   end
 
   local function fetchQuotas(gen)

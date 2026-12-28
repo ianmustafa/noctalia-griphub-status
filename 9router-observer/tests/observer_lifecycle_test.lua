@@ -547,7 +547,55 @@ do
   assertTrue(silentFreshAt - silentReachableAt <= 60, "silent stream meets one-minute target")
 end
 
--- 4b. Worst bounded request path: a request that stalls across reachability at
+-- 4b. An initial stream that never sends any line is replaced safely within
+-- one minute of reachability, instead of waiting for a 75 s start timeout.
+do
+  local h = newHarness({ now = 6000 + 100 })
+  h.controller:start()
+  h.loginCalls[1].respond({ outcome = "success", cookie = "auth_token=initial-stream-cookie" })
+  local initialStream = h.streamCalls[1]
+  assertTrue(initialStream ~= nil, "initial silent stream starts")
+  local guard = 0
+  while true do
+    guard = guard + 1
+    assertTrue(guard < 20, "initial usage and quota responses converge")
+    local pending = h.pendingStats("today")
+      or h.pendingStats("24h") or h.pendingStats("7d")
+      or h.pendingStats("30d") or h.pendingStats("60d")
+    if pending ~= nil then
+      pending.respond({ ok = true, status = 200, body = {
+        totalRequests = 1, totalCost = 0.1, totalPromptTokens = 10,
+        totalCompletionTokens = 5, totalCachedTokens = 0, byModel = {},
+      } })
+    else
+      local providers = h.pendingProviders()
+      if providers == nil then break end
+      providers.respond({ ok = true, status = 200, body = { connections = {} } })
+    end
+  end
+  local reachableAt = 6100
+  local freshAt = nil
+  for at = reachableAt, reachableAt + 60 do
+    h.setNow(at)
+    h.controller:update()
+    local stream = h.latestStream()
+    if stream ~= nil and stream ~= initialStream then
+      h.sendSnapshot(stream)
+    end
+    local state = h.controller:getState()
+    if state.activity_freshness == "fresh"
+      and (state.activity_updated_at or 0) >= reachableAt then
+      freshAt = at
+      break
+    end
+  end
+  assertTrue(freshAt ~= nil, "initial silent stream replaced within one minute of reachability")
+  assertTrue(freshAt - reachableAt <= 60,
+    "initial stream start timeout meets one-minute target, recovered at " .. tostring(freshAt))
+  assertEqual(initialStream.stopped, true, "silent initial stream stopped before replacement")
+end
+
+-- 4c. Worst bounded request path: a request that stalls across reachability at
 -- the capped retry delay is replaced by the 35 s watchdog and retried 20 s
 -- later, still reaching fresh status within one minute.
 do
@@ -731,6 +779,19 @@ do
   end
   assertTrue(h.getMaxActiveHttp() <= HTTP_CONCURRENCY_LIMIT,
     "peak real data HTTP concurrency stays bounded, got " .. tostring(h.getMaxActiveHttp()))
+
+  -- Advancing past the plugin request watchdog must not free slots while the
+  -- host operations are still physically live, and recovery must wait for real
+  -- host completions instead of overrunning the physical concurrency cap.
+  local beforeWatchdog = #h.httpCalls
+  h.setNow(8045)
+  h.controller:update()
+  assertEqual(#h.httpCalls, beforeWatchdog,
+    "request watchdog does not launch work while physical slots remain occupied")
+  assertTrue(h.getActiveHttp() <= HTTP_CONCURRENCY_LIMIT,
+    "watchdog keeps real in-flight count bounded, got " .. tostring(h.getActiveHttp()))
+  assertTrue(h.getMaxActiveHttp() <= HTTP_CONCURRENCY_LIMIT,
+    "watchdog never raises peak real concurrency, got " .. tostring(h.getMaxActiveHttp()))
 
   -- Complete older physical requests; queued work for the latest generation
   -- starts only as real slots become available.

@@ -135,25 +135,36 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   liveness clock. An idle stream that only receives heartbeats stays connected
   and is never treated as failed just because no request activity occurred.
 - **Silent streams are replaced.** A stream that receives no line for 50 s
-  after its last line (allowing one missed 25 s heartbeat plus slack) or 75 s
-  before its first line (to allow the initial heavy snapshot) is stopped and
-  replaced with bounded reconnect backoff (2 s, doubling to 20 s, reset by a
-  received line). This is also the conservative fallback when a server or proxy
-  provides no usable heartbeat evidence. If stream support is unavailable,
+  after its last line (allowing one missed 25 s heartbeat plus slack) or 50 s
+  before its first line is stopped and replaced with bounded reconnect backoff
+  (2 s, doubling to 20 s, reset by a received line). A slow server or lifecycle
+  can still delay the first line, but the deadline itself no longer exceeds the
+  one-minute target. This is also the conservative fallback when a server or
+  proxy provides no usable heartbeat evidence. If stream support is unavailable,
   Observer reports reconnecting and keeps using periodic REST polls.
 - **Requests have watchdogs and real concurrency bounds.** Usage and quota HTTP
-  requests are abandoned after 35 s without a callback and retried with the
-  same 2–20 s paced backoff. Per-cycle work is sequential (five usage periods,
-  then active quota accounts). At most 6 real data HTTP requests may be
-  outstanding at once across sessions and generations; superseded callbacks
-  are ignored by generation invalidation, but their physical slots stay
-  occupied until the callback arrives or the watchdog releases them. Auth
-  operations (password login, CLI-token probe and remembered-password lookup)
-  are capped at 2 real operations with the latest refresh queued, so repeated
-  refreshes or wakes cannot accumulate ignored login processes. Replacing a
-  stream always stops the previous handle first, leaving at most one active
-  stream. A manual Refresh restarts stuck stream, usage, quota or auth work
-  immediately without exceeding these caps.
+  requests are abandoned logically after 35 s without a callback and retried
+  with the same 2–20 s paced backoff. Per-cycle work is sequential (five usage
+  periods, then active quota accounts). At most 6 real data HTTP requests may
+  be outstanding at once across sessions and generations. Superseded callbacks
+  are ignored by generation invalidation, and their physical slots stay
+  occupied until the host request callback arrives (or dispatch is rejected);
+  the watchdog does not free them early. `noctalia.http()` only returns a
+  boolean and exposes no cancellation handle or per-request timeout option
+  (`noctalia.httpStream()` is the only API with `stop()`). Noctalia's own
+  native HTTP client applies a 30 s total / 10 s connect libcurl timeout in the
+  reviewed v5.4.0–v5.8.0 sources, which normally releases a stalled physical
+  request before the 35 s watchdog, but that timeout is an implementation
+  detail rather than a documented plugin API guarantee. If a host adapter never
+  calls back, the remaining slots stay occupied and newer HTTP work waits
+  rather than exceeding the physical concurrency cap; that is a stated
+  limitation, not silently bypassed. Auth operations (password login,
+  CLI-token probe and remembered-password lookup) are capped at 2 real
+  operations with the latest refresh queued, so repeated refreshes or wakes
+  cannot accumulate ignored login processes. Replacing a stream always stops
+  the previous handle first, leaving at most one active stream. A manual
+  Refresh restarts stuck stream, usage, quota or auth work immediately without
+  exceeding these caps.
 - **Supported 0.6.5 frames are reconciled.** Unnamed `data:` frames overlay only
   live `activeRequests`/`recentRequests` fields; stream all-period totals never
   overwrite period REST totals. `event: activity` provider arrays are parsed
@@ -176,22 +187,29 @@ These timing defaults are internal and are not user settings. They are chosen
 for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target after
 9Router is reachable with valid authentication:
 
-- Auth and request retry waits cap at 20 s; login `curl` is bounded at 15 s
-  (20 s subprocess timeout) and the plugin watchdogs are 35 s, so the worst
+- Auth and logical request retry waits cap at 20 s; login `curl` is bounded at
+  15 s (20 s subprocess timeout) and the plugin cycle watchdog is 35 s, so the
   bounded callback-loss path is 35 + 20 = 55 s, under one minute. Normal
-  reachable responses finish much sooner.
+  reachable responses finish much sooner. This assumes the host eventually
+  delivers a callback (the reviewed native client's 30 s transport timeout
+  normally does); a host that never completes or calls back an HTTP request
+  cannot be cancelled or timed out by the plugin and will block queued HTTP work
+  once the six physical slots are occupied.
 - Silent-stream liveness is 50 s plus the initial 2 s reconnect delay = 52 s
   from the last line. Reconnect waits cap at 20 s after repeated failures.
-- The 75 s stream-start timeout applies only when a connection is accepted but
-  never sends its initial snapshot. A slow server, buffering reverse proxy or
-  rate limiting can therefore exceed one minute; configure `proxy_buffering
-  off` and treat that as an external limitation rather than silently weakening
-  the 50 s line deadline or the one-minute target. Live VPS/Tailscale
-  validation is tracked separately.
+- The stream-start deadline is also 50 s, so an accepted connection that never
+  sends its initial line is replaced after the 50 s deadline plus the 2 s
+  initial reconnect delay, inside the one-minute target. A slow server,
+  buffering reverse proxy or rate limiting can still prevent any line from
+  arriving on every attempt; configure `proxy_buffering off` and treat that as
+  an external limitation rather than weakening the deadlines or claiming a
+  guarantee for abnormal external conditions. Live VPS/Tailscale validation is
+  tracked separately and has not been performed in this offline environment.
 - Automated controlled-clock checks assert fresh status within 60 s of
-  reachability for delayed boot connectivity, sustained outage retry and
-  silent-stream replacement, and cover wake recovery with `onResume()` and
-  with no resume callback at all.
+  reachability for delayed boot connectivity, sustained outage retry, silent
+  stream replacement and a silent initial stream start, and cover wake recovery
+  with `onResume()` and with no resume callback at all. They also assert the
+  physical HTTP concurrency cap while watchdogs and repeated refreshes run.
 
 ## Authentication modes
 
