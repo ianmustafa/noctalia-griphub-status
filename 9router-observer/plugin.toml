@@ -1,12 +1,12 @@
 id = "ianmustafa/9router-observer"
 name = "9Router Observer"
-version = "0.1.0"
+version = "0.2.0"
 plugin_api = 43
 author = "ianmustafa"
 license = "MIT"
 icon = "route"
-description = "Community-maintained 9Router Observer with fresh password setup and clear connection states."
-dependencies = ["curl", "secret-tool"]
+description = "Community-maintained 9Router Observer with live activity, last model, usage and quotas."
+dependencies = ["curl", "secret-tool", "xdg-open"]
 tags = ["ai", "indicator", "bar", "panel", "service", "utility"]
 
 [[setting]]
@@ -41,6 +41,31 @@ label_key = "settings.cli_token_path.label"
 description_key = "settings.cli_token_path.description"
 default = "~/.9router"
 visible_when = { key = "auth_mode", values = ["cli_token"] }
+
+[[setting]]
+key = "refresh_seconds"
+type = "int"
+label_key = "settings.refresh_seconds.label"
+description_key = "settings.refresh_seconds.description"
+default = 5
+min = 2
+max = 120
+
+[[setting]]
+key = "show_model_label"
+type = "bool"
+label_key = "settings.show_model_label.label"
+description_key = "settings.show_model_label.description"
+default = true
+
+[[setting]]
+key = "busy_hold_seconds"
+type = "int"
+label_key = "settings.busy_hold_seconds.label"
+description_key = "settings.busy_hold_seconds.description"
+default = 12
+min = 3
+max = 60
 
 [[service]]
 id = "service"

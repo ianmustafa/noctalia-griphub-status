@@ -80,6 +80,7 @@ function M.new(adapters)
   local secretStore = adapters.secretStore or {}
   local publish = adapters.publish
   local clock = adapters.clock
+  local data = adapters.data
 
   local self = {
     generation = 0,
@@ -116,7 +117,7 @@ function M.new(adapters)
   end
 
   function self:snapshot()
-    return {
+    local snapshot = {
       status = self.status,
       reason = self.reason,
       base_url = self.base_url,
@@ -127,6 +128,13 @@ function M.new(adapters)
       storage_warning = self.storage_warning,
       updated_at = self.updated_at,
     }
+    if data ~= nil and type(data.snapshot) == "function" then
+      local dataState = data:snapshot()
+      if type(dataState) == "table" then
+        for key, value in pairs(dataState) do snapshot[key] = value end
+      end
+    end
+    return snapshot
   end
 
   function self:emit()
@@ -152,6 +160,33 @@ function M.new(adapters)
     return self:setState("connected", reason)
   end
 
+  function self:authHeaders(accept)
+    local headers = { "Accept: " .. (accept or "application/json") }
+    if self.auth_mode == "cli_token" then
+      if self.cliToken ~= nil and self.cliToken ~= "" then
+        headers[#headers + 1] = "x-9r-cli-token: " .. self.cliToken
+      end
+    elseif self.sessionCookie ~= nil and self.sessionCookie ~= "" then
+      headers[#headers + 1] = "Cookie: " .. self.sessionCookie
+    end
+    return headers
+  end
+
+  function self:startData()
+    if data == nil or type(data.setSession) ~= "function" or self.base_url == "" then return end
+    data:setSession(self.base_url, function(accept) return self:authHeaders(accept) end)
+  end
+
+  function self:handleUnauthorized(reason)
+    if self.status ~= "connected" then return end
+    self.generation = self.generation + 1
+    self.loginInFlight = false
+    self.sessionCookie = nil
+    self.cliToken = nil
+    self:setState("authentication_required", reason or "Session expired")
+    if data ~= nil and type(data.reset) == "function" then data:reset() end
+  end
+
   function self:startLogin(password, fromStored, remember, generation)
     self.loginInFlight = true
     self:setState("connecting", "Signing in")
@@ -174,6 +209,7 @@ function M.new(adapters)
           self.storage_status = "pending"
           self.remembered = false
           self:setState("connected", nil)
+          self:startData()
           if type(secretStore.store) == "function" then
             secretStore.store(self.base_url, password, function(storeResult)
               if generation ~= self.generation then return end
@@ -200,6 +236,7 @@ function M.new(adapters)
           self.storage_warning = nil
         end
         self:setConnected(nil)
+        self:startData()
       elseif outcome == "rejected" then
         self.sessionCookie = nil
         self:setState("authentication_required", result.reason or "Authentication required")
@@ -239,6 +276,7 @@ function M.new(adapters)
         self:setState("authentication_required", "CLI token rejected")
       elseif status ~= nil and status >= 200 and status < 300 then
         self:setConnected(nil)
+        self:startData()
       elseif status == 429 then
         self:setState("connection_error", "9Router is rate limiting requests")
       elseif status == 404 or status == 405 or status == 501 then
@@ -257,6 +295,8 @@ function M.new(adapters)
   end
 
   function self:initialize()
+    local previousBase = self.base_url
+    local previousMode = self.auth_mode
     self.generation = self.generation + 1
     local generation = self.generation
     self.loginInFlight = false
@@ -267,6 +307,7 @@ function M.new(adapters)
     self.storage_warning = nil
     self.status = "unconfigured"
     self.reason = nil
+    if data ~= nil and type(data.stop) == "function" then data:stop() end
 
     local mode = trim(self:getConfig("auth_mode"))
     if mode ~= "password" and mode ~= "cli_token" then mode = "password" end
@@ -277,10 +318,15 @@ function M.new(adapters)
     local base, baseErr = normalizeBaseUrl(self:getConfig("base_url") or DEFAULT_BASE_URL)
     if base == nil then
       self.base_url = ""
+      if data ~= nil and type(data.reset) == "function" and previousBase ~= "" then data:reset() end
       self:setUnconfigured(baseErr or "Server URL is invalid")
       return
     end
     self.base_url = base
+    if data ~= nil and type(data.reset) == "function"
+      and previousBase ~= "" and (previousBase ~= self.base_url or previousMode ~= self.auth_mode) then
+      data:reset()
+    end
 
     if mode == "cli_token" then
       local cliPathSetting = trim(self:getConfig("cli_token_path"))
@@ -359,13 +405,68 @@ function M.new(adapters)
     return self:initialize()
   end
 
+  function self:refresh()
+    if self.status == "connected" and data ~= nil and type(data.refresh) == "function" then
+      return data:refresh()
+    end
+    self:retry()
+    return true
+  end
+
+  function self:refreshQuotas()
+    if data ~= nil and type(data.refreshQuotas) == "function" then
+      return data:refreshQuotas()
+    end
+    return false
+  end
+
+  function self:logout()
+    self.generation = self.generation + 1
+    local generation = self.generation
+    self.loginInFlight = false
+    self.sessionCookie = nil
+    self.cliToken = nil
+    self.remembered = false
+    self.storage_status = "not_requested"
+    self.storage_warning = nil
+    local scope = self.base_url
+    self:setState("authentication_required", "Signed out")
+    if data ~= nil and type(data.reset) == "function" then data:reset() end
+    if self.auth_mode == "password" and self.remember_password and scope ~= ""
+      and type(secretStore.clear) == "function" then
+      secretStore.clear(scope, function(result)
+        if generation ~= self.generation then return end
+        if not (type(result) == "table" and result.ok == true) then
+          self.storage_status = "failed"
+          self.storage_warning = "Could not remove the remembered password from the system secret store"
+          self:emit()
+        end
+      end)
+    end
+    return true
+  end
+
+  function self:update()
+    if data ~= nil and type(data.update) == "function" then data:update() end
+  end
+
   function self:stop()
     self.generation = self.generation + 1
     self.loginInFlight = false
+    if data ~= nil and type(data.stop) == "function" then data:stop() end
   end
 
   function self:getState()
     return self:snapshot()
+  end
+
+  if data ~= nil then
+    if type(data.setOnChange) == "function" then
+      data:setOnChange(function() self:emit() end)
+    end
+    if type(data.setOnUnauthorized) == "function" then
+      data:setOnUnauthorized(function(reason) self:handleUnauthorized(reason) end)
+    end
   end
 
   return self

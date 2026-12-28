@@ -130,6 +130,40 @@ function M.new(adapters)
     return true
   end
 
+  function self:clear(scope, callback)
+    local function finish(result)
+      if type(callback) == "function" then callback(result) end
+    end
+    if type(scope) ~= "string" or scope == "" or type(run) ~= "function" then
+      finish({ ok = false, error = "unavailable" })
+      return false
+    end
+    local argv = { "secret-tool", "clear", "service", SERVICE_NAME, "server", scope }
+    local delivered = false
+    local function deliver(result)
+      if delivered then return end
+      delivered = true
+      finish(result)
+    end
+    local ok, accepted = pcall(run, argv, function(result)
+      if type(result) ~= "table" or result.timedOut == true then
+        deliver({ ok = false, error = "unavailable" })
+        return
+      end
+      local exitCode = tonumber(result.exitCode)
+      if exitCode == 0 or exitCode == 1 then
+        deliver({ ok = true })
+        return
+      end
+      deliver({ ok = false, error = "unavailable" })
+    end, LOOKUP_TIMEOUT_MS)
+    if not ok or accepted ~= true then
+      deliver({ ok = false, error = "unavailable" })
+      return false
+    end
+    return true
+  end
+
   return self
 end
 

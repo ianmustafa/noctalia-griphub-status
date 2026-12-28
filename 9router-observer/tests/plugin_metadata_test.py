@@ -14,7 +14,7 @@ readme = (ROOT / "README.md").read_text()
 assert manifest["id"] == "ianmustafa/9router-observer"
 assert manifest["name"] == "9Router Observer"
 assert manifest["plugin_api"] == 43
-assert manifest["version"] == "0.1.0"
+assert manifest["version"] == "0.2.0"
 assert manifest["author"] == "ianmustafa"
 assert manifest["license"] == "MIT"
 assert manifest["icon"] == "route"
@@ -28,13 +28,15 @@ for required_file in (
     "widget.luau",
     "panel.luau",
     "observer_controller.luau",
+    "observer_data.luau",
+    "observer_format.luau",
     "auth_client.luau",
     "secret_store.luau",
     "sha256.luau",
 ):
     assert (ROOT / required_file).is_file(), f"missing plugin file {required_file}"
 
-required_dependencies = {"curl", "secret-tool"}
+required_dependencies = {"curl", "secret-tool", "xdg-open"}
 assert required_dependencies.issubset(set(manifest.get("dependencies", [])))
 
 entries = {
@@ -47,7 +49,10 @@ assert entries["widget"] == [("widget", "widget.luau")]
 assert entries["panel"] == [("panel", "panel.luau")]
 
 settings = {setting["key"]: setting for setting in manifest["setting"]}
-assert set(settings) == {"auth_mode", "base_url", "remember_password", "cli_token_path"}
+assert set(settings) == {
+    "auth_mode", "base_url", "remember_password", "cli_token_path",
+    "refresh_seconds", "show_model_label", "busy_hold_seconds",
+}
 
 auth_mode = settings["auth_mode"]
 assert auth_mode["type"] == "select"
@@ -69,6 +74,20 @@ cli_path = settings["cli_token_path"]
 assert cli_path["type"] == "folder"
 assert cli_path["default"] == "~/.9router"
 assert cli_path["visible_when"] == {"key": "auth_mode", "values": ["cli_token"]}
+
+refresh = settings["refresh_seconds"]
+assert refresh["type"] == "int"
+assert refresh["default"] == 5
+assert (refresh["min"], refresh["max"]) == (2, 120)
+
+show_model = settings["show_model_label"]
+assert show_model["type"] == "bool"
+assert show_model["default"] is True
+
+busy_hold = settings["busy_hold_seconds"]
+assert busy_hold["type"] == "int"
+assert busy_hold["default"] == 12
+assert (busy_hold["min"], busy_hold["max"]) == (3, 60)
 
 # API 43 cannot use secret settings (API 47); the password must not be a plain
 # settings value either. Observer accepts passwords through the masked panel input
@@ -109,6 +128,44 @@ required_translation_keys = (
     "tooltip.connected",
     "tooltip.connection_error",
     "tooltip.authentication_required",
+    "status.unavailable",
+    "status.no_requests",
+    "status.idle",
+    "status.request_in_flight",
+    "tooltip.last_model",
+    "tooltip.provider",
+    "tooltip.activity",
+    "tooltip.usage",
+    "tooltip.quotas",
+    "tooltip.updated",
+    "panel.unavailable",
+    "panel.usage_unavailable",
+    "panel.activity_unavailable",
+    "panel.models_usage",
+    "panel.no_models_period",
+    "panel.quota_tracker",
+    "panel.quotas_unavailable",
+    "panel.quota_account_unavailable",
+    "panel.no_quotas",
+    "panel.quota_used",
+    "panel.unlimited",
+    "panel.open_dashboard",
+    "panel.refresh",
+    "panel.logout",
+    "panel.updated_at",
+    "tab.activity",
+    "tab.models",
+    "tab.quotas",
+    "period.today",
+    "period.24h",
+    "period.7d",
+    "period.30d",
+    "period.60d",
+    "time.just_now",
+    "time.seconds_ago",
+    "time.minutes_ago",
+    "time.hours_ago",
+    "time.days_ago",
 )
 for key in required_translation_keys:
     value = translations.get(key)
@@ -123,6 +180,8 @@ runtime_sources = "\n".join(
         "widget.luau",
         "panel.luau",
         "observer_controller.luau",
+        "observer_data.luau",
+        "observer_format.luau",
         "auth_client.luau",
         "secret_store.luau",
         "sha256.luau",
@@ -144,6 +203,8 @@ for name in (
     "widget.luau",
     "panel.luau",
     "observer_controller.luau",
+    "observer_data.luau",
+    "observer_format.luau",
     "auth_client.luau",
     "secret_store.luau",
     "sha256.luau",
@@ -172,6 +233,20 @@ required_documentation = (
     "not official Noctalia",
     "curl",
     "Linux",
+    "xdg-open",
+    "Activity",
+    "Models",
+    "Quota Tracker",
+    "Unavailable",
+    "right-click",
+    "middle-click",
+    "refresh_seconds",
+    "show_model_label",
+    "busy_hold_seconds",
+    "last model",
+    "Provider quota",
+    "system secret store",
+    "Log out",
 )
 for phrase in required_documentation:
     assert phrase.lower() in readme.lower(), f"README missing {phrase!r}"
