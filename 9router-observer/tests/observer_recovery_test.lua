@@ -27,6 +27,8 @@ local function newHarness(options)
   local httpCalls = {}
   local streamCalls = {}
   local changeCount = 0
+  local activeHttp = 0
+  local maxActiveHttp = 0
   local data
   local harness = {
     settings = settings,
@@ -35,6 +37,8 @@ local function newHarness(options)
     decoded = decoded,
     setNow = function(value) now = value end,
     getChangeCount = function() return changeCount end,
+    getActiveHttp = function() return activeHttp end,
+    getMaxActiveHttp = function() return maxActiveHttp end,
   }
   data = ObserverData.new({
     host = {
@@ -46,7 +50,19 @@ local function newHarness(options)
     },
     clock = function() return now end,
     http = function(request, callback)
-      httpCalls[#httpCalls + 1] = { request = request, callback = callback, done = false }
+      local call = { request = request, callback = callback, done = false, finished = false }
+      httpCalls[#httpCalls + 1] = call
+      activeHttp = activeHttp + 1
+      if activeHttp > maxActiveHttp then maxActiveHttp = activeHttp end
+      local function complete(response)
+        if call.finished then return end
+        call.finished = true
+        call.done = true
+        activeHttp = activeHttp - 1
+        callback(response)
+      end
+      call.callback = complete
+      call.respond = complete
       if options.httpAcceptReturn ~= nil then return options.httpAcceptReturn end
       return true
     end,
@@ -227,6 +243,11 @@ end
 do
   local h = newHarness({ now = 1000 })
   h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function heartbeat()
+    stream.onLine(": ping")
+    stream.onLine("")
+  end
   respondStatsCycle(h, usagePayload(5))
   local fresh = h.data:snapshot()
   assertEqual(fresh.usage_freshness, "fresh", "completed stats cycle is fresh")
@@ -238,15 +259,18 @@ do
 
   -- The next periodic cycle starts a fresh request and then stalls silently.
   h.setNow(1030)
+  heartbeat()
   h.data:update()
   local stalled = pendingStats(h, "today")
   assertTrue(stalled ~= nil, "periodic poll starts a new stats cycle")
   assertEqual(#statsRequests(h, "today"), 2, "second today request issued")
   respondEmptyQuotas(h)
   h.setNow(1065)
+  heartbeat()
   h.data:update()
   assertEqual(#statsRequests(h, "today"), 2, "request at watchdog deadline is still in flight")
   h.setNow(1066)
+  heartbeat()
   h.data:update()
   local expired = h.data:snapshot()
   assertEqual(expired.usage_freshness, "stale", "stalled usage becomes stale")
@@ -258,6 +282,7 @@ do
   assertEqual(#statsRequests(h, "today"), 2, "expiry waits for paced retry")
 
   h.setNow(1068)
+  heartbeat()
   h.data:update()
   local retry = pendingStats(h, "today")
   assertTrue(retry ~= nil, "usage retry starts after initial backoff")
@@ -553,12 +578,23 @@ do
   assertEqual(h.streamCalls[7].stopped, false, "latest stream remains active")
   assertTrue(#h.httpCalls <= 6, "rapid repeated refreshes keep data HTTP bounded")
   local boundedCalls = #h.httpCalls
+  assertEqual(h.getActiveHttp(), boundedCalls, "bounded data requests are physically live")
+  assertEqual(h.getMaxActiveHttp(), boundedCalls, "physical concurrency reaches but does not exceed cap")
 
-  -- Once the old physical requests expire, the queued latest generation runs.
+  -- Watchdog timeout must not release slots while host requests are physically
+  -- live; the host callback is what frees a physical request.
   h.setNow(7036)
   h.data:update()
-  assertTrue(#h.httpCalls > boundedCalls, "watchdog releases slots for latest queued refresh")
+  assertEqual(#h.httpCalls, boundedCalls, "watchdog keeps physically live slots occupied")
+  assertEqual(h.getActiveHttp(), boundedCalls, "watchdog preserves physical concurrency accounting")
+  assertEqual(h.getMaxActiveHttp(), boundedCalls, "watchdog does not overrun physical concurrency")
+
+  -- Completing two superseded physical callbacks releases slots for queued work.
+  h.httpCalls[3].respond({ ok = false, status = 0, body = "" })
+  h.httpCalls[4].respond({ ok = false, status = 0, body = "" })
+  assertEqual(#h.httpCalls, boundedCalls + 2, "physical completions release slots for queued latest work")
   assertTrue(#h.httpCalls <= 8, "queued latest generation remains bounded")
+  assertTrue(h.getMaxActiveHttp() <= 6, "physically live requests never exceed concurrency cap")
   local todayRequests = statsRequests(h, "today")
   local latestToday = todayRequests[#todayRequests] and todayRequests[#todayRequests].call
   local latestProviders = providerRequests(h)
@@ -586,12 +622,17 @@ do
   assertEqual(final.usage_freshness, "fresh", "latest refresh is fresh")
   assertEqual(#final.quotas, 0, "late old provider list ignored")
   assertEqual(final.quotas_freshness, "fresh", "latest quota result retained")
+  assertTrue(h.getMaxActiveHttp() <= 6, "physical data HTTP concurrency stayed bounded")
 end
 
 -- 6. A stream with no liveness evidence is conservatively replaced within a
 -- bounded deadline, and stream reconnect retries are paced and capped.
 do
   local h = newHarness({ now = 8000, config = { refresh_seconds = 120 } })
+  h.decoded["stream-start-recovered"] = {
+    activeRequests = {},
+    recentRequests = {},
+  }
   h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
   respondStatsCycle(h, {
     totalRequests = 1, totalCost = 0, totalPromptTokens = 0,
@@ -601,33 +642,39 @@ do
   assertEqual(#h.streamCalls, 1, "initial stream active")
   assertEqual(h.streamCalls[1].stopped, false, "initial stream not stopped")
 
-  h.setNow(8075)
+  h.setNow(8050)
   h.data:update()
   assertEqual(#h.streamCalls, 1, "stream start deadline is inclusive")
   assertEqual(h.streamCalls[1].stopped, false, "stream at start deadline still active")
-  h.setNow(8076)
+  h.setNow(8051)
   h.data:update()
-  assertEqual(h.streamCalls[1].stopped, true, "silent stream stopped after start deadline")
+  assertEqual(h.streamCalls[1].stopped, true, "silent stream stopped within one-minute target")
   local silent = h.data:snapshot()
   assertEqual(silent.activity_freshness, "unavailable", "never-fetched activity stays unavailable")
   assertTrue(silent.activity_reason ~= nil and silent.activity_reason ~= "", "stream fallback reason recorded")
   assertEqual(silent.reconnecting, true, "silent stream reports reconnecting")
 
-  h.setNow(8078)
+  h.setNow(8053)
   h.data:update()
   assertEqual(#h.streamCalls, 2, "silent stream replaced after initial backoff")
+  sendStreamFrame(h.streamCalls[2], "stream-start-recovered")
+  local recoveredStart = h.data:snapshot()
+  assertEqual(recoveredStart.activity_freshness, "fresh", "replacement stream restores fresh activity")
+  local recoveredAt = recoveredStart.activity_updated_at
+  assertTrue(recoveredAt ~= nil and recoveredAt - 8000 <= 60,
+    "initial silent stream recovers fresh within one minute, got " .. tostring(recoveredAt))
   h.streamCalls[2].onClose({ ok = true, status = 200 })
-  h.setNow(8081)
+  h.setNow(8054)
   h.data:update()
   assertEqual(#h.streamCalls, 2, "second consecutive failure waits backoff")
-  h.setNow(8082)
+  h.setNow(8055)
   h.data:update()
   assertEqual(#h.streamCalls, 3, "second consecutive failure backs off to 4s")
   h.streamCalls[3].onClose({ ok = true, status = 200 })
-  h.setNow(8089)
+  h.setNow(8058)
   h.data:update()
   assertEqual(#h.streamCalls, 3, "third consecutive failure waits backoff")
-  h.setNow(8090)
+  h.setNow(8059)
   h.data:update()
   assertEqual(#h.streamCalls, 4, "third consecutive failure backs off to 8s")
 
@@ -635,15 +682,15 @@ do
   h.streamCalls[4].onLine(": ping")
   h.streamCalls[4].onLine("")
   h.streamCalls[4].onClose({ ok = true, status = 200 })
-  h.setNow(8091)
+  h.setNow(8060)
   h.data:update()
   assertEqual(#h.streamCalls, 4, "post-heartbeat failure waits initial backoff")
-  h.setNow(8092)
+  h.setNow(8061)
   h.data:update()
   assertEqual(#h.streamCalls, 5, "post-heartbeat failure resets backoff to 2s")
 
   -- Repeated failures double up to the 20s cap.
-  local expectedNext = { 8096, 8104, 8120, 8140, 8160 }
+  local expectedNext = { 8065, 8073, 8089, 8109, 8129 }
   local expectedStreams = { 6, 7, 8, 9, 10 }
   for index, nextAt in ipairs(expectedNext) do
     h.streamCalls[#h.streamCalls].onClose({ ok = true, status = 200 })
