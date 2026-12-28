@@ -57,11 +57,35 @@ still continues for the current run. A password save failure never turns a
 valid session into a failed login. Secret-store errors and process output are
 not shown with credential material.
 
-Fresh setup keeps credentials scoped to the configured server URL. Changing the
-server address uses only that new server's stored entry; Monitor entries and
-other servers' secrets are not reused. Login uses `curl` with redirects
-disabled (`-L` is not passed), and the JSON password payload is passed through
-an owner-only temporary file in the plugin data directory rather than argv.
+Fresh setup keeps credentials scoped to the configured server URL. An explicit
+server-address change authorizes trying the current remembered password against
+the newly configured address; login redirects and discovered addresses are
+never followed or given credentials. Stored credentials remain separately
+scoped: success saves the password under the new server's own keyring entry
+when remembering is enabled, and the old server's entry is left untouched.
+Without a current remembered password, only the new server's own stored entry
+is loaded. Login uses `curl` with redirects disabled (`-L` is not passed), and
+the JSON password payload is passed through an owner-only temporary file in the
+plugin data directory rather than argv.
+
+### Session recovery and password changes
+
+Session rejection (for example HTTP 401/403 from an authenticated request) starts
+a fresh login with the current remembered password when one is available. If it
+is unavailable, Observer asks for a password instead of inventing credentials.
+Transport failures are treated as connection problems: the session stays in
+`connection_error` rather than `authentication_required`, and periodic service
+updates retry with short bounded backoff (2 seconds initially, capped at 30
+seconds). Connected sessions are not retried.
+
+An explicitly rejected password stops automatic submission and leaves the panel
+prompting for correction. Entering a replacement password starts a fresh login
+and replaces any previous in-memory or remembered credential; an old cookie or
+password is never used as a fallback after rejection. A successful replacement
+is saved under the same server scope when remembering is enabled, and the old
+stored entry is cleared if the replacement is rejected. A failed substitution
+of the password still leaves the connection usable for the current run and
+keeps its storage warning visible after session renewal.
 
 ## Authentication modes
 
@@ -76,8 +100,9 @@ Tailscale). Observer reads the server status from:
 - `connection_error`: the server could not be reached or returned a transport
   or server error. This is distinct from rejected credentials.
 - `authentication_required`: the server was reached but rejected the
-  credentials (for example HTTP 401) or requires login. Rejection is not
-  automatically resubmitted; enter a replacement password explicitly.
+  credentials (for example HTTP 401) or requires login. Session rejection renews
+  automatically when a remembered password is available; an explicit credential
+  rejection is not resubmitted and asks for a replacement password.
 - `connected`: login succeeded or the authenticated probe succeeded.
 
 ### CLI token
@@ -130,6 +155,7 @@ lua tests/observer_controller_test.lua
 lua tests/auth_client_test.lua
 lua tests/secret_store_test.lua
 lua tests/service_wiring_test.lua
+lua tests/service_auth_wiring_test.lua
 python3 tests/plugin_metadata_test.py
 ```
 

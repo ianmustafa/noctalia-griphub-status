@@ -98,4 +98,8 @@ for path in pairs(files) do
   assertTrue(not contains(path, "wiring-secret-password"), "password absent from temp path")
 end
 
+assertEqual(type(update), "function", "service exposes periodic update tick")
+assertEqual(type(onConfigChanged), "function", "service handles config changes")
+assertEqual(type(onExit), "function", "service handles shutdown")
+
 print("service wiring tests passed")

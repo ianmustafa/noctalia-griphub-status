@@ -54,7 +54,7 @@ local function newHarness(options)
   local emits = {}
   local loginCalls = {}
   local httpCalls = {}
-  local secretStoreCalls = { load = {}, store = {} }
+  local secretStoreCalls = { load = {}, store = {}, erase = {} }
   local files = options.files or {}
   local controller
   local harness = {
@@ -76,6 +76,11 @@ local function newHarness(options)
       secretStoreCalls.store[#secretStoreCalls.store + 1] = { scope = scope, secret = secret }
       if options.storeHandler then return options.storeHandler(scope, secret, callback) end
       callback(options.storeResult or { ok = true })
+    end,
+    erase = function(scope, callback)
+      secretStoreCalls.erase[#secretStoreCalls.erase + 1] = { scope = scope }
+      if options.eraseHandler then return options.eraseHandler(scope, callback) end
+      callback(options.eraseResult or { ok = true })
     end,
   }
   controller = Controller.new({
@@ -470,10 +475,12 @@ do
   assertSecretsAbsent(h.emits, { "first-server-secret", "old-server-cookie", "second-password" }, "config change state")
 end
 
--- 16. Changing to another server never reuses the previous server's stored secret scope.
+-- 16. An explicit server-address change tries the current remembered password on
+-- the new server and stores it under the new server's separate scope.
 do
   local settings = config({ remember_password = true, base_url = "http://first.example:20128" })
   local loadCalls = {}
+  local storeCalls = {}
   local h = newHarness({
     config = settings,
     loadHandler = function(scope, callback)
@@ -484,16 +491,55 @@ do
         callback({ ok = true, secret = nil })
       end
     end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+    end,
   })
   h.controller:start()
   assertEqual(loadCalls[1], "http://first.example:20128", "first server secret lookup")
+  assertEqual(#h.loginCalls, 1, "first server login started")
+  settings.base_url = "http://second.example:20128"
+  h.controller:onConfigChanged()
+  assertEqual(h.controller:getState().status, "connecting", "new server login starts with remembered password")
+  assertEqual(#h.loginCalls, 2, "explicit server change authorizes one login on new address")
+  assertEqual(h.loginCalls[2].base_url, "http://second.example:20128", "login targets newly configured server")
+  assertEqual(h.loginCalls[2].password, "first-secret", "current remembered password tried on new server")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=old-cookie" })
+  assertEqual(h.controller:getState().status, "connecting", "old server callback cannot connect new server")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=new-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "new server login connects")
+  assertEqual(h.controller:getState().storage_status, "pending", "new server save scoped separately")
+  assertEqual(#storeCalls, 1, "credentials saved for new server scope")
+  assertEqual(storeCalls[1].scope, "http://second.example:20128", "stored under new server scope")
+  assertEqual(storeCalls[1].secret, "first-secret", "new server scope receives remembered password")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "new server credential saved")
+  assertSecretsAbsent(h.emits, { "first-secret", "old-cookie", "new-cookie" }, "server change state")
+end
+
+-- 16b. Without a current remembered password, the new server's own scoped secret is loaded.
+do
+  local settings = config({ remember_password = true, base_url = "http://first.example:20128" })
+  local loadCalls = {}
+  local h = newHarness({
+    config = settings,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = scope
+      if scope == "http://second.example:20128" then
+        callback({ ok = true, secret = "second-only-secret" })
+      else
+        callback({ ok = true, secret = nil })
+      end
+    end,
+  })
+  h.controller:start()
+  assertEqual(h.controller:getState().status, "unconfigured", "first server has no stored credential")
   settings.base_url = "http://second.example:20128"
   h.controller:onConfigChanged()
   assertEqual(loadCalls[2], "http://second.example:20128", "new server secret lookup is separately scoped")
-  assertEqual(h.controller:getState().status, "unconfigured", "new server without stored secret needs setup")
-  assertEqual(#h.loginCalls, 1, "new server does not reuse first server login")
-  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=first-cookie" })
-  assertEqual(h.controller:getState().status, "unconfigured", "first server callback cannot connect second server")
+  assertEqual(#h.loginCalls, 1, "new server stored credential starts login")
+  assertEqual(h.loginCalls[1].password, "second-only-secret", "only new server scoped secret is used")
+  assertEqual(h.loginCalls[1].base_url, "http://second.example:20128", "login targets new server")
 end
 
 -- 17. Empty password is not submitted.
@@ -503,6 +549,305 @@ do
   assertEqual(h.controller:login(""), false, "empty password is rejected")
   assertEqual(#h.loginCalls, 0, "empty password makes no login request")
   assertEqual(h.controller:getState().status, "unconfigured", "empty password leaves setup unconfigured")
+end
+
+-- 18. Session rejection renews with a remembered password; without one it asks for login.
+do
+  local stored = "remembered-session-secret"
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = stored },
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=first-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "remembered login connected")
+  h.controller:handleSessionRejected("Session expired")
+  assertEqual(h.controller:getState().status, "connecting", "session rejection starts remembered login")
+  assertEqual(#h.loginCalls, 2, "session rejection triggers one remembered login")
+  assertEqual(h.loginCalls[2].base_url, "http://localhost:20128", "renewal targets configured server")
+  assertEqual(h.loginCalls[2].password, stored, "renewal uses remembered password")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=renewed-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "renewed session is connected")
+  assertEqual(#h.secretStoreCalls.store, 0, "already remembered password is not stored again")
+  assertSecretsAbsent(h.emits, { stored, "first-cookie", "renewed-cookie" }, "session renewal state")
+
+  local fresh = newHarness({ config = config({ remember_password = false }) })
+  fresh.controller:start()
+  fresh.controller:handleSessionRejected("Session expired")
+  local rejected = fresh.controller:getState()
+  assertEqual(rejected.status, "authentication_required", "no remembered password requires login")
+  assertEqual(#fresh.loginCalls, 0, "no credentials are invented for session renewal")
+end
+
+-- 19. Connectivity failures retry automatically without showing login needed.
+do
+  local h = newHarness({ config = config({ remember_password = false }) })
+  h.controller:start()
+  h.controller:login("connectivity-secret")
+  h.loginCalls[1].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  assertEqual(h.controller:getState().status, "connection_error", "transport failure stays a connection problem")
+  assertEqual(#h.loginCalls, 1, "no immediate duplicate submission")
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 1, "same-time tick does not resubmit immediately")
+  h.setNow(220)
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 2, "due tick retries the login")
+  assertEqual(h.loginCalls[2].password, "connectivity-secret", "retry reuses the current replacement password")
+  assertEqual(h.loginCalls[2].base_url, "http://localhost:20128", "retry uses configured server")
+  assertEqual(h.controller:getState().status, "connecting", "retry reports connecting")
+  h.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  assertEqual(h.controller:getState().status, "connection_error", "second failure remains a connection problem")
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 2, "same-time tick after second failure is gated")
+  h.setNow(400)
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 3, "later tick retries again")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=recovered-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "retry recovers connection")
+  h.setNow(700)
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 3, "connected session is not retried")
+  assertSecretsAbsent(h.emits, { "connectivity-secret", "recovered-cookie" }, "connectivity retry state")
+
+  local stored = "renew-after-outage-secret"
+  local session = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = stored },
+  })
+  session.controller:start()
+  session.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=live-cookie" })
+  session.controller:handleSessionRejected("Session expired")
+  session.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  assertEqual(session.controller:getState().status, "connection_error", "failed renewal is a connection problem")
+  session.setNow(220)
+  session.controller:tick()
+  assertEqual(#session.loginCalls, 3, "failed renewal retries automatically")
+  assertEqual(session.loginCalls[3].password, stored, "renewal retry keeps remembered password")
+  session.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=renewed-cookie" })
+  assertEqual(session.controller:getState().status, "connected", "renewal retry succeeds")
+
+  local rejected = newHarness({ config = config({ remember_password = true }), loadResult = { ok = true, secret = "bad-stored" } })
+  rejected.controller:start()
+  rejected.loginCalls[1].callback({ outcome = "rejected", reason = "Password rejected" })
+  rejected.setNow(500)
+  rejected.controller:tick()
+  assertEqual(#rejected.loginCalls, 1, "rejected credentials are not retried by ticks")
+end
+
+-- 20. A replacement password does fresh login and rejected replacement never falls back.
+do
+  local oldPassword = "old-remembered-password"
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = oldPassword },
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "old remembered password connected")
+  assertEqual(h.controller:login("replacement-wrong"), true, "replacement login starts")
+  assertEqual(h.loginCalls[2].password, "replacement-wrong", "replacement submitted instead of old password")
+  h.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+  assertEqual(h.controller:getState().status, "authentication_required", "rejected replacement requires correction")
+  assertEqual(#h.secretStoreCalls.store, 0, "rejected replacement is not saved")
+  assertEqual(#h.secretStoreCalls.erase, 1, "rejected replacement clears the stale stored credential")
+  assertEqual(h.secretStoreCalls.erase[1].scope, "http://localhost:20128", "stale credential cleared only for its server")
+  h.setNow(500)
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 2, "rejected replacement is not retried automatically")
+  h.controller:handleSessionRejected("Session expired")
+  assertEqual(#h.loginCalls, 2, "rejected replacement cannot be auto-used for session renewal")
+  assertEqual(#h.secretStoreCalls.store, 0, "old password is not resubmitted to storage")
+
+  assertEqual(h.controller:login("replacement-good"), true, "corrected password can be submitted explicitly")
+  assertEqual(h.loginCalls[3].password, "replacement-good", "corrected password submitted")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=new-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "corrected password connects")
+  assertEqual(#h.secretStoreCalls.store, 1, "corrected password is saved once")
+  assertEqual(h.secretStoreCalls.store[1].secret, "replacement-good", "saved replacement password")
+  assertEqual(h.secretStoreCalls.store[1].scope, "http://localhost:20128", "saved under server scope")
+  h.controller:handleSessionRejected("Session expired")
+  assertEqual(#h.loginCalls, 4, "session renewal uses current password")
+  assertEqual(h.loginCalls[4].password, "replacement-good", "renewal uses replacement not old password")
+  h.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=renewed-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "replacement session renewed")
+  assertSecretsAbsent(h.emits, { oldPassword, "replacement-wrong", "replacement-good", "old-cookie", "new-cookie" }, "replacement state")
+
+  -- An explicit session-only login also replaces the previous remembered credential in memory.
+  local storedOnly = "stored-session-old"
+  local explicit = newHarness({
+    config = config({ remember_password = false }),
+    loadResult = { ok = true, secret = storedOnly },
+  })
+  explicit.controller:start()
+  explicit.controller:login("manual-replacement")
+  assertEqual(explicit.loginCalls[1].password, "manual-replacement", "explicit login replaces remembered credential")
+end
+
+-- 21. Rotation with failed or pending storage keeps the session usable and the warning accurate.
+do
+  local rotated = "rotated-secret-with-broken-keyring"
+  local storeCallbacks = {}
+  local failed = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = nil },
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+    end,
+  })
+  failed.controller:start()
+  failed.controller:login(rotated)
+  failed.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=rotated-cookie" })
+  assertEqual(failed.controller:getState().storage_status, "pending", "replacement save pending")
+  storeCallbacks[1].callback({ ok = false, error = "keyring locked" })
+  local failedState = failed.controller:getState()
+  assertEqual(failedState.status, "connected", "storage failure keeps session connected")
+  assertEqual(failedState.storage_status, "failed", "storage failure visible")
+  assertEqual(failedState.remembered, false, "failed save not claimed as remembered")
+  assertTrue(failedState.storage_warning ~= nil and failedState.storage_warning ~= "", "storage warning shown")
+  failed.controller:handleSessionRejected("Session expired")
+  assertEqual(#failed.loginCalls, 2, "session renewal still uses in-run password")
+  assertEqual(failed.loginCalls[2].password, rotated, "renewal uses rotated password")
+  failed.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=renewed-cookie" })
+  local renewed = failed.controller:getState()
+  assertEqual(renewed.status, "connected", "renewal succeeds despite failed storage")
+  assertEqual(renewed.storage_status, "failed", "failed storage stays visible after renewal")
+  assertEqual(renewed.remembered, false, "renewal does not claim unsaved password is remembered")
+  assertEqual(#storeCallbacks, 1, "failed storage is not hammered again by renewal")
+  assertSecretsAbsent(failed.emits, { rotated, "rotated-cookie", "renewed-cookie", "keyring locked" }, "rotation storage state")
+
+  local pendingCallbacks = {}
+  local pending = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = nil },
+    storeHandler = function(scope, secret, callback)
+      pendingCallbacks[#pendingCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+    end,
+  })
+  pending.controller:start()
+  pending.controller:login(rotated)
+  pending.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=pending-cookie" })
+  pending.controller:handleSessionRejected("Session expired")
+  pending.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=renewed-pending-cookie" })
+  pendingCallbacks[1].callback({ ok = true })
+  local settled = pending.controller:getState()
+  assertEqual(settled.status, "connected", "pending renewal remains connected")
+  assertEqual(settled.storage_status, "saved", "pending save result still applies after renewal")
+  assertEqual(settled.remembered, true, "remembered set when pending save settles")
+  assertEqual(settled.storage_warning, nil, "no warning after successful save")
+end
+
+-- 22. Server changes retry when unreachable, stop on rejection, and never follow redirects.
+do
+  local function changedServer(loadSecret)
+    local settings = config({ remember_password = true, base_url = "http://first.example:20128" })
+    local h = newHarness({
+      config = settings,
+      loadResult = { ok = true, secret = loadSecret },
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=first-cookie" })
+    settings.base_url = "https://second.example:20128"
+    h.controller:onConfigChanged()
+    return h, settings
+  end
+
+  local retrying = changedServer("remembered-for-new-server")
+  assertEqual(retrying.controller:getState().status, "connecting", "second server login started")
+  retrying.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  assertEqual(retrying.controller:getState().status, "connection_error", "unreachable new server is a connection problem")
+  retrying.setNow(220)
+  retrying.controller:tick()
+  assertEqual(#retrying.loginCalls, 3, "new server attempt retried automatically")
+  assertEqual(retrying.loginCalls[3].base_url, "https://second.example:20128", "retry stays on new configured server")
+  assertEqual(retrying.loginCalls[3].password, "remembered-for-new-server", "retry uses current remembered password")
+  retrying.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=second-cookie" })
+  assertEqual(retrying.controller:getState().status, "connected", "new server connects after retry")
+
+  local rejected = changedServer("stale-password")
+  rejected.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+  assertEqual(rejected.controller:getState().status, "authentication_required", "new server rejection asks for new password")
+  assertEqual(rejected.controller:getState().reason, "Password rejected", "new server rejection reason shown")
+  assertEqual(#rejected.secretStoreCalls.erase, 0, "rejected carried password does not touch either server's stored scope")
+  rejected.setNow(500)
+  rejected.controller:tick()
+  rejected.controller:handleSessionRejected("Session expired")
+  assertEqual(#rejected.loginCalls, 2, "rejected new server password is not resubmitted or restored")
+  assertEqual(rejected.controller:getState().reason, "Password rejected", "rejection reason is preserved")
+
+  local redirected = changedServer("redirect-password")
+  redirected.loginCalls[2].callback({ outcome = "connection_error", reason = "9Router redirected the login request" })
+  assertEqual(redirected.controller:getState().status, "connection_error", "redirect is not treated as login success")
+  redirected.setNow(220)
+  redirected.controller:tick()
+  assertEqual(redirected.loginCalls[3].base_url, "https://second.example:20128", "retry never follows redirect location")
+  assertEqual(redirected.loginCalls[3].password, "redirect-password", "redirect retry uses only configured server")
+  redirected.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=redirect-retry-cookie" })
+  assertSecretsAbsent(redirected.emits, { "redirect-password", "redirect-retry-cookie" }, "redirect server change state")
+end
+
+-- 23. CLI-token connectivity failures retry automatically; rejected tokens do not.
+do
+  local files = {
+    ["/cli/machine-id"] = "observer-machine",
+    ["/cli/auth/cli-secret"] = "local-cli-secret",
+  }
+  local h = newHarness({
+    config = config({ auth_mode = "cli_token", cli_token_path = "/cli" }),
+    files = files,
+  })
+  h.controller:start()
+  assertEqual(#h.httpCalls, 1, "initial CLI probe started")
+  h.httpCalls[1].callback({ ok = false, status = 0 })
+  assertEqual(h.controller:getState().status, "connection_error", "CLI outage stays connection problem")
+  h.controller:tick()
+  assertEqual(#h.httpCalls, 1, "same-time CLI tick does not retry")
+  h.setNow(220)
+  h.controller:tick()
+  assertEqual(#h.httpCalls, 2, "CLI probe retries after backoff")
+  assertEqual(h.controller:getState().status, "connecting", "CLI retry reports connecting")
+  h.httpCalls[2].callback({ ok = true, status = 200, body = "{}" })
+  assertEqual(h.controller:getState().status, "connected", "CLI retry recovers")
+  h.setNow(400)
+  h.controller:tick()
+  assertEqual(#h.httpCalls, 2, "connected CLI probe is not retried")
+
+  local rejected = newHarness({
+    config = config({ auth_mode = "cli_token", cli_token_path = "/cli" }),
+    files = files,
+  })
+  rejected.controller:start()
+  rejected.httpCalls[1].callback({ ok = true, status = 401 })
+  assertEqual(rejected.controller:getState().status, "authentication_required", "CLI rejection requires action")
+  rejected.setNow(500)
+  rejected.controller:tick()
+  assertEqual(#rejected.httpCalls, 1, "rejected CLI token is never retried automatically")
+end
+
+-- 24. Manual retry immediately retries the current credential after connectivity failure.
+do
+  local stored = "old-stored-retry-secret"
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = stored },
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  assertEqual(h.controller:getState().status, "connection_error", "startup stored login offline")
+  h.controller:retry()
+  assertEqual(#h.loginCalls, 2, "manual retry starts immediately without waiting for backoff")
+  assertEqual(h.loginCalls[2].password, stored, "manual retry uses remembered password")
+  assertEqual(#h.secretStoreCalls.load, 1, "manual retry does not reload secret store")
+  h.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+
+  assertEqual(h.controller:login("replacement-retry-secret"), true, "replacement password accepted after connectivity failure")
+  assertEqual(h.loginCalls[3].password, "replacement-retry-secret", "replacement submitted")
+  h.loginCalls[3].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  h.controller:retry()
+  assertEqual(#h.loginCalls, 4, "manual retry starts after replacement connectivity failure")
+  assertEqual(h.loginCalls[4].password, "replacement-retry-secret", "manual retry keeps replacement, not old password")
+  h.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=retry-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "manual retry connects")
+  assertSecretsAbsent(h.emits, { stored, "replacement-retry-secret", "retry-cookie" }, "manual retry state")
 end
 
 print("observer controller setup and auth state tests passed")
