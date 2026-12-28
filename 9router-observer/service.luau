@@ -64,6 +64,10 @@ noctalia.state.watch(COMMAND_KEY, function(command)
   end
 end)
 
+function update()
+  controller:tick()
+end
+
 function onConfigChanged()
   controller:onConfigChanged()
 end

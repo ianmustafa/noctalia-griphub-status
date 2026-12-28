@@ -177,8 +177,15 @@ do
   local noCookie = loginResponse({ exitCode = 0, stdout = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"success\":true}" })
   assertEqual(noCookie.outcome, "connection_error", "200 without cookie is not treated as success")
 
-  local redirected = loginResponse({ exitCode = 0, stdout = "HTTP/1.1 302 Found\r\nLocation: http://evil.example/\r\n\r\n" })
+  local redirected, redirectRuns = loginResponse({
+    exitCode = 0,
+    stdout = "HTTP/1.1 302 Found\r\nLocation: http://evil.example/steal-credentials\r\n\r\n",
+  })
   assertEqual(redirected.outcome, "connection_error", "redirect is not followed as success")
+  assertEqual(#redirectRuns, 1, "redirect does not launch a second request")
+  local redirectArgv = table.concat(redirectRuns[1].argv, " ")
+  assertTrue(not contains(redirectArgv, "evil.example"), "redirect location is not requested")
+  assertTrue(not contains(redirectArgv, "steal-credentials"), "redirect target is not requested")
 
   local garbled = loginResponse({ exitCode = 0, stdout = "not http at all" })
   assertEqual(garbled.outcome, "connection_error", "malformed response is connection error")
