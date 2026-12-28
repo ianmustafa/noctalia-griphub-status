@@ -14,3 +14,16 @@ icon = "lightning-bolt"
 description = "Community-maintained Griphub credits status for the Noctalia bar."
 plugin_api = 24
 tags = ["bar", "indicator"]
+
+[[plugin]]
+id = "ianmustafa/9router-observer"
+name = "9Router Observer"
+version = "0.1.0"
+updated_at = 1798463522
+added_at = 1798463522
+author = "ianmustafa"
+license = "MIT"
+icon = "route"
+description = "Community-maintained 9Router Observer with fresh password setup and clear connection states."
+plugin_api = 43
+tags = ["ai", "indicator", "bar", "panel", "service", "utility"]
