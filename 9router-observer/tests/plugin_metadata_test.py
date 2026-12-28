@@ -263,6 +263,11 @@ required_documentation = (
     "reconnecting",
     "watchdog",
     "backoff",
+    "boot",
+    "wake",
+    "one-minute",
+    "onResume",
+    "API 48",
 )
 for phrase in required_documentation:
     assert phrase.lower() in readme.lower(), f"README missing {phrase!r}"

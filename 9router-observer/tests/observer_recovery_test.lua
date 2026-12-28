@@ -642,8 +642,8 @@ do
   h.data:update()
   assertEqual(#h.streamCalls, 5, "post-heartbeat failure resets backoff to 2s")
 
-  -- Repeated failures double up to the 30s cap.
-  local expectedNext = { 8096, 8104, 8120, 8150, 8180 }
+  -- Repeated failures double up to the 20s cap.
+  local expectedNext = { 8096, 8104, 8120, 8140, 8160 }
   local expectedStreams = { 6, 7, 8, 9, 10 }
   for index, nextAt in ipairs(expectedNext) do
     h.streamCalls[#h.streamCalls].onClose({ ok = true, status = 200 })
@@ -675,7 +675,7 @@ do
     call.callback({ ok = false, status = 0, body = "" })
   end
   failToday()
-  local waits = { 6002, 6006, 6014, 6030, 6060, 6090, 6120 }
+  local waits = { 6002, 6006, 6014, 6030, 6050, 6070, 6090 }
   for index, retryAt in ipairs(waits) do
     local before = #statsRequests(h, "today")
     h.setNow(retryAt - 1)
@@ -694,7 +694,7 @@ do
   respondStatsCycle(h, usagePayload(11))
   local fresh = h.data:snapshot()
   assertEqual(fresh.usage_freshness, "fresh", "successful usage cycle fresh")
-  assertEqual(fresh.usage_updated_at, 6120, "successful usage time recorded")
+  assertEqual(fresh.usage_updated_at, 6090, "successful usage time recorded")
   assertEqual(fresh.reconnecting, false, "successful retry clears reconnecting")
 
   -- Next ordinary poll failure starts again at the initial delay.

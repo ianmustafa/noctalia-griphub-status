@@ -6,8 +6,11 @@ local DEFAULT_BASE_URL = "http://localhost:20128"
 local DEFAULT_CLI_TOKEN_PATH = "~/.9router"
 local CLI_TOKEN_SALT = "9r-cli-auth"
 local INITIAL_RETRY_SECONDS = 2
-local MAX_RETRY_SECONDS = 30
+local MAX_RETRY_SECONDS = 20
 local AUTH_REQUEST_TIMEOUT_SECONDS = 35
+local SECRET_OPERATION_TIMEOUT_SECONDS = 12
+local WAKE_GAP_SECONDS = 80
+local MAX_CONCURRENT_AUTH_OPERATIONS = 2
 
 local function trim(value)
   return tostring(value or ""):match("^%s*(.-)%s*$")
@@ -107,6 +110,12 @@ function M.new(adapters)
     eraseOnReject = false,
     credential_epoch = 0,
     pendingAuthAt = nil,
+    pendingAuthOp = nil,
+    pendingSecretOp = nil,
+    pendingAuthRestart = false,
+    active_auth_ops = {},
+    active_auth_count = 0,
+    last_update_at = nil,
     retry_at = nil,
     retry_delay = 0,
     cliToken = nil,
@@ -137,6 +146,52 @@ function M.new(adapters)
       if ok then return value end
     end
     return nil
+  end
+
+  local function authOpTimeout(op)
+    if op.kind == "secret" then return SECRET_OPERATION_TIMEOUT_SECONDS end
+    return AUTH_REQUEST_TIMEOUT_SECONDS
+  end
+
+  function self:finishAuthOp(op)
+    if op == nil or op.finished then return end
+    op.finished = true
+    if self.active_auth_ops[op] then
+      self.active_auth_ops[op] = nil
+      self.active_auth_count = self.active_auth_count - 1
+    end
+    if self.pendingAuthOp == op then self.pendingAuthOp = nil end
+    if self.pendingSecretOp == op then self.pendingSecretOp = nil end
+  end
+
+  function self:reserveAuthOp(kind)
+    if self.active_auth_count >= MAX_CONCURRENT_AUTH_OPERATIONS then return nil end
+    local op = { kind = kind, startedAt = self:now(), finished = false }
+    self.active_auth_ops[op] = true
+    self.active_auth_count = self.active_auth_count + 1
+    return op
+  end
+
+  function self:expireStaleAuthOps()
+    local current = self:now()
+    local ops = {}
+    for op in pairs(self.active_auth_ops) do ops[#ops + 1] = op end
+    local expired = false
+    local currentSecretTimedOut = false
+    for _, op in ipairs(ops) do
+      if current - op.startedAt > authOpTimeout(op) then
+        if self.pendingSecretOp == op then currentSecretTimedOut = true end
+        self:finishAuthOp(op)
+        expired = true
+      end
+    end
+    if currentSecretTimedOut and self.status == "connecting"
+      and not self.loginInFlight and self.pendingAuthAt == nil then
+      self.pendingAuthAt = nil
+      self:setState("connection_error", "Remembered password lookup timed out")
+      self:scheduleRetry()
+    end
+    return expired
   end
 
   function self:snapshot()
@@ -181,6 +236,9 @@ function M.new(adapters)
 
   function self:setConnected(reason)
     self:clearRetry()
+    self.pendingAuthRestart = false
+    self.pendingAuthOp = nil
+    self.pendingSecretOp = nil
     return self:setState("connected", reason)
   end
 
@@ -226,17 +284,29 @@ function M.new(adapters)
   function self:startLogin(password, generation)
     self.loginInFlight = true
     self.pendingAuthAt = nil
-    self:setState("connecting", "Signing in")
     if type(login) ~= "function" then
       self.loginInFlight = false
       self:setState("connection_error", "Login is unavailable")
       return
     end
+    local op = self:reserveAuthOp("login")
+    if op == nil then
+      self.loginInFlight = false
+      self.pendingAuthRestart = true
+      self:setState("connecting", "Waiting to retry sign in")
+      return
+    end
+    self.pendingAuthOp = op
+    self:setState("connecting", "Signing in")
     self.pendingAuthAt = self:now()
     local delivered = false
     local function onLoginResult(result)
       delivered = true
-      if generation ~= self.generation then return end
+      self:finishAuthOp(op)
+      if generation ~= self.generation then
+        self:maybeRunPendingAuthOp()
+        return
+      end
       self.loginInFlight = false
       self.pendingAuthAt = nil
       local outcome = type(result) == "table" and result.outcome or "connection_error"
@@ -322,17 +392,20 @@ function M.new(adapters)
       end
     end
     local ok, accepted = pcall(login, self.base_url, password, onLoginResult)
-    if (not ok or accepted == false) and not delivered and generation == self.generation then
-      self.loginInFlight = false
-      self.pendingAuthAt = nil
-      self.sessionCookie = nil
-      self:setState("connection_error", "Could not start login request")
-      self:scheduleRetry()
+    if (not ok or accepted == false) and not delivered then
+      self:finishAuthOp(op)
+      if generation == self.generation then
+        self.loginInFlight = false
+        self.pendingAuthAt = nil
+        self.sessionCookie = nil
+        self:setState("connection_error", "Could not start login request")
+        self:scheduleRetry()
+      end
+      self:maybeRunPendingAuthOp()
     end
   end
 
   function self:probeCliToken(generation)
-    self:setState("connecting", "Checking CLI token")
     if self.cliToken == nil then
       self:setUnconfigured("CLI token files not found")
       return
@@ -349,11 +422,24 @@ function M.new(adapters)
       self:setState("connection_error", "Unable to start request to 9Router")
       return
     end
+    local op = self:reserveAuthOp("probe")
+    if op == nil then
+      self.pendingAuthAt = nil
+      self.pendingAuthRestart = true
+      self:setState("connecting", "Waiting to retry CLI token check")
+      return
+    end
+    self.pendingAuthOp = op
+    self:setState("connecting", "Checking CLI token")
     self.pendingAuthAt = self:now()
     local called = false
     local function completed(response)
       called = true
-      if generation ~= self.generation then return end
+      self:finishAuthOp(op)
+      if generation ~= self.generation then
+        self:maybeRunPendingAuthOp()
+        return
+      end
       self.pendingAuthAt = nil
       local status = type(response) == "table" and tonumber(response.status) or nil
       if type(response) ~= "table" or response.ok == false then
@@ -381,10 +467,14 @@ function M.new(adapters)
     end
     local ok, accepted = pcall(http, request, completed)
     if not ok then accepted = false end
-    if not called and accepted == false and generation == self.generation then
-      self.pendingAuthAt = nil
-      self:setState("connection_error", "Unable to start request to 9Router")
-      self:scheduleRetry()
+    if not called and accepted == false then
+      self:finishAuthOp(op)
+      if generation == self.generation then
+        self.pendingAuthAt = nil
+        self:setState("connection_error", "Unable to start request to 9Router")
+        self:scheduleRetry()
+      end
+      self:maybeRunPendingAuthOp()
     end
   end
 
@@ -398,6 +488,9 @@ function M.new(adapters)
     local generation = self.generation
     self.loginInFlight = false
     self.pendingAuthAt = nil
+    self.pendingAuthOp = nil
+    self.pendingSecretOp = nil
+    self.pendingAuthRestart = false
     self.sessionCookie = nil
     self.currentPassword = nil
     self.credentialStored = false
@@ -458,10 +551,21 @@ function M.new(adapters)
     if self.remember_password then
       if type(secretStore.load) == "function" then
         self:setState("connecting", "Checking remembered password")
+        local op = self:reserveAuthOp("secret")
+        if op == nil then
+          self.pendingAuthRestart = true
+          self:setState("connecting", "Waiting to check remembered password")
+          return
+        end
+        self.pendingSecretOp = op
         local delivered = false
         local function onLoaded(result)
           delivered = true
-          if generation ~= self.generation then return end
+          self:finishAuthOp(op)
+          if generation ~= self.generation then
+            self:maybeRunPendingAuthOp()
+            return
+          end
           if type(result) == "table" and result.ok then
             if type(result.secret) == "string" and result.secret ~= "" then
               self.remembered = true
@@ -481,11 +585,15 @@ function M.new(adapters)
           self:setUnconfigured("Enter a password to connect")
         end
         local accepted = callSecret("load", self.base_url, onLoaded)
-        if accepted == false and not delivered and generation == self.generation then
-          self.remembered = false
-          self.storage_status = "failed"
-          self.storage_warning = "Could not read the remembered password from the system secret store"
-          self:setUnconfigured("Enter a password to connect")
+        if accepted == false and not delivered then
+          self:finishAuthOp(op)
+          if generation == self.generation then
+            self.remembered = false
+            self.storage_status = "failed"
+            self.storage_warning = "Could not read the remembered password from the system secret store"
+            self:setUnconfigured("Enter a password to connect")
+          end
+          self:maybeRunPendingAuthOp()
         end
       else
         self:setUnconfigured("Enter a password to connect")
@@ -496,6 +604,7 @@ function M.new(adapters)
   end
 
   function self:start()
+    self.last_update_at = self:now()
     return self:initialize()
   end
 
@@ -517,6 +626,9 @@ function M.new(adapters)
     self.sessionCookie = nil
     self:stopDataSession()
     self.loginInFlight = true
+    self.pendingAuthRestart = false
+    self.pendingAuthOp = nil
+    self.pendingSecretOp = nil
     self.currentPassword = password
     self.credentialStored = false
     self.eraseOnReject = true
@@ -529,9 +641,53 @@ function M.new(adapters)
     return true
   end
 
+  function self:maybeRunPendingAuthOp()
+    if not self.pendingAuthRestart then return false end
+    if self.active_auth_count >= MAX_CONCURRENT_AUTH_OPERATIONS then return false end
+    if self.status == "connected" or self.status == "authentication_required"
+      or self.status == "unconfigured" then
+      self.pendingAuthRestart = false
+      return false
+    end
+    if self.loginInFlight or self.pendingAuthAt ~= nil then return false end
+    if self.auth_mode == "cli_token" then
+      if self.cliToken == nil then
+        self.pendingAuthRestart = false
+        return false
+      end
+      self.pendingAuthRestart = false
+      self:probeCliToken(self.generation)
+      return true
+    end
+    if type(self.currentPassword) == "string" and self.currentPassword ~= "" then
+      self.pendingAuthRestart = false
+      self:startLogin(self.currentPassword, self.generation)
+      return true
+    end
+    self.pendingAuthRestart = false
+    self:initialize()
+    return true
+  end
+
+  function self:restartAuthWork()
+    self.generation = self.generation + 1
+    self.loginInFlight = false
+    self.pendingAuthAt = nil
+    self.pendingAuthOp = nil
+    self.pendingSecretOp = nil
+    self.sessionCookie = nil
+    self:clearRetry()
+    self.pendingAuthRestart = true
+    self:maybeRunPendingAuthOp()
+    return true
+  end
+
   function self:expireStalledAuth()
     if self.pendingAuthAt == nil then return false end
     if self:now() - self.pendingAuthAt <= AUTH_REQUEST_TIMEOUT_SECONDS then return false end
+    local op = self.pendingAuthOp
+    self.pendingAuthOp = nil
+    if op ~= nil then self:finishAuthOp(op) end
     self.pendingAuthAt = nil
     self.loginInFlight = false
     self.sessionCookie = nil
@@ -546,6 +702,8 @@ function M.new(adapters)
   end
 
   function self:tick()
+    self:expireStaleAuthOps()
+    if self:maybeRunPendingAuthOp() then return true end
     if self:expireStalledAuth() then return false end
     if self.loginInFlight then return false end
     if self.retry_at == nil or self:now() < self.retry_at then return false end
@@ -558,7 +716,13 @@ function M.new(adapters)
       return true
     end
     if self.auth_mode ~= "password" then return false end
-    if type(self.currentPassword) ~= "string" or self.currentPassword == "" then return false end
+    if type(self.currentPassword) ~= "string" or self.currentPassword == "" then
+      if self.remember_password then
+        self:initialize()
+        return true
+      end
+      return false
+    end
     self.generation = self.generation + 1
     local generation = self.generation
     self.sessionCookie = nil
@@ -605,6 +769,7 @@ function M.new(adapters)
   end
 
   function self:onConfigChanged()
+    self.last_update_at = self:now()
     return self:initialize()
   end
 
@@ -631,24 +796,9 @@ function M.new(adapters)
     if self.status == "connected" and data ~= nil and type(data.refresh) == "function" then
       return data:refresh()
     end
-    if self.loginInFlight or self.pendingAuthAt ~= nil or self.status == "connecting" then
-      self.generation = self.generation + 1
-      local generation = self.generation
-      self.loginInFlight = false
-      self.pendingAuthAt = nil
-      self.sessionCookie = nil
-      self:clearRetry()
-      if self.auth_mode == "cli_token" and self.cliToken ~= nil then
-        self:probeCliToken(generation)
-        return true
-      end
-      if self.auth_mode == "password" and type(self.currentPassword) == "string"
-        and self.currentPassword ~= "" then
-        self:startLogin(self.currentPassword, generation)
-        return true
-      end
-      self:initialize()
-      return true
+    if self.loginInFlight or self.pendingAuthAt ~= nil or self.pendingSecretOp ~= nil
+      or self.status == "connecting" then
+      return self:restartAuthWork()
     end
     self:retry()
     return true
@@ -666,6 +816,9 @@ function M.new(adapters)
     local generation = self.generation
     self.loginInFlight = false
     self.pendingAuthAt = nil
+    self.pendingAuthOp = nil
+    self.pendingSecretOp = nil
+    self.pendingAuthRestart = false
     self.sessionCookie = nil
     self.currentPassword = nil
     self.credentialStored = false
@@ -702,9 +855,55 @@ function M.new(adapters)
     return true
   end
 
+  function self:onResume()
+    local current = self:now()
+    self.last_update_at = current
+    if self.status == "connected" then
+      if data ~= nil and type(data.refresh) == "function" then
+        return data:refresh() ~= false
+      end
+      return false
+    elseif self.status == "connecting" or self.loginInFlight
+      or self.pendingAuthAt ~= nil or self.pendingSecretOp ~= nil then
+      return self:restartAuthWork()
+    elseif self.status == "connection_error" then
+      self:clearRetry()
+      return self:retry()
+    end
+    return false
+  end
+
+  function self:onSuspend()
+    self.last_update_at = self:now()
+    return true
+  end
+
+  function self:onWallClockGap()
+    local current = self:now()
+    self.last_update_at = current
+    if self.status == "connected" then
+      if data ~= nil and type(data.onWake) == "function" then
+        return data:onWake()
+      end
+      return false
+    elseif self.status == "connection_error" then
+      self:clearRetry()
+      return self:retry()
+    elseif self.status == "connecting" or self.loginInFlight
+      or self.pendingAuthAt ~= nil or self.pendingSecretOp ~= nil then
+      return self:restartAuthWork()
+    end
+    return false
+  end
+
   function self:update()
+    local current = self:now()
+    if self.last_update_at ~= nil and current - self.last_update_at > WAKE_GAP_SECONDS then
+      self:onWallClockGap()
+    end
     self:tick()
     if data ~= nil and type(data.update) == "function" then data:update() end
+    self.last_update_at = current
   end
 
   function self:stop()
@@ -712,6 +911,9 @@ function M.new(adapters)
     self.credential_epoch = self.credential_epoch + 1
     self.loginInFlight = false
     self.pendingAuthAt = nil
+    self.pendingAuthOp = nil
+    self.pendingSecretOp = nil
+    self.pendingAuthRestart = false
     self:clearRetry()
     self.sessionCookie = nil
     self.currentPassword = nil
@@ -739,4 +941,7 @@ end
 M.normalizeBaseUrl = normalizeBaseUrl
 M.DEFAULT_BASE_URL = DEFAULT_BASE_URL
 M.DEFAULT_CLI_TOKEN_PATH = DEFAULT_CLI_TOKEN_PATH
+M.WAKE_GAP_SECONDS = WAKE_GAP_SECONDS
+M.MAX_CONCURRENT_AUTH_OPERATIONS = MAX_CONCURRENT_AUTH_OPERATIONS
+M.AUTH_REQUEST_TIMEOUT_SECONDS = AUTH_REQUEST_TIMEOUT_SECONDS
 return M

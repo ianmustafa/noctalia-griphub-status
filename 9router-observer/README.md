@@ -24,8 +24,15 @@ state or keyring entries.
 - **Noctalia v5.4.0** or newer is required by `plugin_api = 43`. This is the
   target baseline, not a silent raise to API 47/48. Password input uses the
   panel's masked input and the optional keyring uses `secret-tool`, so no API 47
-  `secret = true` setting is needed. API 48 sleep callbacks are not used in this
-  slice; recovery follows in its own slice.
+  `secret = true` setting is needed. The service defines `onSuspend()` and
+  `onResume()`, but Noctalia only dispatches those service callbacks when the
+  manifest declares `plugin_api >= 48` (Noctalia v5.5.0+, with logind/system
+  D-Bus). Observer keeps API 43 so v5.4.x remains supported; on API 43 hosts and
+  hosts without logind, boot/wake recovery uses the periodic watchdogs and
+  wall-clock wake fallback described below. The resume handlers are already
+  wired for hosts that deliver them; raising the manifest minimum to API 48 was
+  rejected because the one-minute target is feasible at API 43, and this
+  incompatibility is stated rather than hidden.
 - **HTTP and HTTPS** are both supported without a security warning, as agreed.
 - **Linux** is assumed for `secret-tool`, `curl`, `xdg-open` and typical 9Router
   CLI data files. Missing tools or keyring failures are reported and do not
@@ -83,8 +90,8 @@ a fresh login with the current remembered password when one is available. If it
 is unavailable, Observer asks for a password instead of inventing credentials.
 Transport failures are treated as connection problems: the session stays in
 `connection_error` rather than `authentication_required`, and periodic service
-updates retry with short bounded backoff (2 seconds initially, capped at 30
-seconds). Connected sessions are not retried.
+updates retry with short bounded backoff (2 seconds initially, doubling and
+capped at 20 seconds). Connected sessions are not retried.
 
 An explicitly rejected password stops automatic submission and leaves the panel
 prompting for correction. Entering a replacement password starts a fresh login
@@ -95,29 +102,58 @@ stored entry is cleared if the replacement is rejected. A failed substitution
 of the password still leaves the connection usable for the current run and
 keeps its storage warning visible after session renewal.
 
-### Stalled work recovery and independent freshness
+### Boot, wake and stalled-work recovery
 
-Observer keeps stream liveness separate from activity and from server
-reachability:
+Observer treats boot, wake and network interruption as normal connection
+conditions rather than requiring a Noctalia restart or manual refresh:
 
+- **Boot and delayed connectivity.** The service starts immediately without
+  waiting for Tailscale, DNS or 9Router. A remembered-password login or CLI
+  probe that cannot reach the server stays in `connection_error` (never
+  `authentication_required`) and retries with 2 s backoff, doubling to 20 s.
+  Once connectivity returns, the same retry establishes the session, stream,
+  usage and quotas automatically.
+- **Resume callback where delivered.** The service defines `onSuspend()` and
+  `onResume()`. When a host delivers `onResume()`, disconnected or connecting
+  auth work retries immediately instead of waiting for its backoff deadline,
+  and a connected session stops the old stream and starts fresh stream, usage
+  and quota checks. It does not assume the network is ready on resume; failed
+  checks enter the normal paced retry path.
+- **No-resume fallback.** On API 43 hosts and hosts without logind, `update()`
+  also compares wall-clock time between ticks. A gap over 80 s is treated as a
+  wake fallback: connection errors and stuck connection attempts retry
+  immediately, and for a connected session a stream with no recent line is
+  replaced immediately while usage/quota checks are made due and retry backoff
+  is reset for non-running cycles. A stream that delivered a line in the last
+  5 s is left alone. Shorter sleeps and ordinary network interruptions are
+  handled by the periodic watchdogs and retry timers below, which work without
+  any lifecycle callback. Wall-clock changes such as an NTP adjustment can
+  trigger the same bounded checks harmlessly; a buffering proxy that withholds
+  heartbeats is still covered by conservative stream replacement.
 - **Idle heartbeats are healthy.** Every received stream line, including the
   9Router `: ping` comment and blank SSE frame separators, resets the line
   liveness clock. An idle stream that only receives heartbeats stays connected
   and is never treated as failed just because no request activity occurred.
-- **Silent streams are replaced.** A stream that receives no line for 65 s
-  after its last line (or 75 s before its first line, to allow the initial heavy
-  snapshot) is stopped and replaced with bounded reconnect backoff (2 s,
-  doubling to 30 s, reset by a received line). This is also the conservative
-  fallback when a server or proxy provides no usable heartbeat evidence. If
-  stream support is unavailable, Observer reports reconnecting and keeps using
-  periodic REST polls.
-- **Requests have watchdogs.** Usage and quota HTTP requests are abandoned
-  after 35 s without a callback and retried with the same 2–30 s paced backoff.
-  Per-cycle work is sequential (five usage periods, then active quota accounts)
-  and data HTTP concurrency is capped at 6 requests. Superseded results are
-  rejected by generation invalidation; repeated refreshes coalesce queued work
-  so only the latest generation runs. A manual Refresh restarts stream, usage
-  and quota work immediately.
+- **Silent streams are replaced.** A stream that receives no line for 50 s
+  after its last line (allowing one missed 25 s heartbeat plus slack) or 75 s
+  before its first line (to allow the initial heavy snapshot) is stopped and
+  replaced with bounded reconnect backoff (2 s, doubling to 20 s, reset by a
+  received line). This is also the conservative fallback when a server or proxy
+  provides no usable heartbeat evidence. If stream support is unavailable,
+  Observer reports reconnecting and keeps using periodic REST polls.
+- **Requests have watchdogs and real concurrency bounds.** Usage and quota HTTP
+  requests are abandoned after 35 s without a callback and retried with the
+  same 2–20 s paced backoff. Per-cycle work is sequential (five usage periods,
+  then active quota accounts). At most 6 real data HTTP requests may be
+  outstanding at once across sessions and generations; superseded callbacks
+  are ignored by generation invalidation, but their physical slots stay
+  occupied until the callback arrives or the watchdog releases them. Auth
+  operations (password login, CLI-token probe and remembered-password lookup)
+  are capped at 2 real operations with the latest refresh queued, so repeated
+  refreshes or wakes cannot accumulate ignored login processes. Replacing a
+  stream always stops the previous handle first, leaving at most one active
+  stream. A manual Refresh restarts stuck stream, usage, quota or auth work
+  immediately without exceeding these caps.
 - **Supported 0.6.5 frames are reconciled.** Unnamed `data:` frames overlay only
   live `activeRequests`/`recentRequests` fields; stream all-period totals never
   overwrite period REST totals. `event: activity` provider arrays are parsed
@@ -137,10 +173,25 @@ reachability:
   quota accounts keep their last-known values marked stale.
 
 These timing defaults are internal and are not user settings. They are chosen
-for the 9Router 0.6.5 25 s heartbeat and the one-minute freshness target; a
-buffering reverse proxy can withhold pings and cause stream replacement until
-`proxy_buffering off` is configured, and live VPS/Tailscale validation is
-tracked separately.
+for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target after
+9Router is reachable with valid authentication:
+
+- Auth and request retry waits cap at 20 s; login `curl` is bounded at 15 s
+  (20 s subprocess timeout) and the plugin watchdogs are 35 s, so the worst
+  bounded callback-loss path is 35 + 20 = 55 s, under one minute. Normal
+  reachable responses finish much sooner.
+- Silent-stream liveness is 50 s plus the initial 2 s reconnect delay = 52 s
+  from the last line. Reconnect waits cap at 20 s after repeated failures.
+- The 75 s stream-start timeout applies only when a connection is accepted but
+  never sends its initial snapshot. A slow server, buffering reverse proxy or
+  rate limiting can therefore exceed one minute; configure `proxy_buffering
+  off` and treat that as an external limitation rather than silently weakening
+  the 50 s line deadline or the one-minute target. Live VPS/Tailscale
+  validation is tracked separately.
+- Automated controlled-clock checks assert fresh status within 60 s of
+  reachability for delayed boot connectivity, sustained outage retry and
+  silent-stream replacement, and cover wake recovery with `onResume()` and
+  with no resume callback at all.
 
 ## Authentication modes
 
@@ -244,11 +295,12 @@ would silently raise the API 43 target.
   settings remain Observer's fresh setup (`auth_mode`, `base_url`,
   `remember_password`, `cli_token_path`) and the password itself is not a
   setting.
-- Stalled-stream and request recovery, independent stale marking, paced data
-  retry/backoff, and repeated-refresh bounds are included in Observer. Boot and
-  wake recovery (resume callbacks and no-callback lifecycle checks) remains a
-  follow-up slice; the periodic watchdogs and backoff defaults already run from
-  service updates.
+- Boot and wake recovery (optional resume callbacks plus no-callback wall-clock
+  and periodic watchdogs), stalled-stream/request recovery, independent stale
+  marking, paced data/auth retry backoff, real concurrency bounds and
+  repeated-refresh bounds are included in Observer. The manifest stays at API
+  43; resume callbacks become active only if the host's manifest gate allows
+  them, while the baseline fallback does not depend on them.
 
 ## Tests
 
@@ -260,6 +312,7 @@ lua tests/observer_controller_test.lua
 lua tests/observer_controller_data_test.lua
 lua tests/observer_data_test.lua
 lua tests/observer_recovery_test.lua
+lua tests/observer_lifecycle_test.lua
 lua tests/observer_format_test.lua
 lua tests/observer_widget_test.lua
 lua tests/observer_panel_test.lua
@@ -271,8 +324,11 @@ python3 tests/plugin_metadata_test.py
 ```
 
 Tests use injected HTTP, subprocess, stream, clock and secret-store adapters
-and checked-in fixtures. Recovery tests cover idle heartbeats, silent stream
-stalls, request watchdogs, late/superseded responses, partial usage and quota
-failures, paced retry backoff, supported stream frames and repeated refreshes
-with bounded concurrency. External commands declared in `plugin.toml` are
-`curl`, `secret-tool` and `xdg-open`; `secret-tool` is optional at runtime.
+and checked-in fixtures. Recovery and lifecycle tests cover idle heartbeats,
+silent stream stalls, request watchdogs, late/superseded responses, partial
+usage and quota failures, paced retry backoff, supported stream frames,
+delayed boot connectivity, onResume-driven checks, wall-clock no-resume wake
+fallback, wakes and network interruptions against the one-minute fresh-status
+target, and repeated refreshes with bounded real HTTP/auth concurrency. External
+commands declared in `plugin.toml` are `curl`, `secret-tool` and `xdg-open`;
+`secret-tool` is optional at runtime.
