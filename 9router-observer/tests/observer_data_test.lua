@@ -483,6 +483,62 @@ do
   assertEqual(state.period_totals.today, nil, "quota requests do not fabricate usage")
 end
 
+-- 7b. A 0.6.5 connection whose provider has no usage API reports that fact as
+-- HTTP 200 JSON message without quotas; it stays unavailable per account
+-- without turning the complete quota snapshot stale or reconnecting.
+do
+  local providersJson = "providers-unsupported"
+  local unsupportedJson = "quota-unsupported"
+  local h = newHarness({
+    now = 350,
+    decodeTable = {
+      [providersJson] = {
+        connections = {
+          { id = "supported", provider = "codex", name = "Codex", isActive = true },
+          { id = "custom-a", provider = "openai-compatible-chat-a", name = "Custom A", isActive = true },
+          { id = "custom-b", provider = "openai-compatible-chat-b", name = "Custom B", isActive = true },
+        },
+      },
+      [unsupportedJson] = { message = "Usage not available for this connection" },
+      ["quota-supported"] = {
+        plan = "Pro",
+        quotas = {
+          codex = { displayName = "Codex", used = 20, total = 100, remainingPercentage = 80 },
+        },
+      },
+    },
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+    .callback({ ok = true, status = 200, body = providersJson })
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/supported" end)[1].call
+    .callback({ ok = true, status = 200, body = "quota-supported" })
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/custom-a" end)[1].call
+    .callback({ ok = true, status = 200, body = unsupportedJson })
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/custom-b" end)[1].call
+    .callback({ ok = true, status = 200, body = unsupportedJson })
+
+  local state = h.data:snapshot()
+  assertEqual(state.quotas_available, true, "unsupported accounts still form an available quota snapshot")
+  assertEqual(state.quotas_freshness, "fresh", "unsupported accounts do not stale the quota snapshot")
+  assertEqual(state.quotas_reason, nil, "unsupported accounts record no quota failure reason")
+  assertEqual(state.reconnecting, false, "unsupported accounts do not report reconnecting")
+  assertEqual(#state.quotas, 3, "all active connections remain listed")
+  assertEqual(state.quotas[1].available, true, "supported account has quota data")
+  assertEqual(state.quotas[1].freshness, "fresh", "supported account is fresh")
+  assertEqual(state.quotas[2].available, false, "unsupported account is unavailable")
+  assertEqual(state.quotas[2].freshness, "unavailable", "unsupported account freshness is unavailable")
+  assertEqual(state.quotas[2].stale, false, "unsupported account is not marked stale")
+  assertEqual(#state.quotas[2].quotas, 0, "unsupported account fabricates no quota rows")
+  assertEqual(state.quotas[3].available, false, "second unsupported account is unavailable")
+  assertEqual(state.quotas[3].freshness, "unavailable", "second unsupported account freshness is unavailable")
+
+  h.setNow(352)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end), 1,
+    "unsupported accounts do not trigger failure backoff retries")
+end
+
 -- 8. Other provider quotas sort deterministically, mark unavailable responses,
 -- and quota-only refresh replaces the snapshot with bounded sequential requests.
 do

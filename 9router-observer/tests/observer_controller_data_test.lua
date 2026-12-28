@@ -420,4 +420,49 @@ do
   assertSecretsAbsent(h.emits, { "recovery-password-secret", "recovery-cookie" }, "recovery emits")
 end
 
+-- 7. Unsupported provider quota responses stay per-account unavailable and do
+-- not publish reconnecting state while other usage, activity and quotas work.
+do
+  local h = newHarness({
+    decodeTable = {
+      stats = {
+        totalRequests = 4, totalCost = 0.5, totalPromptTokens = 12,
+        totalCompletionTokens = 6, totalCachedTokens = 2,
+        activeRequests = {}, recentRequests = {}, byModel = {},
+      },
+      providers = {
+        connections = {
+          { id = "custom", provider = "openai-compatible-chat", name = "Custom", isActive = true },
+        },
+      },
+      unsupported = { message = "Usage not available for this connection" },
+    },
+  })
+  h.controller:start()
+  h.controller:login("unsupported-quota-password")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=unsupported-quota-cookie" })
+  h.streamCalls[1].onLine(": ping")
+  h.streamCalls[1].onLine("")
+  for _, period in ipairs({ "today", "24h", "7d", "30d", "60d" }) do
+    local call = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+    end)
+    call.callback({ ok = true, status = 200, body = "stats" })
+  end
+  local providers = findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/providers"
+  end)
+  providers.callback({ ok = true, status = 200, body = "providers" })
+  local quota = findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/custom"
+  end)
+  quota.callback({ ok = true, status = 200, body = "unsupported" })
+  local state = h.controller:getState()
+  assertEqual(state.quotas_freshness, "fresh", "published quotas stay fresh with unsupported account")
+  assertEqual(state.quotas[1].available, false, "published unsupported account is unavailable")
+  assertEqual(state.reconnecting, false, "published state is not reconnecting")
+  assertEqual(state.usage_freshness, "fresh", "usage remains fresh")
+  assertSecretsAbsent(h.emits, { "unsupported-quota-password", "unsupported-quota-cookie" }, "unsupported quota emits")
+end
+
 print("observer controller data integration tests passed")
