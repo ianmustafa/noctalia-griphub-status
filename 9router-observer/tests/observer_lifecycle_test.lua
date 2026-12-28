@@ -595,7 +595,57 @@ do
   assertEqual(initialStream.stopped, true, "silent initial stream stopped before replacement")
 end
 
--- 4c. Worst bounded request path: a request that stalls across reachability at
+-- 4c. A retry delay escalated by earlier failures does not stack with the 50 s
+-- start deadline of a silently accepted replacement stream across reachability,
+-- while the replacement still waits a paced delay after the start timeout.
+do
+  local h = newHarness({ now = 6500, config = { refresh_seconds = 120 } })
+  h.controller:start()
+  h.processOnline()
+  assertTrue(h.isFresh(), "baseline fresh before escalated silent stream")
+
+  for _, at in ipairs({ 6500, 6502, 6506, 6514, 6530 }) do
+    h.setNow(at)
+    h.controller:update()
+    local stream = h.latestStream()
+    assertTrue(stream ~= nil, "stream active before failure at " .. tostring(at))
+    stream.close({ ok = false, status = 0 })
+  end
+
+  local reachableAt = 6550
+  h.setNow(reachableAt)
+  h.controller:update()
+  local silent = h.latestStream()
+  assertTrue(silent ~= nil, "accepted silent stream starts at reachability")
+  assertEqual(#h.streamCalls, 6, "escalated retry chain accepts sixth stream at reachability")
+
+  local replacementAt = nil
+  local freshAt = nil
+  for at = reachableAt, reachableAt + 60 do
+    h.setNow(at)
+    h.controller:update()
+    local stream = h.latestStream()
+    if stream ~= nil and stream ~= silent then
+      replacementAt = replacementAt or at
+      h.sendSnapshot(stream)
+    end
+    local state = h.controller:getState()
+    if state.activity_freshness == "fresh"
+      and (state.activity_updated_at or 0) >= reachableAt then
+      freshAt = at
+      break
+    end
+  end
+  assertTrue(freshAt ~= nil, "escalated silent stream recovers within one minute of reachability")
+  assertTrue(freshAt - reachableAt <= 60,
+    "escalated retry delay plus start timeout stays within one minute, recovered at "
+      .. tostring(freshAt))
+  assertTrue(replacementAt ~= nil and replacementAt - reachableAt >= 52,
+    "silent stream replacement keeps a paced post-timeout delay")
+  assertEqual(silent.stopped, true, "escalated silent stream stopped before replacement")
+end
+
+-- 4d. Worst bounded request path: a request that stalls across reachability at
 -- the capped retry delay is replaced by the 35 s watchdog and retried 20 s
 -- later, still reaching fresh status within one minute.
 do

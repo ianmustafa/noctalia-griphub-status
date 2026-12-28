@@ -137,11 +137,15 @@ conditions rather than requiring a Noctalia restart or manual refresh:
 - **Silent streams are replaced.** A stream that receives no line for 50 s
   after its last line (allowing one missed 25 s heartbeat plus slack) or 50 s
   before its first line is stopped and replaced with bounded reconnect backoff
-  (2 s, doubling to 20 s, reset by a received line). A slow server or lifecycle
-  can still delay the first line, but the deadline itself no longer exceeds the
-  one-minute target. This is also the conservative fallback when a server or
-  proxy provides no usable heartbeat evidence. If stream support is unavailable,
-  Observer reports reconnecting and keeps using periodic REST polls.
+  (2 s, doubling to 20 s, reset by a received line). A stream that never
+  delivers its first line resets a previously escalated backoff before the
+  reconnect delay, so its 50 s start deadline plus the initial 2 s retry stays
+  inside the one-minute target instead of stacking a 20 s backoff on top. A
+  slow server or lifecycle can still delay the first line, but the deadline
+  itself no longer exceeds the one-minute target. This is also the conservative
+  fallback when a server or proxy provides no usable heartbeat evidence. If
+  stream support is unavailable, Observer reports reconnecting and keeps using
+  periodic REST polls.
 - **Requests have watchdogs and real concurrency bounds.** Usage and quota HTTP
   requests are abandoned logically after 35 s without a callback and retried
   with the same 2–20 s paced backoff. Per-cycle work is sequential (five usage
