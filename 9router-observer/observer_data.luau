@@ -8,7 +8,14 @@ local PERIODS = { "today", "24h", "7d", "30d", "60d" }
 local DEFAULT_REFRESH_SECONDS = 5
 local DEFAULT_BUSY_HOLD_SECONDS = 12
 local MIN_POLL_SECONDS = 6
-local STREAM_RECONNECT_SECONDS = 3
+local HEARTBEAT_SECONDS = 25
+local STREAM_LINE_TIMEOUT_SECONDS = 65
+local STREAM_START_TIMEOUT_SECONDS = 75
+local REQUEST_TIMEOUT_SECONDS = 35
+local RETRY_INITIAL_SECONDS = 2
+local RETRY_MAX_SECONDS = 30
+local MAX_CONCURRENT_HTTP_REQUESTS = 6
+local STREAM_RECONNECT_SECONDS = RETRY_INITIAL_SECONDS
 local MAX_ACTIVE = 10
 local MAX_RECENT = 15
 
@@ -52,11 +59,22 @@ local function freshState()
     recent_requests = {},
     active_providers = {},
     activity_available = false,
+    activity_freshness = "unavailable",
+    activity_updated_at = nil,
+    activity_reason = nil,
     period_totals = {},
     models_usage = {},
+    period_freshness = {},
+    period_updated_at = {},
+    usage_freshness = "unavailable",
+    usage_updated_at = nil,
+    usage_reason = nil,
     quotas = {},
     quotas_available = false,
+    quotas_freshness = "unavailable",
     quota_fetched_at = nil,
+    quotas_reason = nil,
+    reconnecting = false,
   }
 end
 
@@ -301,8 +319,26 @@ function M.new(adapters)
   local streamActive = false
   local streamAttempt = 0
   local streamHandle = nil
+  local streamStartedAt = nil
+  local streamLastLineAt = nil
+  local streamRetryDelay = 0
+  local streamReconnecting = false
+  local usageRetrying = false
+  local quotasRetrying = false
   local nextStreamAt = 0
-  local nextPollAt = nil
+  local nextUsageAt = nil
+  local nextQuotaAt = nil
+  local usageCycleActive = false
+  local usageRequestStartedAt = nil
+  local usageRetryDelay = 0
+  local quotaCycleActive = false
+  local quotaRequestStartedAt = nil
+  local quotaRetryDelay = 0
+  local activeHttpCount = 0
+  local activeHttpItems = {}
+  local httpQueue = {}
+  local usageActiveHandle = nil
+  local quotaActiveHandle = nil
   local lastArrivalAt = nil
   local seenPrimed = false
   local lastSeenKey = ""
@@ -341,6 +377,10 @@ function M.new(adapters)
     return configNumber("busy_hold_seconds", DEFAULT_BUSY_HOLD_SECONDS, 3, 60)
   end
 
+  local function pollSeconds()
+    return math.max(MIN_POLL_SECONDS, refreshSeconds() * 6)
+  end
+
   local function showModelLabel()
     if type(host.getConfig) == "function" then
       local ok, value = pcall(host.getConfig, "show_model_label")
@@ -351,6 +391,144 @@ function M.new(adapters)
 
   local function changed()
     if type(onChange) == "function" then pcall(onChange) end
+  end
+
+  local function releaseHttpItem(item)
+    if item.active then
+      item.active = false
+      activeHttpItems[item] = nil
+      activeHttpCount = activeHttpCount - 1
+    end
+  end
+
+  local dispatchHttpItem
+
+  local function pumpHttpQueue()
+    while activeHttpCount < MAX_CONCURRENT_HTTP_REQUESTS and #httpQueue > 0 do
+      local item = table.remove(httpQueue, 1)
+      dispatchHttpItem(item)
+    end
+  end
+
+  dispatchHttpItem = function(item)
+    if item.settled or item.cancelled then return end
+    if type(item.isCurrent) == "function" then
+      local ok, current = pcall(item.isCurrent)
+      if not ok or not current then
+        item.settled = true
+        item.cancelled = true
+        item.callback = nil
+        return
+      end
+    end
+    item.started = true
+    item.startedAt = now()
+    item.active = true
+    activeHttpItems[item] = true
+    activeHttpCount = activeHttpCount + 1
+    if type(item.onStart) == "function" then pcall(item.onStart, item.startedAt, item.handle) end
+    local function finish(response)
+      if item.settled then return end
+      item.settled = true
+      releaseHttpItem(item)
+      local callback = item.callback
+      item.callback = nil
+      if type(callback) == "function" then callback(response) end
+      pumpHttpQueue()
+    end
+    local ok, accepted = pcall(http, item.request, finish)
+    if not ok or accepted == false then
+      if not item.settled then
+        item.settled = true
+        releaseHttpItem(item)
+        local callback = item.callback
+        item.callback = nil
+        if type(callback) == "function" then callback({ ok = false, status = 0 }) end
+        pumpHttpQueue()
+      end
+    end
+  end
+
+  local function submitHttp(kind, request, callback, isCurrent, onStart)
+    for index = #httpQueue, 1, -1 do
+      local queued = httpQueue[index]
+      if queued.kind == kind then
+        queued.settled = true
+        queued.cancelled = true
+        queued.callback = nil
+        table.remove(httpQueue, index)
+      end
+    end
+    local item = {
+      kind = kind,
+      request = request,
+      callback = callback,
+      isCurrent = isCurrent,
+      onStart = onStart,
+      settled = false,
+      cancelled = false,
+      started = false,
+      active = false,
+      startedAt = nil,
+    }
+    local handle = {}
+    function handle.cancel()
+      if item.settled then return end
+      item.settled = true
+      item.cancelled = true
+      item.callback = nil
+    end
+    function handle.abandon()
+      if item.settled then return end
+      item.settled = true
+      item.cancelled = true
+      item.callback = nil
+      releaseHttpItem(item)
+    end
+    item.handle = handle
+    if activeHttpCount >= MAX_CONCURRENT_HTTP_REQUESTS then
+      httpQueue[#httpQueue + 1] = item
+    else
+      dispatchHttpItem(item)
+    end
+    return handle
+  end
+
+  local function pruneHttpItems(current)
+    local expired = {}
+    for item in pairs(activeHttpItems) do
+      if not item.settled and item.startedAt ~= nil
+        and current - item.startedAt > REQUEST_TIMEOUT_SECONDS then
+        expired[#expired + 1] = item
+      end
+    end
+    if #expired > 0 then
+      for _, item in ipairs(expired) do
+        item.settled = true
+        item.cancelled = true
+        item.callback = nil
+        releaseHttpItem(item)
+      end
+      pumpHttpQueue()
+    end
+  end
+
+  local function clearHttpTracking()
+    for item in pairs(activeHttpItems) do
+      item.settled = true
+      item.cancelled = true
+      item.callback = nil
+    end
+    activeHttpItems = {}
+    activeHttpCount = 0
+    for _, item in ipairs(httpQueue) do
+      item.settled = true
+      item.cancelled = true
+      item.callback = nil
+    end
+    httpQueue = {}
+    usageActiveHandle = nil
+    quotaActiveHandle = nil
   end
 
   local function isBusy()
@@ -376,7 +554,97 @@ function M.new(adapters)
     return {}
   end
 
+  local function refreshReconnecting()
+    state.reconnecting = streamReconnecting or usageRetrying or quotasRetrying
+  end
+
+  local function markActivityStale(reason)
+    state.active_requests = {}
+    state.active_providers = {}
+    lastArrivalAt = nil
+    if state.activity_available then
+      state.activity_freshness = "stale"
+    else
+      state.activity_freshness = "unavailable"
+    end
+    if reason ~= nil and reason ~= "" then state.activity_reason = reason end
+    refreshReconnecting()
+  end
+
+  local function markActivityFresh()
+    state.activity_available = true
+    state.activity_freshness = "fresh"
+    state.activity_updated_at = now()
+    state.activity_reason = nil
+    refreshReconnecting()
+  end
+
+  local function nextRetryDelay(previous)
+    if previous == 0 then return RETRY_INITIAL_SECONDS end
+    return math.min(previous * 2, RETRY_MAX_SECONDS)
+  end
+
+  local function markUsageStale(reason, allPeriods)
+    if allPeriods then
+      for _, period in ipairs(PERIODS) do
+        if state.period_totals[period] ~= nil then
+          state.period_freshness[period] = "stale"
+        end
+      end
+    end
+    if state.usage_updated_at ~= nil then
+      state.usage_freshness = "stale"
+    else
+      state.usage_freshness = "unavailable"
+    end
+    state.usage_reason = reason or state.usage_reason
+    usageRetrying = true
+    refreshReconnecting()
+  end
+
+  local function scheduleUsageFailure(reason, allPeriods, atTime)
+    markUsageStale(reason, allPeriods)
+    usageRetryDelay = nextRetryDelay(usageRetryDelay)
+    nextUsageAt = (atTime or now()) + usageRetryDelay
+  end
+
+  local function scheduleUsageSuccess(atTime)
+    state.usage_freshness = "fresh"
+    state.usage_reason = nil
+    usageRetrying = false
+    usageRetryDelay = 0
+    nextUsageAt = (atTime or now()) + pollSeconds()
+    refreshReconnecting()
+  end
+
+  local function markQuotasStale(reason)
+    if state.quotas_available or state.quota_fetched_at ~= nil then
+      state.quotas_freshness = "stale"
+    else
+      state.quotas_freshness = "unavailable"
+    end
+    state.quotas_reason = reason or state.quotas_reason
+    quotasRetrying = true
+    refreshReconnecting()
+  end
+
+  local function scheduleQuotasFailure(reason, atTime)
+    markQuotasStale(reason)
+    quotaRetryDelay = nextRetryDelay(quotaRetryDelay)
+    nextQuotaAt = (atTime or now()) + quotaRetryDelay
+  end
+
+  local function scheduleQuotasSuccess(atTime)
+    state.quotas_freshness = "fresh"
+    state.quotas_reason = nil
+    quotasRetrying = false
+    quotaRetryDelay = 0
+    nextQuotaAt = (atTime or now()) + pollSeconds()
+    refreshReconnecting()
+  end
+
   local function stopStreamHandle()
+    streamAttempt = streamAttempt + 1
     if streamHandle ~= nil then
       if type(streamHandle) == "table" and type(streamHandle.stop) == "function" then
         pcall(streamHandle.stop)
@@ -386,6 +654,8 @@ function M.new(adapters)
       streamHandle = nil
     end
     streamActive = false
+    streamStartedAt = nil
+    streamLastLineAt = nil
   end
 
   function self:snapshot()
@@ -401,11 +671,23 @@ function M.new(adapters)
       recent_requests = deepCopy(state.recent_requests),
       active_providers = deepCopy(state.active_providers),
       activity_available = state.activity_available,
+      activity_freshness = state.activity_freshness,
+      activity_updated_at = state.activity_updated_at,
+      activity_reason = state.activity_reason,
       period_totals = deepCopy(state.period_totals),
       models_usage = deepCopy(state.models_usage),
+      period_freshness = deepCopy(state.period_freshness),
+      period_updated_at = deepCopy(state.period_updated_at),
+      usage_freshness = state.usage_freshness,
+      usage_updated_at = state.usage_updated_at,
+      usage_reason = state.usage_reason,
       quotas = deepCopy(state.quotas),
       quotas_available = state.quotas_available,
+      quotas_freshness = state.quotas_freshness,
       quota_fetched_at = state.quota_fetched_at,
+      quotas_updated_at = state.quota_fetched_at,
+      quotas_reason = state.quotas_reason,
+      reconnecting = state.reconnecting == true,
       show_model_label = showModelLabel(),
     }
   end
@@ -437,6 +719,16 @@ function M.new(adapters)
     return status
   end
 
+  local function usageFailureReason(response)
+    local code = responseCode(response)
+    if code == nil then return "Unable to reach 9Router" end
+    if code == 429 then return "9Router is rate limiting requests" end
+    if code == 404 or code == 405 or code == 501 then return "9Router usage API is unavailable" end
+    if code >= 500 and code < 600 then return "9Router server error (HTTP " .. tostring(code) .. ")" end
+    if code < 200 or code >= 300 then return "Unexpected response from 9Router" end
+    return "Invalid usage response"
+  end
+
   local function notifyUnauthorized(gen, reason)
     if session == nil then return end
     if type(onUnauthorized) == "function" then
@@ -446,13 +738,20 @@ function M.new(adapters)
       generation = generation + 1
       statsGeneration = statsGeneration + 1
       quotaGeneration = quotaGeneration + 1
-      streamAttempt = streamAttempt + 1
       stopStreamHandle()
+      streamReconnecting = false
+      usageRetrying = false
+      quotasRetrying = false
       session = nil
-      state.active_requests = {}
-      state.active_providers = {}
+      markActivityStale(reason or "Session expired")
       nextStreamAt = 0
-      nextPollAt = nil
+      nextUsageAt = nil
+      nextQuotaAt = nil
+      usageCycleActive = false
+      usageRequestStartedAt = nil
+      quotaCycleActive = false
+      quotaRequestStartedAt = nil
+      clearHttpTracking()
       changed()
     end
   end
@@ -488,15 +787,32 @@ function M.new(adapters)
       end
     end
     if applied then
-      state.activity_available = true
+      markActivityFresh()
     end
     return applied
+  end
+
+  local function quotaRequestFailureReason(response)
+    local code = responseCode(response)
+    if code == 401 or code == 403 then return "Quota account authorization failed" end
+    if code == nil then return "Unable to reach 9Router" end
+    if code == 429 then return "9Router is rate limiting requests" end
+    if code >= 500 and code < 600 then return "9Router server error (HTTP " .. tostring(code) .. ")" end
+    if code < 200 or code >= 300 then return "Unexpected response from 9Router" end
+    return "Invalid quota response"
   end
 
   local function fetchQuotas(gen)
     quotaGeneration = quotaGeneration + 1
     local qgen = quotaGeneration
-    if type(http) ~= "function" then return end
+    quotaCycleActive = true
+    quotaRequestStartedAt = nil
+    if type(http) ~= "function" then
+      quotaCycleActive = false
+      scheduleQuotasFailure("Unable to start quota request", now())
+      changed()
+      return
+    end
     local request = {
       url = state.base_url .. "/api/providers",
       method = "GET",
@@ -507,14 +823,24 @@ function M.new(adapters)
       if finished then return end
       finished = true
       if gen ~= generation or qgen ~= quotaGeneration then return end
+      quotaRequestStartedAt = nil
+      quotaActiveHandle = nil
       local code = responseCode(response)
       if code == 401 or code == 403 then
+        quotaCycleActive = false
         notifyUnauthorized(gen, "Session expired")
         return
       end
-      if responseStatus(response) == nil then return end
-      local decoded = decodeBody(response)
-      if type(decoded) ~= "table" or type(decoded.connections) ~= "table" then return end
+      local status = responseStatus(response)
+      local decoded = status ~= nil and decodeBody(response) or nil
+      if status == nil or type(decoded) ~= "table" or type(decoded.connections) ~= "table" then
+        quotaCycleActive = false
+        local reason = status == nil and quotaRequestFailureReason(response)
+          or "Invalid quota response"
+        scheduleQuotasFailure(reason, now())
+        changed()
+        return
+      end
 
       local work = {}
       local providerFirst = {}
@@ -535,29 +861,107 @@ function M.new(adapters)
         return left.order < right.order
       end)
 
+      local current = now()
       if #work == 0 then
+        quotaCycleActive = false
         state.quotas = {}
         state.quotas_available = true
-        state.quota_fetched_at = now()
+        state.quota_fetched_at = current
+        scheduleQuotasSuccess(current)
         changed()
         return
       end
 
+      local previousById = {}
+      for _, existing in ipairs(state.quotas) do
+        if type(existing) == "table" and existing.id ~= nil then
+          previousById[tostring(existing.id)] = existing
+        end
+      end
+
       local results = {}
       local cursor = 0
+      local failedCount = 0
+      local abortRemaining = false
+      local failureReason = nil
+
+      local function baseEntry(item)
+        local connection = item.connection
+        local id = tostring(connection.id)
+        return {
+          id = id,
+          provider = item.provider,
+          name = tostring(connection.name or connection.email or connection.displayName or item.provider),
+          plan = "",
+          available = false,
+          freshness = "unavailable",
+          stale = false,
+          order = item.order,
+          prov_order = item.prov_order,
+          quotas = {},
+          updated_at = nil,
+        }
+      end
+
+      local function pushFailedEntry(item, reason)
+        local entry = baseEntry(item)
+        local previous = previousById[entry.id]
+        if type(previous) == "table" and previous.available == true then
+          entry.plan = tostring(previous.plan or "")
+          entry.quotas = deepCopy(previous.quotas or {})
+          entry.available = true
+          entry.freshness = "stale"
+          entry.stale = true
+          entry.updated_at = previous.updated_at
+        end
+        results[#results + 1] = entry
+        failedCount = failedCount + 1
+        if failureReason == nil and reason ~= nil then failureReason = reason end
+      end
+
+      local function finishQuotasCycle()
+        if gen ~= generation or qgen ~= quotaGeneration then return end
+        table.sort(results, function(left, right)
+          if left.prov_order ~= right.prov_order then return left.prov_order < right.prov_order end
+          return left.order < right.order
+        end)
+        local completedAt = now()
+        state.quotas = results
+        state.quotas_available = true
+        state.quota_fetched_at = completedAt
+        quotaCycleActive = false
+        quotaRequestStartedAt = nil
+        if failedCount > 0 then
+          local anyData = false
+          for _, entry in ipairs(results) do
+            if entry.available == true then anyData = true break end
+          end
+          state.quotas_freshness = anyData and "stale" or "unavailable"
+          state.quotas_reason = failureReason or "Some quota accounts could not be refreshed"
+          quotasRetrying = true
+          quotaRetryDelay = nextRetryDelay(quotaRetryDelay)
+          nextQuotaAt = completedAt + quotaRetryDelay
+          refreshReconnecting()
+        else
+          scheduleQuotasSuccess(completedAt)
+        end
+        changed()
+      end
+
       local function fetchNext()
         if gen ~= generation or qgen ~= quotaGeneration then return end
+        if abortRemaining then
+          while cursor < #work do
+            cursor = cursor + 1
+            pushFailedEntry(work[cursor], failureReason)
+          end
+          finishQuotasCycle()
+          return
+        end
         cursor = cursor + 1
         local item = work[cursor]
         if item == nil then
-          table.sort(results, function(left, right)
-            if left.prov_order ~= right.prov_order then return left.prov_order < right.prov_order end
-            return left.order < right.order
-          end)
-          state.quotas = results
-          state.quotas_available = true
-          state.quota_fetched_at = now()
-          changed()
+          finishQuotasCycle()
           return
         end
         local connection = item.connection
@@ -567,55 +971,92 @@ function M.new(adapters)
           method = "GET",
           headers = headers("application/json"),
         }
-        local entry = {
-          id = id,
-          provider = item.provider,
-          name = tostring(connection.name or connection.email or connection.displayName or item.provider),
-          plan = "",
-          available = false,
-          order = item.order,
-          prov_order = item.prov_order,
-          quotas = {},
-        }
         local delivered = false
         local function quotaComplete(quotaResponse)
           if delivered then return end
           delivered = true
           if gen ~= generation or qgen ~= quotaGeneration then return end
-          if responseStatus(quotaResponse) ~= nil then
-            local quotaData = decodeBody(quotaResponse)
-            if type(quotaData) == "table" then
-              entry.plan = tostring(quotaData.plan or "")
-              if type(quotaData.quotas) == "table" then
-                entry.available = true
-                entry.quotas = normalizeProviderQuotas(item.provider, quotaData.quotas)
-              end
-            end
+          quotaRequestStartedAt = nil
+          quotaActiveHandle = nil
+          local responseStatusValue = responseStatus(quotaResponse)
+          local quotaData = responseStatusValue ~= nil and decodeBody(quotaResponse) or nil
+          local succeeded = type(quotaData) == "table" and type(quotaData.quotas) == "table"
+          if succeeded then
+            local entry = baseEntry(item)
+            entry.plan = tostring(quotaData.plan or "")
+            entry.available = true
+            entry.freshness = "fresh"
+            entry.stale = false
+            entry.quotas = normalizeProviderQuotas(item.provider, quotaData.quotas)
+            entry.updated_at = now()
+            results[#results + 1] = entry
+          else
+            local reason = responseStatusValue == nil and quotaRequestFailureReason(quotaResponse)
+              or "Invalid quota response"
+            pushFailedEntry(item, reason)
+            local transportFailure = responseCode(quotaResponse) == nil
+              or (type(quotaResponse) == "table" and quotaResponse.ok == false)
+            if transportFailure then abortRemaining = true end
           end
-          results[#results + 1] = entry
           fetchNext()
         end
-        local quotaOk, quotaAccepted = pcall(http, quotaRequest, quotaComplete)
-        if not quotaOk or quotaAccepted == false then
-          quotaComplete({ ok = false, status = 0 })
-        end
+        quotaRequestStartedAt = nil
+        quotaActiveHandle = submitHttp("quota", quotaRequest, quotaComplete,
+          function()
+            return gen == generation and qgen == quotaGeneration
+          end,
+          function(startedAt, handle)
+            quotaRequestStartedAt = startedAt
+            quotaActiveHandle = handle
+          end)
       end
       fetchNext()
     end
-    local ok, accepted = pcall(http, request, complete)
-    if not ok or accepted == false then complete({ ok = false, status = 0 }) end
+    quotaRequestStartedAt = nil
+    quotaActiveHandle = submitHttp("quota", request, complete,
+      function()
+        return gen == generation and qgen == quotaGeneration and not finished
+      end,
+      function(startedAt, handle)
+        quotaRequestStartedAt = startedAt
+        quotaActiveHandle = handle
+      end)
   end
 
   local function fetchStats(gen)
     statsGeneration = statsGeneration + 1
     local sgen = statsGeneration
-    if type(http) ~= "function" then return end
+    usageCycleActive = true
+    usageRequestStartedAt = nil
+    if type(http) ~= "function" then
+      usageCycleActive = false
+      scheduleUsageFailure("Unable to start usage request", true)
+      changed()
+      return
+    end
     local index = 1
     local stopped = false
+    local failedPeriod = false
+    local failureReason = nil
+
+    local function finishCycle(aborted)
+      if gen ~= generation or sgen ~= statsGeneration then return end
+      usageCycleActive = false
+      usageRequestStartedAt = nil
+      if failedPeriod then
+        scheduleUsageFailure(failureReason or "Usage update incomplete", aborted, now())
+      else
+        scheduleUsageSuccess(now())
+      end
+      changed()
+    end
 
     local function requestNext()
       if stopped or gen ~= generation or sgen ~= statsGeneration then return end
-      if index > #PERIODS then return end
+      if index > #PERIODS then
+        finishCycle(false)
+        return
+      end
       local period = PERIODS[index]
       index = index + 1
       local request = {
@@ -628,45 +1069,87 @@ function M.new(adapters)
         if finished then return end
         finished = true
         if gen ~= generation or sgen ~= statsGeneration then return end
+        usageRequestStartedAt = nil
+        usageActiveHandle = nil
         local code = responseCode(response)
         if code == 401 or code == 403 then
           stopped = true
+          usageCycleActive = false
           notifyUnauthorized(gen, "Session expired")
           return
         end
         local status = responseStatus(response)
+        local decoded = status ~= nil and decodeBody(response) or nil
+        local totals = normTotals(decoded)
         if status == nil then
+          failedPeriod = true
+          failureReason = usageFailureReason(response)
+          if state.period_totals[period] ~= nil then
+            state.period_freshness[period] = "stale"
+          end
           stopped = true
+          finishCycle(true)
+          return
+        elseif totals == nil then
+          failedPeriod = true
+          failureReason = failureReason or usageFailureReason(response)
+          if state.period_totals[period] ~= nil then
+            state.period_freshness[period] = "stale"
+          end
+          requestNext()
           return
         end
-        local decoded = decodeBody(response)
-        local totals = normTotals(decoded)
-        if totals ~= nil then
-          state.period_totals[period] = totals
-          state.models_usage[period] = normModels(decoded.byModel)
-          state.last_fetch_at = now()
-          if not streamHasSnapshot and type(decoded) == "table" then
-            applyActivitySnapshot(decoded, false)
-          end
-          changed()
+        local current = now()
+        state.period_totals[period] = totals
+        state.models_usage[period] = normModels(decoded.byModel)
+        state.period_freshness[period] = "fresh"
+        state.period_updated_at[period] = current
+        state.usage_updated_at = current
+        state.last_fetch_at = current
+        if not streamHasSnapshot and type(decoded) == "table" then
+          applyActivitySnapshot(decoded, false)
         end
+        changed()
         requestNext()
       end
-      local ok, accepted = pcall(http, request, complete)
-      if not ok or accepted == false then complete({ ok = false, status = 0 }) end
+      usageRequestStartedAt = nil
+      usageActiveHandle = submitHttp("usage", request, complete,
+        function()
+          return gen == generation and sgen == statsGeneration and not stopped
+        end,
+        function(startedAt, handle)
+          usageRequestStartedAt = startedAt
+          usageActiveHandle = handle
+        end)
     end
 
     requestNext()
   end
 
+  local function scheduleStreamReconnect(reason)
+    markActivityStale(reason)
+    streamReconnecting = true
+    streamRetryDelay = nextRetryDelay(streamRetryDelay)
+    nextStreamAt = now() + streamRetryDelay
+    refreshReconnecting()
+  end
+
   local function startStream(gen)
-    if session == nil or type(httpStream) ~= "function" then return end
+    if session == nil then return end
+    if type(httpStream) ~= "function" then
+      scheduleStreamReconnect("Activity stream unavailable")
+      changed()
+      return
+    end
     if streamActive then return end
     streamAttempt = streamAttempt + 1
     local attempt = streamAttempt
     streamActive = true
+    streamStartedAt = now()
+    streamLastLineAt = nil
     streamEventName = nil
     streamDataLines = {}
+    local ended = false
     local request = {
       url = state.base_url .. "/api/usage/stream",
       method = "GET",
@@ -706,8 +1189,14 @@ function M.new(adapters)
     end
 
     local onLine = function(line)
-      if gen ~= generation or attempt ~= streamAttempt then return end
+      if ended or gen ~= generation or attempt ~= streamAttempt then return end
       if type(line) ~= "string" then return end
+      streamLastLineAt = now()
+      local wasReconnecting = streamReconnecting
+      streamReconnecting = false
+      streamRetryDelay = 0
+      refreshReconnecting()
+      if wasReconnecting then changed() end
       local clean = line:gsub("\r$", "")
       if clean == "" then
         dispatchFrame()
@@ -725,32 +1214,42 @@ function M.new(adapters)
     end
 
     local onClose = function(result)
-      if gen ~= generation or attempt ~= streamAttempt then return end
+      if ended or gen ~= generation or attempt ~= streamAttempt then return end
+      ended = true
+      streamAttempt = streamAttempt + 1
       streamHandle = nil
       streamActive = false
-      state.active_requests = {}
+      streamStartedAt = nil
+      streamLastLineAt = nil
       local code = type(result) == "table" and tonumber(result.status) or nil
       if code == 401 or code == 403 then
+        markActivityStale("Session expired")
         notifyUnauthorized(gen, "Session expired")
         return
       end
-      nextStreamAt = now() + STREAM_RECONNECT_SECONDS
+      scheduleStreamReconnect("Activity stream disconnected")
       changed()
     end
     local ok, result = pcall(httpStream, request, onLine, onClose)
-    if not ok or result == nil or result == false then
+    if (not ok or result == nil or result == false) and not ended then
+      ended = true
+      streamAttempt = streamAttempt + 1
       streamActive = false
       streamHandle = nil
-      nextStreamAt = now() + STREAM_RECONNECT_SECONDS
+      streamStartedAt = nil
+      streamLastLineAt = nil
+      scheduleStreamReconnect("Unable to open activity stream")
+      changed()
       return
     end
-    streamHandle = result
+    if not ended then streamHandle = result end
   end
 
   function self:setSession(base_url, headersProvider)
     generation = generation + 1
     local gen = generation
     stopStreamHandle()
+    clearHttpTracking()
     if state.base_url ~= base_url then
       state = freshState()
     end
@@ -762,7 +1261,20 @@ function M.new(adapters)
     lastArrivalAt = nil
     seenPrimed = false
     lastSeenKey = ""
-    nextPollAt = now() + math.max(MIN_POLL_SECONDS, refreshSeconds() * 6)
+    streamReconnecting = false
+    streamRetryDelay = 0
+    usageRetrying = false
+    quotasRetrying = false
+    usageRetryDelay = 0
+    quotaRetryDelay = 0
+    usageCycleActive = false
+    usageRequestStartedAt = nil
+    quotaCycleActive = false
+    quotaRequestStartedAt = nil
+    refreshReconnecting()
+    local current = now()
+    nextUsageAt = current + pollSeconds()
+    nextQuotaAt = current + pollSeconds()
     nextStreamAt = 0
     startStream(gen)
     fetchStats(gen)
@@ -773,21 +1285,42 @@ function M.new(adapters)
   function self:stop()
     generation = generation + 1
     stopStreamHandle()
+    clearHttpTracking()
+    streamReconnecting = false
+    usageRetrying = false
+    quotasRetrying = false
+    usageCycleActive = false
+    usageRequestStartedAt = nil
+    quotaCycleActive = false
+    quotaRequestStartedAt = nil
     session = nil
-    state.active_requests = {}
-    state.active_providers = {}
+    nextUsageAt = nil
+    nextQuotaAt = nil
+    markActivityStale("Data updates stopped")
     changed()
   end
 
   function self:reset()
     generation = generation + 1
     stopStreamHandle()
+    clearHttpTracking()
+    streamReconnecting = false
+    streamRetryDelay = 0
+    usageRetrying = false
+    quotasRetrying = false
+    usageRetryDelay = 0
+    quotaRetryDelay = 0
+    usageCycleActive = false
+    usageRequestStartedAt = nil
+    quotaCycleActive = false
+    quotaRequestStartedAt = nil
     session = nil
     state = freshState()
     lastArrivalAt = nil
     seenPrimed = false
     lastSeenKey = ""
-    nextPollAt = nil
+    nextUsageAt = nil
+    nextQuotaAt = nil
     nextStreamAt = 0
     changed()
   end
@@ -797,18 +1330,39 @@ function M.new(adapters)
     generation = generation + 1
     local gen = generation
     stopStreamHandle()
-    state.active_requests = {}
+    streamReconnecting = false
+    streamRetryDelay = 0
+    usageRetrying = false
+    quotasRetrying = false
+    usageRetryDelay = 0
+    quotaRetryDelay = 0
+    usageCycleActive = false
+    usageRequestStartedAt = nil
+    quotaCycleActive = false
+    quotaRequestStartedAt = nil
+    markActivityStale("Refreshing activity")
+    local current = now()
+    nextUsageAt = current + pollSeconds()
+    nextQuotaAt = current + pollSeconds()
     nextStreamAt = 0
     startStream(gen)
     fetchStats(gen)
     fetchQuotas(gen)
+    refreshReconnecting()
     changed()
     return true
   end
 
   function self:refreshQuotas()
     if session == nil then return false end
+    quotaCycleActive = false
+    quotaRequestStartedAt = nil
+    quotasRetrying = false
+    quotaRetryDelay = 0
+    nextQuotaAt = nil
     fetchQuotas(generation)
+    refreshReconnecting()
+    changed()
     return true
   end
 
@@ -819,12 +1373,47 @@ function M.new(adapters)
       lastArrivalAt = nil
       changed()
     end
+    pruneHttpItems(current)
+    if streamActive then
+      local anchor = streamLastLineAt or streamStartedAt
+      local timeout = streamLastLineAt ~= nil and STREAM_LINE_TIMEOUT_SECONDS
+        or STREAM_START_TIMEOUT_SECONDS
+      if anchor ~= nil and current - anchor > timeout then
+        stopStreamHandle()
+        scheduleStreamReconnect("Activity stream stalled")
+        changed()
+      end
+    end
+    if usageCycleActive and usageRequestStartedAt ~= nil
+      and current - usageRequestStartedAt > REQUEST_TIMEOUT_SECONDS then
+      statsGeneration = statsGeneration + 1
+      usageCycleActive = false
+      usageRequestStartedAt = nil
+      if usageActiveHandle ~= nil then usageActiveHandle.abandon() end
+      usageActiveHandle = nil
+      scheduleUsageFailure("Timed out waiting for usage data", true, current)
+      changed()
+    end
+    if quotaCycleActive and quotaRequestStartedAt ~= nil
+      and current - quotaRequestStartedAt > REQUEST_TIMEOUT_SECONDS then
+      quotaGeneration = quotaGeneration + 1
+      quotaCycleActive = false
+      quotaRequestStartedAt = nil
+      if quotaActiveHandle ~= nil then quotaActiveHandle.abandon() end
+      quotaActiveHandle = nil
+      scheduleQuotasFailure("Timed out waiting for quota data", current)
+      changed()
+    end
     if not streamActive and nextStreamAt > 0 and current >= nextStreamAt then
+      nextStreamAt = 0
       startStream(generation)
     end
-    if nextPollAt ~= nil and current >= nextPollAt then
-      nextPollAt = current + math.max(MIN_POLL_SECONDS, refreshSeconds() * 6)
+    if nextUsageAt ~= nil and current >= nextUsageAt then
+      nextUsageAt = nil
       fetchStats(generation)
+    end
+    if nextQuotaAt ~= nil and current >= nextQuotaAt then
+      nextQuotaAt = nil
       fetchQuotas(generation)
     end
   end
@@ -842,4 +1431,10 @@ end
 
 M.PERIODS = PERIODS
 M.STREAM_RECONNECT_SECONDS = STREAM_RECONNECT_SECONDS
+M.HEARTBEAT_SECONDS = HEARTBEAT_SECONDS
+M.STREAM_LINE_TIMEOUT_SECONDS = STREAM_LINE_TIMEOUT_SECONDS
+M.STREAM_START_TIMEOUT_SECONDS = STREAM_START_TIMEOUT_SECONDS
+M.REQUEST_TIMEOUT_SECONDS = REQUEST_TIMEOUT_SECONDS
+M.RETRY_INITIAL_SECONDS = RETRY_INITIAL_SECONDS
+M.RETRY_MAX_SECONDS = RETRY_MAX_SECONDS
 return M

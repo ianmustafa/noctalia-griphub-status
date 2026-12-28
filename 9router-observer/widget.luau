@@ -54,6 +54,14 @@ local function stateStyle(status)
   return "refresh", "on_surface_variant", "on_surface_variant"
 end
 
+local function freshnessOf(available, explicit)
+  if explicit == "fresh" or explicit == "stale" or explicit == "unavailable" or explicit == "reconnecting" then
+    return explicit
+  end
+  if available == true then return "fresh" end
+  return "unavailable"
+end
+
 local function apply(status)
   if type(status) == "table" then currentStatus = status end
   local overall = tostring(currentStatus.status or "connecting")
@@ -66,9 +74,15 @@ local function apply(status)
   local text = statusTitle(overall)
   local rawModel = ""
   local busy = false
+  local activityFreshness = freshnessOf(currentStatus.activity_available, currentStatus.activity_freshness)
+  local usageFreshness = currentStatus.usage_freshness
+  local quotasFreshness = currentStatus.quotas_freshness
+  local reconnecting = currentStatus.reconnecting == true
 
   if overall == "connected" then
     busy = currentStatus.busy == true
+      and activityFreshness ~= "stale"
+      and activityFreshness ~= "unavailable"
     if type(currentStatus.display_model) == "string" and currentStatus.display_model ~= "" then
       rawModel = currentStatus.display_model
     elseif type(currentStatus.last_model) == "string" and currentStatus.last_model ~= "" then
@@ -79,10 +93,20 @@ local function apply(status)
       glyph, glyphColor, textColor = "bolt", "primary", "primary"
       text = shortModel ~= "" and shortModel or tr("status.working")
     else
-      glyph, glyphColor, textColor = "route", "primary", "on_surface"
+      local notLive = reconnecting or activityFreshness == "stale"
+      glyph = notLive and "cloud-off" or "route"
+      glyphColor = notLive and "on_surface_variant" or "primary"
+      textColor = "on_surface"
       if shortModel ~= "" then
         text = "last: " .. shortModel
-      elseif currentStatus.activity_available == true then
+        if notLive then textColor = "on_surface_variant" end
+      elseif reconnecting then
+        text = tr("status.reconnecting")
+        textColor = "on_surface_variant"
+      elseif activityFreshness == "stale" then
+        text = tr("status.stale")
+        textColor = "on_surface_variant"
+      elseif activityFreshness == "fresh" then
         text = tr("status.no_requests")
       else
         text = tr("status.unavailable")
@@ -116,13 +140,21 @@ local function apply(status)
   end
 
   if overall == "connected" then
+    if reconnecting then addRow(tr("tooltip.status"), tr("panel.reconnecting")) end
     if busy then addRow(tr("tooltip.activity"), tr("status.request_in_flight")) end
     if rawModel ~= "" then addRow(tr("tooltip.last_model"), rawModel) end
     if currentStatus.last_provider and currentStatus.last_provider ~= "" then
       addRow(tr("tooltip.provider"), currentStatus.last_provider)
     end
-    if not busy and currentStatus.activity_available ~= true then
-      addRow(tr("tooltip.activity"), tr("panel.unavailable"))
+    if not busy then
+      if activityFreshness == "stale" then
+        local reason = currentStatus.activity_reason
+        addRow(tr("tooltip.activity"), type(reason) == "string" and reason ~= ""
+          and tr("panel.stale_detail", { reason = reason })
+          or tr("panel.stale"))
+      elseif activityFreshness == "unavailable" then
+        addRow(tr("tooltip.activity"), tr("panel.unavailable"))
+      end
     end
     if currentStatus.last_fetch_at ~= nil then
       addRow(tr("tooltip.updated"), Format.format_clock(currentStatus.last_fetch_at))
@@ -130,26 +162,30 @@ local function apply(status)
 
     local totals = type(currentStatus.period_totals) == "table"
       and currentStatus.period_totals.today or nil
+    local usageText = tr("panel.unavailable")
     if type(totals) == "table" then
       local requests = Format.format_count(totals.requests)
       local cost = Format.format_cost(totals.cost)
       if requests ~= nil and cost ~= nil then
-        addRow(tr("tooltip.usage"), tr("panel.requests_cost", {
+        usageText = tr("panel.requests_cost", {
           requests = requests,
           cost = cost,
-        }))
-      else
-        addRow(tr("tooltip.usage"), tr("panel.unavailable"))
+        })
       end
-    else
-      addRow(tr("tooltip.usage"), tr("panel.unavailable"))
     end
+    if usageFreshness == "stale" and usageText ~= tr("panel.unavailable") then
+      usageText = tr("panel.stale_suffix", { value = usageText })
+    end
+    addRow(tr("tooltip.usage"), usageText)
 
     if currentStatus.quotas_available == true then
       local count = type(currentStatus.quotas) == "table" and #currentStatus.quotas or 0
       local quotaText = count > 0
         and tr("panel.active_accounts", { count = tostring(count) })
         or tr("panel.no_active_accounts")
+      if quotasFreshness == "stale" then
+        quotaText = tr("panel.stale_suffix", { value = quotaText })
+      end
       addRow(tr("tooltip.quotas"), quotaText)
     else
       addRow(tr("tooltip.quotas"), tr("panel.unavailable"))

@@ -307,4 +307,117 @@ do
   assertEqual(h.controller:refresh(), true, "refresh while not connected retries auth")
 end
 
+-- 6. Recovery state is published through the controller, periodic updates
+-- replace stalled requests, and refresh restarts stuck work without letting
+-- superseded responses overwrite newer results.
+do
+  local h = newHarness({ now = 500, decodeTable = {} })
+  h.settings.refresh_seconds = 120
+  local function append(name, value) h.decoded[name] = value end
+  append("stream-recovery-1", {
+    activeRequests = { { model = "claude-sonnet", provider = "antigravity", count = 1 } },
+    recentRequests = { { model = "claude-sonnet", provider = "antigravity", timestamp = "2026-12-28T10:00:00Z" } },
+  })
+  append("stream-recovery-2", {
+    activeRequests = { { model = "gpt-5", provider = "openai", count = 1 } },
+    recentRequests = { { model = "gpt-5", provider = "openai", timestamp = "2026-12-28T10:01:00Z" } },
+  })
+  local function payload(requests)
+    return {
+      totalRequests = requests, totalCost = 0.2, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0, activeRequests = {},
+      recentRequests = {}, byModel = {},
+    }
+  end
+  local function pendingStats(period)
+    for _, call in ipairs(h.httpCalls) do
+      if call.request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+        and not call.done then return call end
+    end
+    return nil
+  end
+  local function respondStats(requests)
+    for _, period in ipairs({ "today", "24h", "7d", "30d", "60d" }) do
+      local call = pendingStats(period)
+      assertTrue(call ~= nil, "pending stats request for " .. period)
+      call.done = true
+      call.callback({ ok = true, status = 200, body = payload(requests) })
+    end
+  end
+  local function respondProvidersEmpty()
+    local call = nil
+    for _, candidate in ipairs(h.httpCalls) do
+      if candidate.request.url == "http://localhost:20128/api/providers"
+        and not candidate.done then call = candidate end
+    end
+    assertTrue(call ~= nil, "pending providers request")
+    call.done = true
+    call.callback({ ok = true, status = 200, body = { connections = {} } })
+  end
+
+  h.controller:start()
+  h.controller:login("recovery-password-secret")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=recovery-cookie" })
+  respondProvidersEmpty()
+  respondStats(3)
+  local stream1 = h.streamCalls[1]
+  stream1.onLine("data: stream-recovery-1")
+  stream1.onLine("")
+  local live = h.controller:getState()
+  assertEqual(live.activity_freshness, "fresh", "controller publishes activity freshness")
+  assertEqual(live.usage_freshness, "fresh", "controller publishes usage freshness")
+  assertEqual(live.busy, true, "fresh stream is busy")
+
+  stream1.onClose({ ok = true, status = 200 })
+  local stale = h.controller:getState()
+  assertEqual(stale.activity_freshness, "stale", "stream close marks published activity stale")
+  assertEqual(stale.busy, false, "stale activity not published busy")
+  assertEqual(stale.reconnecting, true, "controller publishes reconnecting")
+  assertEqual(stale.last_model, "claude-sonnet", "controller keeps last model")
+
+  h.setNow(510)
+  h.controller:update()
+  assertEqual(#h.streamCalls, 2, "controller update reconnects stream")
+  local stream2 = h.streamCalls[2]
+  stream2.onLine("data: stream-recovery-2")
+  stream2.onLine("")
+  assertEqual(h.controller:getState().activity_freshness, "fresh", "reconnected stream fresh")
+
+  -- Advance to the next usage poll with heartbeat evidence, then let the
+  -- request stall past its watchdog.
+  h.setNow(1220)
+  stream2.onLine(": ping")
+  stream2.onLine("")
+  h.controller:update()
+  respondProvidersEmpty()
+  local stalled = pendingStats("today")
+  assertTrue(stalled ~= nil, "periodic usage poll starts")
+  h.setNow(1258)
+  h.controller:update()
+  local stalledState = h.controller:getState()
+  assertEqual(stalledState.usage_freshness, "stale", "watchdog stale usage published")
+  assertEqual(stalledState.period_totals.today.requests, 3, "last-known usage preserved")
+  assertTrue(stalledState.usage_reason ~= nil and stalledState.usage_reason ~= "", "published stale reason")
+  assertEqual(stalledState.activity_freshness, "fresh", "healthy stream unaffected by usage stall")
+
+  -- Refresh restarts stuck work and ignores the superseded response.
+  assertTrue(h.controller:refresh(), "connected refresh accepted")
+  assertEqual(stream2.stopped, true, "refresh stops old stream")
+  assertEqual(#h.streamCalls, 3, "refresh starts a fresh stream")
+  assertTrue(stalled.callback ~= nil, "stalled callback still referenceable")
+  stalled.done = true
+  stalled.callback({ ok = true, status = 200, body = payload(99) })
+  respondProvidersEmpty()
+  respondStats(8)
+  local stream3 = h.streamCalls[3]
+  stream3.onLine("data: stream-recovery-1")
+  stream3.onLine("")
+  local recovered = h.controller:getState()
+  assertEqual(recovered.period_totals.today.requests, 8, "late old response cannot overwrite refreshed data")
+  assertEqual(recovered.usage_freshness, "fresh", "refresh recovered usage")
+  assertEqual(recovered.activity_freshness, "fresh", "refresh recovered activity")
+  assertEqual(recovered.reconnecting, false, "refresh cleared reconnecting")
+  assertSecretsAbsent(h.emits, { "recovery-password-secret", "recovery-cookie" }, "recovery emits")
+end
+
 print("observer controller data integration tests passed")

@@ -52,12 +52,14 @@ cd ../9router-observer
 lua tests/observer_controller_test.lua
 lua tests/observer_controller_data_test.lua
 lua tests/observer_data_test.lua
+lua tests/observer_recovery_test.lua
 lua tests/observer_format_test.lua
 lua tests/observer_widget_test.lua
 lua tests/observer_panel_test.lua
 lua tests/auth_client_test.lua
 lua tests/secret_store_test.lua
 lua tests/service_wiring_test.lua
+lua tests/service_auth_wiring_test.lua
 python3 tests/plugin_metadata_test.py
 ```
 
