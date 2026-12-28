@@ -11,7 +11,7 @@ local controller = Controller.new({
     setUpdateInterval = function(_, milliseconds) noctalia.setUpdateInterval(milliseconds) end,
     render = function(_, state)
       barWidget.setGlyph(state.glyph)
-      barWidget.setText(state.text)
+      barWidget.setText(state.bar)
       barWidget.setTooltip(state.hover)
     end,
     decode = function(_, body) return noctalia.json.decode(body) end,
@@ -34,6 +34,10 @@ end
 
 function onClick()
   controller:click()
+end
+
+function onRightClick()
+  controller:rightClick()
 end
 
 controller:start()

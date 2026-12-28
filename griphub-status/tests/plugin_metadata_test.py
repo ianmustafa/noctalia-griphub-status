@@ -57,4 +57,13 @@ required_documentation = (
 for phrase in required_documentation:
     assert phrase.lower() in readme.lower(), f"README missing {phrase!r}"
 
+catalog_path = ROOT.parent / "catalog.toml"
+if catalog_path.is_file():
+    catalog = tomllib.loads(catalog_path.read_text())
+    catalog_rows = [row for row in catalog.get("plugin", []) if row.get("id") == manifest["id"]]
+    assert len(catalog_rows) == 1, "catalog must list the plugin exactly once"
+    assert catalog_rows[0]["version"] == manifest["version"], (
+        f"catalog version {catalog_rows[0]['version']!r} does not match plugin.toml {manifest['version']!r}"
+    )
+
 print("plugin metadata acceptance passed")
