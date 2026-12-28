@@ -370,6 +370,45 @@ do
   assertEqual(h.streamCalls[2].request.url, "http://localhost:20128/api/usage/stream", "reconnect URL")
 end
 
+-- 5b. Large SSE frame lines must strip trailing CR without a pattern scan.
+-- Noctalia calls the interrupt hook on every Luau pattern-matcher step, so a
+-- gsub scan as long as a full stats frame line can exhaust the callback CPU
+-- budget before the frame is even parsed.
+do
+  local payload = '{"padding":"' .. string.rep("x", 40000) .. '"}'
+  local h = newHarness({
+    now = 260,
+    decodeTable = {
+      [payload] = {
+        activeRequests = { { model = "stream-live", provider = "openai", count = 1 } },
+        recentRequests = {},
+      },
+    },
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+
+  local originalGsub = string.gsub
+  local patternScans = 0
+  string.gsub = function(...)
+    patternScans = patternScans + 1
+    return originalGsub(...)
+  end
+  local ok, err = pcall(function()
+    stream.onLine("data: " .. payload .. "\r")
+    stream.onLine("\r")
+    stream.onLine(": ping\r")
+    stream.onLine("")
+  end)
+  string.gsub = originalGsub
+  if not ok then error(err, 0) end
+
+  assertEqual(patternScans, 0, "large SSE lines strip CR without pattern scanning")
+  local state = h.data:snapshot()
+  assertEqual(state.active_requests[1].model, "stream-live", "large CR-terminated frame is still parsed")
+  assertEqual(state.activity_freshness, "fresh", "large CR-terminated frame marks activity fresh")
+end
+
 -- 6. Once a stream snapshot is available, stale REST responses do not overwrite live activity.
 do
   local streamJson = '{"stream":true}'

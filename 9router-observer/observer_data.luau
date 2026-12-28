@@ -1214,7 +1214,12 @@ function M.new(adapters)
       streamRetryDelay = 0
       refreshReconnecting()
       if wasReconnecting then changed() end
-      local clean = line:gsub("\r$", "")
+      -- Avoid pattern matching on stream lines: Luau invokes its interrupt hook
+      -- for every scanned character, so a long stats frame can exceed the host
+      -- callback CPU budget. The host already trims CR; keep a byte check for
+      -- other adapters and tests.
+      local clean = line
+      if clean:byte(-1) == 13 then clean = clean:sub(1, -2) end
       if clean == "" then
         dispatchFrame()
         return
