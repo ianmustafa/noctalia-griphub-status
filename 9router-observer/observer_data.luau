@@ -9,13 +9,14 @@ local DEFAULT_REFRESH_SECONDS = 5
 local DEFAULT_BUSY_HOLD_SECONDS = 12
 local MIN_POLL_SECONDS = 6
 local HEARTBEAT_SECONDS = 25
-local STREAM_LINE_TIMEOUT_SECONDS = 65
+local STREAM_LINE_TIMEOUT_SECONDS = 50
 local STREAM_START_TIMEOUT_SECONDS = 75
 local REQUEST_TIMEOUT_SECONDS = 35
 local RETRY_INITIAL_SECONDS = 2
-local RETRY_MAX_SECONDS = 30
+local RETRY_MAX_SECONDS = 20
 local MAX_CONCURRENT_HTTP_REQUESTS = 6
 local STREAM_RECONNECT_SECONDS = RETRY_INITIAL_SECONDS
+local WAKE_RECENT_LINE_SECONDS = 5
 local MAX_ACTIVE = 10
 local MAX_RECENT = 15
 
@@ -406,15 +407,18 @@ function M.new(adapters)
   local function pumpHttpQueue()
     while activeHttpCount < MAX_CONCURRENT_HTTP_REQUESTS and #httpQueue > 0 do
       local item = table.remove(httpQueue, 1)
-      dispatchHttpItem(item)
+      if not item.finished and not item.cancelled then
+        dispatchHttpItem(item)
+      end
     end
   end
 
   dispatchHttpItem = function(item)
-    if item.settled or item.cancelled then return end
+    if item.finished then return end
     if type(item.isCurrent) == "function" then
       local ok, current = pcall(item.isCurrent)
       if not ok or not current then
+        item.finished = true
         item.settled = true
         item.cancelled = true
         item.callback = nil
@@ -428,7 +432,8 @@ function M.new(adapters)
     activeHttpCount = activeHttpCount + 1
     if type(item.onStart) == "function" then pcall(item.onStart, item.startedAt, item.handle) end
     local function finish(response)
-      if item.settled then return end
+      if item.finished then return end
+      item.finished = true
       item.settled = true
       releaseHttpItem(item)
       local callback = item.callback
@@ -438,14 +443,7 @@ function M.new(adapters)
     end
     local ok, accepted = pcall(http, item.request, finish)
     if not ok or accepted == false then
-      if not item.settled then
-        item.settled = true
-        releaseHttpItem(item)
-        local callback = item.callback
-        item.callback = nil
-        if type(callback) == "function" then callback({ ok = false, status = 0 }) end
-        pumpHttpQueue()
-      end
+      finish({ ok = false, status = 0 })
     end
   end
 
@@ -453,6 +451,7 @@ function M.new(adapters)
     for index = #httpQueue, 1, -1 do
       local queued = httpQueue[index]
       if queued.kind == kind then
+        queued.finished = true
         queued.settled = true
         queued.cancelled = true
         queued.callback = nil
@@ -469,21 +468,36 @@ function M.new(adapters)
       cancelled = false,
       started = false,
       active = false,
+      finished = false,
       startedAt = nil,
     }
     local handle = {}
     function handle.cancel()
-      if item.settled then return end
+      if item.finished or item.settled then return end
       item.settled = true
       item.cancelled = true
       item.callback = nil
+      if not item.active then
+        item.finished = true
+        for index = #httpQueue, 1, -1 do
+          if httpQueue[index] == item then table.remove(httpQueue, index) end
+        end
+      end
     end
     function handle.abandon()
-      if item.settled then return end
+      if item.finished then return end
+      item.finished = true
       item.settled = true
       item.cancelled = true
       item.callback = nil
-      releaseHttpItem(item)
+      if item.active then
+        releaseHttpItem(item)
+        pumpHttpQueue()
+      else
+        for index = #httpQueue, 1, -1 do
+          if httpQueue[index] == item then table.remove(httpQueue, index) end
+        end
+      end
     end
     item.handle = handle
     if activeHttpCount >= MAX_CONCURRENT_HTTP_REQUESTS then
@@ -497,13 +511,14 @@ function M.new(adapters)
   local function pruneHttpItems(current)
     local expired = {}
     for item in pairs(activeHttpItems) do
-      if not item.settled and item.startedAt ~= nil
+      if not item.finished and item.startedAt ~= nil
         and current - item.startedAt > REQUEST_TIMEOUT_SECONDS then
         expired[#expired + 1] = item
       end
     end
     if #expired > 0 then
       for _, item in ipairs(expired) do
+        item.finished = true
         item.settled = true
         item.cancelled = true
         item.callback = nil
@@ -513,20 +528,22 @@ function M.new(adapters)
     end
   end
 
-  local function clearHttpTracking()
-    for item in pairs(activeHttpItems) do
-      item.settled = true
-      item.cancelled = true
-      item.callback = nil
-    end
-    activeHttpItems = {}
-    activeHttpCount = 0
+  -- Supersede generation-bound work without forgetting physical in-flight
+  -- requests: callbacks may still be ignored, but their concurrency slot stays
+  -- occupied until the host callback or watchdog releases it.
+  local function invalidateHttpWork()
     for _, item in ipairs(httpQueue) do
+      item.finished = true
       item.settled = true
       item.cancelled = true
       item.callback = nil
     end
     httpQueue = {}
+    for item in pairs(activeHttpItems) do
+      item.settled = true
+      item.cancelled = true
+      item.callback = nil
+    end
     usageActiveHandle = nil
     quotaActiveHandle = nil
   end
@@ -751,7 +768,7 @@ function M.new(adapters)
       usageRequestStartedAt = nil
       quotaCycleActive = false
       quotaRequestStartedAt = nil
-      clearHttpTracking()
+      invalidateHttpWork()
       changed()
     end
   end
@@ -1249,7 +1266,7 @@ function M.new(adapters)
     generation = generation + 1
     local gen = generation
     stopStreamHandle()
-    clearHttpTracking()
+    invalidateHttpWork()
     if state.base_url ~= base_url then
       state = freshState()
     end
@@ -1285,7 +1302,7 @@ function M.new(adapters)
   function self:stop()
     generation = generation + 1
     stopStreamHandle()
-    clearHttpTracking()
+    invalidateHttpWork()
     streamReconnecting = false
     usageRetrying = false
     quotasRetrying = false
@@ -1303,7 +1320,7 @@ function M.new(adapters)
   function self:reset()
     generation = generation + 1
     stopStreamHandle()
-    clearHttpTracking()
+    invalidateHttpWork()
     streamReconnecting = false
     streamRetryDelay = 0
     usageRetrying = false
@@ -1366,14 +1383,47 @@ function M.new(adapters)
     return true
   end
 
-  function self:update()
-    if session == nil then return end
+  function self:onWake()
+    if session == nil then return false end
     local current = now()
+    local changedAny = false
+    local streamRecent = streamActive and streamLastLineAt ~= nil
+      and current - streamLastLineAt <= WAKE_RECENT_LINE_SECONDS
+    if streamActive and not streamRecent then
+      stopStreamHandle()
+      markActivityStale("Resuming connection")
+      streamReconnecting = true
+      streamRetryDelay = 0
+      nextStreamAt = current
+      changedAny = true
+    elseif not streamActive then
+      streamRetryDelay = 0
+      nextStreamAt = current
+      changedAny = true
+    end
+    if not usageCycleActive then
+      usageRetryDelay = 0
+      if nextUsageAt == nil or nextUsageAt > current then nextUsageAt = current end
+      changedAny = true
+    end
+    if not quotaCycleActive then
+      quotaRetryDelay = 0
+      if nextQuotaAt == nil or nextQuotaAt > current then nextQuotaAt = current end
+      changedAny = true
+    end
+    refreshReconnecting()
+    if changedAny then changed() end
+    return changedAny
+  end
+
+  function self:update()
+    local current = now()
+    pruneHttpItems(current)
+    if session == nil then return end
     if lastArrivalAt ~= nil and current - lastArrivalAt >= busyHoldSeconds() then
       lastArrivalAt = nil
       changed()
     end
-    pruneHttpItems(current)
     if streamActive then
       local anchor = streamLastLineAt or streamStartedAt
       local timeout = streamLastLineAt ~= nil and STREAM_LINE_TIMEOUT_SECONDS

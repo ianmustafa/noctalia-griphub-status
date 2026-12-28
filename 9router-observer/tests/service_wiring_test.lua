@@ -168,6 +168,13 @@ assertTrue(type(update) == "function", "service exposes periodic update")
 update()
 assertEqual(state["9router-observer.command"].action, "idle", "update keeps command channel idle")
 
+assertTrue(type(onResume) == "function", "service exposes onResume lifecycle hook")
+assertTrue(type(onSuspend) == "function", "service exposes onSuspend lifecycle hook")
+local streamsBeforeResume = #streamRequests
+onResume()
+assertEqual(#streamRequests, streamsBeforeResume + 1, "onResume initiates fresh checks")
+onSuspend()
+
 noctalia.state.set("9router-observer.command", { action = "logout" })
 local loggedOut = state["9router-observer.status"]
 assertEqual(loggedOut.status, "authentication_required", "logout command signs out")

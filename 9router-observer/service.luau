@@ -165,6 +165,17 @@ function onConfigChanged()
   controller:onConfigChanged()
 end
 
+-- Delivered by Noctalia 5.5+/plugin API 48+ when logind is available.
+-- Observer keeps plugin_api = 43 for compatibility, so resume is also
+-- detected from wall-clock gaps and periodic retries in update().
+function onSuspend()
+  controller:onSuspend()
+end
+
+function onResume()
+  controller:onResume()
+end
+
 function onExit()
   controller:stop()
 end
