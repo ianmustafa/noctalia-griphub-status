@@ -7,6 +7,7 @@ Community plugins for [Noctalia](https://github.com/noctalia-dev/noctalia), laid
 | Plugin | Id | Description |
 | --- | --- | --- |
 | [Griphub Status](griphub-status/README.md) | `ianmustafa/griphub-status` | Griphub credits status for the Noctalia bar. |
+| [9Router Observer](9router-observer/README.md) | `ianmustafa/9router-observer` | Fresh 9Router authentication setup with clear setup, connection and login states. |
 
 ## Layout
 
@@ -45,6 +46,13 @@ Run from a plugin directory. Both suites are offline and need no credentials.
 ```sh
 cd griphub-status
 lua tests/widget_controller_test.lua
+python3 tests/plugin_metadata_test.py
+
+cd ../9router-observer
+lua tests/observer_controller_test.lua
+lua tests/auth_client_test.lua
+lua tests/secret_store_test.lua
+lua tests/service_wiring_test.lua
 python3 tests/plugin_metadata_test.py
 ```
 
