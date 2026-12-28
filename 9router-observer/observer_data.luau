@@ -10,7 +10,9 @@ local DEFAULT_BUSY_HOLD_SECONDS = 12
 local MIN_POLL_SECONDS = 6
 local HEARTBEAT_SECONDS = 25
 local STREAM_LINE_TIMEOUT_SECONDS = 50
-local STREAM_START_TIMEOUT_SECONDS = 50
+-- Capped 20 s reconnect wait + this deadline + one 1 s tick + initial 2 s
+-- retry stays under the one-minute target (20 + 35 + 1 + 2 = 58 s).
+local STREAM_START_TIMEOUT_SECONDS = 35
 local REQUEST_TIMEOUT_SECONDS = 35
 local RETRY_INITIAL_SECONDS = 2
 local RETRY_MAX_SECONDS = 20
@@ -1131,7 +1133,7 @@ function M.new(adapters)
     markActivityStale(reason)
     streamReconnecting = true
     -- A stream that never delivered a line resets prior failure backoff so
-    -- the 50 s start deadline plus the initial 2 s retry stays within one minute.
+    -- the start deadline and initial retry stay within the combined budget.
     if resetBackoff then streamRetryDelay = 0 end
     streamRetryDelay = nextRetryDelay(streamRetryDelay)
     nextStreamAt = now() + streamRetryDelay
