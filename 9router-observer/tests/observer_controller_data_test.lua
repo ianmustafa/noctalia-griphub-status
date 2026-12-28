@@ -51,9 +51,9 @@ local function newHarness(options)
   local httpCalls = {}
   local streamCalls = {}
   local loginCalls = {}
-  local secretCalls = { load = {}, store = {}, clear = {} }
+  local secretCalls = { load = {}, store = {}, erase = {} }
   local emits = {}
-  local clearHandler = options.clearHandler
+  local eraseHandler = options.eraseHandler
   local data = ObserverData.new({
     host = {
       getConfig = function(key) return settings[key] end,
@@ -99,10 +99,10 @@ local function newHarness(options)
         if options.storeHandler then return options.storeHandler(scope, secret, callback) end
         callback(options.storeResult or { ok = true })
       end,
-      clear = function(scope, callback)
-        secretCalls.clear[#secretCalls.clear + 1] = { scope = scope }
-        if clearHandler then return clearHandler(scope, callback) end
-        callback(options.clearResult or { ok = true })
+      erase = function(scope, callback)
+        secretCalls.erase[#secretCalls.erase + 1] = { scope = scope }
+        if eraseHandler then return eraseHandler(scope, callback) end
+        callback(options.eraseResult or { ok = true })
       end,
     },
     data = data,
@@ -172,20 +172,52 @@ do
   assertTrue(h.streamCalls[1].stopped == true, "manual refresh stops old stream")
 end
 
--- 2. Data layer session rejection returns Observer to login-needed without retries.
+-- 2. Data layer session rejection renews with the current in-run password and
+-- stops old data work; CLI-token rejection asks for action instead.
 do
   local h = newHarness()
   h.controller:start()
-  h.controller:login("wrong-session-password")
+  h.controller:login("session-password")
   h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=expired-cookie" })
-  local stats = findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)
-  stats.callback({ ok = true, status = 401, body = "expired" })
+  local firstStats = findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)
+  assertTrue(firstStats ~= nil, "first session starts data")
+  firstStats.callback({ ok = true, status = 401, body = "expired" })
   local state = h.controller:getState()
-  assertEqual(state.status, "authentication_required", "session rejection requires login")
-  assertEqual(state.reason, "Session expired", "session rejection reason")
-  assertEqual(#h.loginCalls, 1, "session rejection is not automatically resubmitted")
-  assertEqual(state.activity_available, false, "session rejection does not fabricate activity")
-  assertSecretsAbsent(h.emits, { "wrong-session-password", "expired-cookie" }, "expired session emits")
+  assertEqual(state.status, "connecting", "session rejection starts fresh login")
+  assertEqual(#h.loginCalls, 2, "session rejection renews once with current password")
+  assertEqual(h.loginCalls[2].password, "session-password", "renewal uses in-run password")
+  assertTrue(h.streamCalls[1].stopped == true, "old data stream stops on rejection")
+  assertEqual(state.activity_available, false, "session rejection does not keep stale active data")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=renewed-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "renewed session connects")
+  assertEqual(#h.streamCalls, 2, "renewed session starts fresh stream")
+  local todayRequests = {}
+  for _, call in ipairs(h.httpCalls) do
+    if contains(call.request.url, "/api/usage/stats?period=today") then todayRequests[#todayRequests + 1] = call end
+  end
+  assertTrue(#todayRequests >= 2, "renewed session requests fresh usage data")
+  assertTrue(contains(headerText(todayRequests[#todayRequests].request), "Cookie: auth_token=renewed-cookie"), "renewed session uses new cookie")
+  assertSecretsAbsent(h.emits, { "session-password", "expired-cookie", "renewed-cookie" }, "renewed session emits")
+
+  local token = "b2239f2cb0eea829"
+  local cli = newHarness({
+    config = { auth_mode = "cli_token", cli_token_path = "/cli" },
+    files = {
+      ["/cli/machine-id"] = "observer-machine\n",
+      ["/cli/auth/cli-secret"] = "local-cli-secret\n",
+    },
+  })
+  cli.controller:start()
+  cli.httpCalls[1].callback({ ok = true, status = 200, body = "{}" })
+  assertEqual(cli.controller:getState().status, "connected", "CLI token connected")
+  local cliStats = findHttp(cli, function(request) return contains(request.url, "/api/usage/stats?period=today") end)
+  assertTrue(cliStats ~= nil, "CLI data request starts")
+  cliStats.callback({ ok = true, status = 401, body = "denied" })
+  local cliState = cli.controller:getState()
+  assertEqual(cliState.status, "authentication_required", "CLI data rejection requires action")
+  assertEqual(cliState.reason, "Session expired", "CLI data rejection reason")
+  assertEqual(#cli.loginCalls, 0, "CLI mode does not submit password login")
+  assertSecretsAbsent(cli.emits, { token, "observer-machine", "local-cli-secret" }, "CLI rejection emits")
 end
 
 -- 3. Logout clears session/data and removes the remembered password; storage failure stays visible.
@@ -206,8 +238,8 @@ do
   local state = h.controller:getState()
   assertEqual(state.status, "authentication_required", "logout needs fresh sign-in")
   assertEqual(state.reason, "Signed out", "logout reason")
-  assertEqual(#h.secretCalls.clear, 1, "logout clears remembered password")
-  assertEqual(h.secretCalls.clear[1].scope, "http://localhost:20128", "logout clears only this server scope")
+  assertEqual(#h.secretCalls.erase, 1, "logout clears remembered password")
+  assertEqual(h.secretCalls.erase[1].scope, "http://localhost:20128", "logout clears only this server scope")
   assertNil(state.period_totals.today, "logout clears fetched data")
   assertEqual(state.activity_available, false, "logout clears activity")
   assertSecretsAbsent(h.emits, { "remembered-logout-password", "logout-cookie" }, "logout emits")
@@ -216,7 +248,7 @@ end
 do
   local h = newHarness({
     config = { remember_password = true },
-    clearResult = { ok = false, error = "secret-tool unavailable" },
+    eraseResult = { ok = false, error = "secret-tool unavailable" },
   })
   h.controller:start()
   h.controller:login("logout-failure-password")

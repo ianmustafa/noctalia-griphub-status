@@ -7,6 +7,7 @@ local M = {}
 local SERVICE_NAME = "9router-observer"
 local LOOKUP_TIMEOUT_MS = 5000
 local STORE_TIMEOUT_MS = 10000
+local ERASE_TIMEOUT_MS = 5000
 
 local function trimTrailingNewline(value)
   local result = value:gsub("\n$", "")
@@ -23,7 +24,7 @@ function M.new(adapters)
   local clock = adapters.clock or adapters.now
   local counter = 0
 
-  local self = {}
+  local self = { _methods_use_colon = true }
 
   local function now()
     if type(clock) == "function" then
@@ -130,7 +131,7 @@ function M.new(adapters)
     return true
   end
 
-  function self:clear(scope, callback)
+  function self:erase(scope, callback)
     local function finish(result)
       if type(callback) == "function" then callback(result) end
     end
@@ -150,13 +151,12 @@ function M.new(adapters)
         deliver({ ok = false, error = "unavailable" })
         return
       end
-      local exitCode = tonumber(result.exitCode)
-      if exitCode == 0 or exitCode == 1 then
+      if tonumber(result.exitCode) == 0 then
         deliver({ ok = true })
-        return
+      else
+        deliver({ ok = false, error = "unavailable" })
       end
-      deliver({ ok = false, error = "unavailable" })
-    end, LOOKUP_TIMEOUT_MS)
+    end, ERASE_TIMEOUT_MS)
     if not ok or accepted ~= true then
       deliver({ ok = false, error = "unavailable" })
       return false

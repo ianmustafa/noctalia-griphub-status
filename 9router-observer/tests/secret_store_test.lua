@@ -143,40 +143,44 @@ do
   assertEqual(#writeCalls3, 1, "write was attempted")
 end
 
--- 5. Logout clears only the Observer entry for the configured server.
+-- 5. Erase clears only the Observer server-scoped entry and reports unavailability safely.
 do
   local store, runCalls = newHarness()
   local captured = {}
-  store:clear("https://vps.example:20128", function(result) captured[#captured + 1] = result end)
-  assertEqual(#runCalls, 1, "clear runs once")
+  store:erase("https://vps.example:20128", function(result) captured[#captured + 1] = result end)
+  assertEqual(#runCalls, 1, "erase runs once")
   local argv = runCalls[1].argv
-  assertEqual(argv[1], "secret-tool", "clear uses secret-tool")
-  assertEqual(argv[2], "clear", "clear uses lookup-style clear")
-  assertEqual(argv[3], "service", "clear scopes by service")
-  assertEqual(argv[4], "9router-observer", "clear uses Observer service")
-  assertEqual(argv[5], "server", "clear scopes by server attribute")
-  assertEqual(argv[6], "https://vps.example:20128", "clear uses configured server scope")
+  assertEqual(argv[1], "secret-tool", "uses secret-tool")
+  assertEqual(argv[2], "clear", "uses clear")
+  assertEqual(argv[3], "service", "scopes by service")
+  assertEqual(argv[4], "9router-observer", "Observer-specific keyring service")
+  assertEqual(argv[5], "server", "scopes by server attribute")
+  assertEqual(argv[6], "https://vps.example:20128", "server scope passed as argument")
+  assertEqual(
+    table.concat(argv, " "),
+    "secret-tool clear service 9router-observer server https://vps.example:20128",
+    "erase argv carries only scope, no credential"
+  )
   runCalls[1].callback({ exitCode = 0, stdout = "", stderr = "", timedOut = false })
-  assertEqual(#captured, 1, "clear callback delivered")
-  assertEqual(captured[1].ok, true, "clear success reported")
+  assertEqual(captured[1].ok, true, "erase success")
 
   local store2, runCalls2 = newHarness()
   local captured2
-  store2:clear("https://vps.example:20128", function(result) captured2 = result end)
-  runCalls2[1].callback({ exitCode = 1, stdout = "", stderr = "not found", timedOut = false })
-  assertEqual(captured2.ok, true, "missing entry is already cleared")
+  store2:erase("http://localhost:20128", function(result) captured2 = result end)
+  runCalls2[1].callback({ exitCode = 2, stdout = "", stderr = "locked-secret-detail", timedOut = false })
+  assertEqual(captured2.ok, false, "nonzero erase fails")
+  assertTrue(not contains(captured2.error, "locked-secret-detail"), "erase error is not raw stderr")
 
   local store3, runCalls3 = newHarness()
   local captured3
-  store3:clear("https://vps.example:20128", function(result) captured3 = result end)
-  runCalls3[1].callback({ exitCode = 1, stdout = "", stderr = "secret details", timedOut = true })
-  assertEqual(captured3.ok, false, "timed-out clear fails")
-  assertTrue(not contains(captured3.error, "secret details"), "clear error does not echo stderr")
+  store3:erase("http://localhost:20128", function(result) captured3 = result end)
+  runCalls3[1].callback({ exitCode = 0, stdout = "", stderr = "", timedOut = true })
+  assertEqual(captured3.ok, false, "timed-out erase fails")
 
   local store4 = newHarness({ runReturns = false })
   local captured4
-  store4:clear("https://vps.example:20128", function(result) captured4 = result end)
-  assertEqual(captured4.ok, false, "unlaunched clear fails")
+  store4:erase("http://localhost:20128", function(result) captured4 = result end)
+  assertEqual(captured4.ok, false, "unlaunched erase fails")
 end
 
 print("secret store tests passed")
