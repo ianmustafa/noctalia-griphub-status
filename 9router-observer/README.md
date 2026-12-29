@@ -190,13 +190,18 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   detail rather than a documented plugin API guarantee. If a host adapter never
   calls back, the remaining slots stay occupied and newer HTTP work waits
   rather than exceeding the physical concurrency cap; that is a stated
-  limitation, not silently bypassed. Auth operations (password login,
-  CLI-token probe and remembered-password lookup) are capped at 2 real
+  limitation, not silently bypassed. Automatic auth operations (password
+  login, CLI-token probe and remembered-password lookup) are capped at 2 real
   operations with the latest refresh queued, so repeated refreshes or wakes
-  cannot accumulate ignored login processes. Replacing a stream always stops
-  the previous handle first, leaving at most one active stream. A manual
-  Refresh restarts stuck stream, usage, quota or auth work immediately without
-  exceeding these caps.
+  cannot accumulate ignored login processes. One additional slot, reserved for
+  an explicit password login entered by the user (and retries or renewals of
+  that manual credential), is allowed only when the two normal slots are
+  occupied and no login operation is active or already using the reserved
+  slot; total real auth operations never exceed 3. The reserved slot is not
+  available to remembered-password logins, probes, or concurrent refresh
+  replacements. Replacing a stream always stops the previous handle first,
+  leaving at most one active stream. A manual Refresh restarts stuck stream,
+  usage, quota or auth work immediately without exceeding these caps.
 - **Supported 0.6.5 frames are reconciled.** Unnamed `data:` frames overlay only
   live `activeRequests`/`recentRequests` fields; stream all-period totals never
   overwrite period REST totals. `event: activity` provider arrays are parsed
@@ -406,13 +411,22 @@ delivering a `timedOut` result (`src/scripting/luau_host.cpp` and the process
 runner). The plugin API returns only whether the command was accepted and
 exposes no cancellation handle or PID. Observer passes host timeouts for
 `secret-tool` (lookup 5 s, store 10 s, erase 5 s); the 12 s controller lookup
-deadline is only a fallback beyond the host's 5 s lookup timeout. A timed-out
-lookup releases its queue slot so it cannot block logout or replacement saves,
-and any late callback is ignored, but because termination is not confirmed the
-unconfirmed physical operation keeps counting against the 2-operation auth cap
-until that callback arrives (or remains occupied if it never does). This bounds
-real authentication subprocesses to 2 at the cost that lost callbacks can
-permanently consume a slot. Mutations are never logically abandoned on timeout
+deadline is only a fallback beyond the host's 5 s lookup timeout. Noctalia's
+documented contract calls the `runAsync` callback once, and the v5.8.0 process
+runner kills the child process group at its timeout before the worker thread
+reports its result. However the worker enqueues that result onto the plugin
+runtime's script event queue, which can drop completed async results if the
+runtime is marked unhealthy, is reloading/stopping, or the queue is full; the
+plugin therefore cannot prove that an unconfirmed operation's callback will
+arrive. A timed-out lookup releases its queue slot so it cannot block logout
+or replacement saves, and any late callback is ignored, but the unconfirmed
+physical operation keeps counting against the auth cap until a callback
+arrives. The one reserved explicit-manual-login slot lets the user recover
+when the two normal slots are held by lost background callbacks, while still
+bounding total real auth operations to 3. If the reserved slot's callback is
+also lost, further auth work waits for a callback or a plugin reload rather
+than launching unbounded processes; that is an unavoidable limitation without
+host cancellation or PID access. Mutations are never logically abandoned on timeout
 because doing so could reorder keyring writes; the store helper removes its
 temporary secret file on shell exit/signal as well as callback cleanup, but a
 completely lost host/kernel failure can still leave cleanup to OS process
@@ -474,7 +488,8 @@ Tests use injected HTTP, subprocess, stream, clock and secret-store adapters
 and checked-in fixtures. Recovery and lifecycle tests cover idle heartbeats,
 silent stream stalls, request watchdogs, late/superseded responses, partial
 usage and quota failures, paced retry backoff, failed remembered-password
-lookup recovery when secret storage becomes available after cold boot,
+lookup recovery when secret storage becomes available after cold boot, lost
+lookup-callback timeout backoff and reserved manual-login capacity bounds,
 supported stream frames, delayed boot connectivity, onResume-driven checks,
 wall-clock no-resume wake fallback, wakes, network interruptions and
 capped-backoff recovery across reachability against the one-minute

@@ -11,6 +11,7 @@ local AUTH_REQUEST_TIMEOUT_SECONDS = 35
 local SECRET_OPERATION_TIMEOUT_SECONDS = 12
 local WAKE_GAP_SECONDS = 80
 local MAX_CONCURRENT_AUTH_OPERATIONS = 2
+local MAX_CONCURRENT_MANUAL_LOGIN_OPERATIONS = 1
 local ERASE_FAILURE_WARNING = "Could not remove the remembered password from the system secret store"
 local SAVE_FAILURE_WARNING = "Could not save password in the system secret store"
 local READ_FAILURE_WARNING = "Could not read the remembered password from the system secret store"
@@ -359,6 +360,7 @@ function M.new(adapters)
     loginInFlight = false,
     sessionCookie = nil,
     currentPassword = nil,
+    currentPasswordManual = false,
     credentialStored = false,
     eraseOnReject = false,
     credential_epoch = 0,
@@ -502,14 +504,52 @@ function M.new(adapters)
     for _, scope in ipairs(emptyScopes) do secretQueues[scope] = nil end
   end
 
-  function self:reserveAuthOp(kind, deferredStart)
-    if self:authPhysicalCount() >= MAX_CONCURRENT_AUTH_OPERATIONS then return nil end
+  function self:manualOverflowCount()
+    local count = 0
+    local seen = {}
+    for op in pairs(self.active_auth_ops) do
+      if op.manualOverflow then
+        seen[op] = true
+        count = count + 1
+      end
+    end
+    for op in pairs(self.unconfirmed_auth_ops) do
+      if op.manualOverflow and not seen[op] then
+        count = count + 1
+      end
+    end
+    return count
+  end
+
+  function self:hasActiveLoginOp()
+    for op in pairs(self.active_auth_ops) do
+      if op.kind == "login" and op.inFlight then return true end
+    end
+    return false
+  end
+
+  function self:canReserveAuthOp(kind, manual)
+    local count = self:authPhysicalCount()
+    local totalLimit = MAX_CONCURRENT_AUTH_OPERATIONS + MAX_CONCURRENT_MANUAL_LOGIN_OPERATIONS
+    if count < MAX_CONCURRENT_AUTH_OPERATIONS then return true, false end
+    if count >= totalLimit then return false, false end
+    if manual == true and kind == "login"
+      and self:manualOverflowCount() == 0 and not self:hasActiveLoginOp() then
+      return true, true
+    end
+    return false, false
+  end
+
+  function self:reserveAuthOp(kind, deferredStart, manual)
+    local allowed, overflow = self:canReserveAuthOp(kind, manual)
+    if not allowed then return nil end
     local startedAt = nil
     if not deferredStart then startedAt = self:now() end
     local op = {
       kind = kind,
       startedAt = startedAt,
       finished = false,
+      manualOverflow = overflow,
     }
     self.active_auth_ops[op] = true
     self.active_auth_count = self.active_auth_count + 1
@@ -538,6 +578,7 @@ function M.new(adapters)
     if currentSecretTimedOut and self.status == "connecting"
       and not self.loginInFlight and self.pendingAuthAt == nil then
       self.pendingAuthAt = nil
+      self.lookupRetry = true
       self:setState("connection_error", "Remembered password lookup timed out")
       self:scheduleRetry()
     end
@@ -634,7 +675,7 @@ function M.new(adapters)
     self.retry_at = self:now() + self.retry_delay
   end
 
-  function self:startLogin(password, generation)
+  function self:startLogin(password, generation, manual)
     self.loginInFlight = true
     self.pendingAuthAt = nil
     if type(login) ~= "function" then
@@ -642,7 +683,7 @@ function M.new(adapters)
       self:setState("connection_error", "Login is unavailable")
       return
     end
-    local op = self:reserveAuthOp("login")
+    local op = self:reserveAuthOp("login", false, manual == true)
     if op == nil then
       self.loginInFlight = false
       self.pendingAuthRestart = true
@@ -741,6 +782,7 @@ function M.new(adapters)
       elseif outcome == "rejected" then
         self.sessionCookie = nil
         self.currentPassword = nil
+        self.currentPasswordManual = false
         self.credentialStored = false
         self.credential_epoch = self.credential_epoch + 1
         self.remembered = false
@@ -874,6 +916,7 @@ function M.new(adapters)
     local previousBaseUrl = self.base_url
     local previousMode = self.auth_mode
     local previousPassword = self.currentPassword
+    local previousManual = self.currentPasswordManual
     local previousRemember = self.remember_password
 
     self.generation = self.generation + 1
@@ -886,6 +929,7 @@ function M.new(adapters)
     self.pendingAuthRestart = false
     self.sessionCookie = nil
     self.currentPassword = nil
+    self.currentPasswordManual = false
     self.credentialStored = false
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
@@ -954,8 +998,9 @@ function M.new(adapters)
       and type(previousPassword) == "string" and previousPassword ~= "" then
       self:clearRetry()
       self.currentPassword = previousPassword
+      self.currentPasswordManual = previousManual == true
       self.storage_status = "not_requested"
-      self:startLogin(previousPassword, generation)
+      self:startLogin(previousPassword, generation, self.currentPasswordManual)
       return
     end
 
@@ -998,7 +1043,8 @@ function M.new(adapters)
               self.eraseOnReject = true
               self.storage_status = "saved"
               self.currentPassword = result.secret
-              self:startLogin(result.secret, generation)
+              self.currentPasswordManual = false
+              self:startLogin(result.secret, generation, false)
               return
             end
             self:setUnconfigured("Enter a password to connect")
@@ -1083,6 +1129,7 @@ function M.new(adapters)
     self.pendingAuthOp = nil
     self.pendingSecretOp = nil
     self.currentPassword = password
+    self.currentPasswordManual = true
     self.credentialStored = false
     self.eraseOnReject = true
     self.credential_epoch = self.credential_epoch + 1
@@ -1094,13 +1141,12 @@ function M.new(adapters)
     else
       self.storage_warning = nil
     end
-    self:startLogin(password, generation)
+    self:startLogin(password, generation, true)
     return true
   end
 
   function self:maybeRunPendingAuthOp()
     if not self.pendingAuthRestart then return false end
-    if self:authPhysicalCount() >= MAX_CONCURRENT_AUTH_OPERATIONS then return false end
     if self.status == "connected" or self.status == "authentication_required"
       or self.status == "unconfigured" then
       self.pendingAuthRestart = false
@@ -1112,15 +1158,19 @@ function M.new(adapters)
         self.pendingAuthRestart = false
         return false
       end
+      if not self:canReserveAuthOp("probe", false) then return false end
       self.pendingAuthRestart = false
       self:probeCliToken(self.generation)
       return true
     end
     if type(self.currentPassword) == "string" and self.currentPassword ~= "" then
+      local manual = self.currentPasswordManual == true
+      if not self:canReserveAuthOp("login", manual) then return false end
       self.pendingAuthRestart = false
-      self:startLogin(self.currentPassword, self.generation)
+      self:startLogin(self.currentPassword, self.generation, manual)
       return true
     end
+    if self.remember_password and not self:canReserveAuthOp("secret", false) then return false end
     self.pendingAuthRestart = false
     self:initialize()
     return true
@@ -1192,7 +1242,7 @@ function M.new(adapters)
     self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
-    self:startLogin(self.currentPassword, generation)
+    self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true)
     return true
   end
 
@@ -1210,7 +1260,7 @@ function M.new(adapters)
     self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
-    self:startLogin(self.currentPassword, generation)
+    self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true)
     return true
   end
 
@@ -1255,7 +1305,7 @@ function M.new(adapters)
       self:dropQueuedSecretLoads()
       local generation = self.generation
       self.sessionCookie = nil
-      self:startLogin(self.currentPassword, generation)
+      self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true)
       return true
     end
     return self:initialize()
@@ -1290,6 +1340,7 @@ function M.new(adapters)
     self.pendingAuthRestart = false
     self.sessionCookie = nil
     self.currentPassword = nil
+    self.currentPasswordManual = false
     self.credentialStored = false
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
@@ -1394,6 +1445,7 @@ function M.new(adapters)
     self:clearRetry()
     self.sessionCookie = nil
     self.currentPassword = nil
+    self.currentPasswordManual = false
     self.credentialStored = false
     self.eraseOnReject = false
     self:stopDataSession()
@@ -1420,5 +1472,6 @@ M.DEFAULT_BASE_URL = DEFAULT_BASE_URL
 M.DEFAULT_CLI_TOKEN_PATH = DEFAULT_CLI_TOKEN_PATH
 M.WAKE_GAP_SECONDS = WAKE_GAP_SECONDS
 M.MAX_CONCURRENT_AUTH_OPERATIONS = MAX_CONCURRENT_AUTH_OPERATIONS
+M.MAX_CONCURRENT_MANUAL_LOGIN_OPERATIONS = MAX_CONCURRENT_MANUAL_LOGIN_OPERATIONS
 M.AUTH_REQUEST_TIMEOUT_SECONDS = AUTH_REQUEST_TIMEOUT_SECONDS
 return M
