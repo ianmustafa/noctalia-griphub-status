@@ -3408,10 +3408,15 @@ do
   h.data:update()
   assertEqual(#h.httpCalls, 11, "forced reconciliation queued behind saturated slots")
 
-  -- Keep the stream healthy while the queued usage request waits past its
-  -- queue deadline without any physical slot opening.
+  -- Establish a confirmed stream snapshot after queuing the forced cycle so
+  -- subsequent heartbeats keep line liveness healthy without needing to extend
+  -- the snapshot deadline.
   local latestStream = h.streamCalls[#h.streamCalls]
-  for at = 9010, 9030, 10 do
+  h.decoded["retained-reconcile-snapshot"] = { activeRequests = {}, recentRequests = {} }
+  h.setNow(9010)
+  latestStream.onLine("data: retained-reconcile-snapshot")
+  latestStream.onLine("")
+  for _, at in ipairs({ 9025, 9040 }) do
     h.setNow(at)
     latestStream.onLine(": ping")
     latestStream.onLine("")
@@ -3426,18 +3431,21 @@ do
     "expired queued forced usage records timeout")
 
   -- Retry dispatches into the freed slot at 9038; pending intent must survive
-  -- and start cooldown at 9038 rather than at the old 9000 fetchStats call.
+  -- and start cooldown at actual dispatch 9038 -> 9050, not an expiry-based
+  -- 9048. Deliver the ambiguous retry response at 9049 and verify no third
+  -- cycle starts at 9050.
   h.setNow(9038)
   h.data:update()
   assertEqual(todayCount(), todaysBeforeQueue + 1, "queued retry dispatches when slot becomes available")
   local retriedToday = pending("today")
   assertTrue(retriedToday ~= nil, "retried forced today request in flight")
+  h.setNow(9049)
   sendActivity("retained-reconcile-b", { "antigravity" })
   retriedToday.done = true
   retriedToday.callback({ ok = true, status = 200, body = body(2) })
   for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 3) end
   local beforeTick = todayCount()
-  h.setNow(9039)
+  h.setNow(9050)
   h.data:update()
   assertEqual(todayCount(), beforeTick,
     "retained pending consumes cooldown at retry dispatch and avoids back-to-back cycle")
