@@ -280,6 +280,8 @@ function M.new(adapters)
   local supersededScopes = {}
   local guardWriteFailedScopes = {}
   local scopeReplacementToken = {}
+  local scopeActiveToken = {}
+  local scopeStoredTokens = {}
   local saveAttemptTokens = {}
   local replacementTokenSeq = 0
 
@@ -301,9 +303,16 @@ function M.new(adapters)
   local rateLimitReason = {}
   local rejectedTrialReasons = {}
 
+  local function bumpActiveToken(scope)
+    replacementTokenSeq = replacementTokenSeq + 1
+    scopeActiveToken[scope] = replacementTokenSeq
+    return replacementTokenSeq
+  end
+
   local function bumpReplacementToken(scope)
     replacementTokenSeq = replacementTokenSeq + 1
     scopeReplacementToken[scope] = replacementTokenSeq
+    scopeActiveToken[scope] = replacementTokenSeq
     return replacementTokenSeq
   end
 
@@ -838,7 +847,9 @@ function M.new(adapters)
 
   function self:hasActiveLoginOp()
     for op in pairs(self.active_auth_ops) do
-      if op.kind == "login" and op.inFlight then return true end
+      if op.kind == "login" and op.inFlight and op.explicitRequest == true then
+        return true
+      end
     end
     return false
   end
@@ -855,7 +866,7 @@ function M.new(adapters)
     return false, false
   end
 
-  function self:reserveAuthOp(kind, deferredStart, manual)
+  function self:reserveAuthOp(kind, deferredStart, manual, explicitRequest)
     local allowed, overflow = self:canReserveAuthOp(kind, manual)
     if not allowed then return nil end
     local startedAt = nil
@@ -865,6 +876,7 @@ function M.new(adapters)
       startedAt = startedAt,
       finished = false,
       manualOverflow = overflow,
+      explicitRequest = explicitRequest == true,
     }
     self.active_auth_ops[op] = true
     self.active_auth_count = self.active_auth_count + 1
@@ -1035,7 +1047,8 @@ function M.new(adapters)
       self:setState("connection_error", "Login is unavailable")
       return
     end
-    local op = self:reserveAuthOp("login", false, manualCredential == true)
+    local op = self:reserveAuthOp("login", false, manualCredential == true,
+      explicitRequest == true)
     if op == nil then
       self.loginInFlight = false
       self.loginInFlightManual = false
@@ -1088,11 +1101,33 @@ function M.new(adapters)
       self.loginInFlightManual = false
       self.pendingAuthAt = nil
       local outcome = type(result) == "table" and result.outcome or "connection_error"
+      local function restoreCommittedIdentity()
+        local activeToken = scopeActiveToken[loginScope]
+        if activeToken ~= nil and scopeStoredTokens[loginScope] == activeToken then
+          self.credentialStored = true
+          self.remembered = true
+          self.storage_status = "saved"
+          self.storage_warning = nil
+          self.saveCleanupPending = false
+          self.eraseOnReject = true
+        end
+      end
       if outcome == "success" and type(result.cookie) == "string" and result.cookie ~= "" then
+        local forwardedTrial = self.forwardTrial
+        local forwardedSuccess = type(forwardedTrial) == "table"
+          and forwardedTrial.scope == loginScope
+          and forwardedTrial.password == password
         self.preLoginCredential = nil
         self.forwardTrial = nil
         self.loginInFlightManual = false
         rejectedTrialReasons[loginScope] = nil
+        if forwardedSuccess and type(forwardedTrial.token) == "number" then
+          -- The new credential is authenticated now: commit its identity as
+          -- the superseding persistence token only at this point.
+          scopeReplacementToken[loginScope] = forwardedTrial.token
+          scopeActiveToken[loginScope] = forwardedTrial.token
+          clearSaveAttempt(loginScope)
+        end
         self.sessionCookie = result.cookie
         self.eraseOnReject = true
         local existingDeadline = rateLimitedUntil[loginScope]
@@ -1176,10 +1211,20 @@ function M.new(adapters)
               local function onStored(storeResult)
                 if scopeReplacementToken[scope] ~= tokenAtStore then return end
                 local isCurrent = scope == self.base_url
-                local canUpdateUI = isCurrent and self.auth_mode == "password" and self.remember_password == true
+                local activeIdentity = scopeActiveToken[scope] == tokenAtStore
+                local canUpdateUI = isCurrent and activeIdentity
+                  and self.auth_mode == "password" and self.remember_password == true
                 local resumeGuardedLookup = false
                 if type(storeResult) == "table" and storeResult.ok == true then
                   local cleared = self:clearFailedErase(scope, true, true, not canUpdateUI)
+                  if cleared then
+                    scopeStoredTokens[scope] = tokenAtStore
+                    if not canUpdateUI and saveAttemptTokens[scope] == tokenAtStore then
+                      clearSaveAttempt(scope)
+                    end
+                  elseif scopeStoredTokens[scope] == tokenAtStore then
+                    scopeStoredTokens[scope] = nil
+                  end
                   if canUpdateUI then
                     if cleared then
                       self.credentialStored = true
@@ -1207,6 +1252,9 @@ function M.new(adapters)
                     end
                   end
                 else
+                  if scopeStoredTokens[scope] == tokenAtStore then
+                    scopeStoredTokens[scope] = nil
+                  end
                   failedSaveScopes[scope] = true
                   supersededScopes[scope] = true
                   if not writeSupersededMarker(scope) then guardWriteFailedScopes[scope] = true end
@@ -1297,6 +1345,10 @@ function M.new(adapters)
         if type(forwardedTrial) == "table"
           and forwardedTrial.scope == loginScope
           and forwardedTrial.password == password then
+          if type(forwardedTrial.token) == "number"
+            and scopeActiveToken[loginScope] == forwardedTrial.token then
+            scopeActiveToken[loginScope] = scopeReplacementToken[loginScope]
+          end
           self.currentPassword = nil
           self.currentPasswordManual = false
           self.credentialStored = false
@@ -1337,16 +1389,26 @@ function M.new(adapters)
           end
           self.preLoginCredential = nil
         end
+        if type(forwardedTrial) == "table"
+          and forwardedTrial.scope == loginScope
+          and forwardedTrial.password == password then
+          restoreCommittedIdentity()
+        end
         self:clearRetry()
         self:setState("authentication_required",
           (type(result) == "table" and result.reason) or "Login blocked by 9Router policy")
       elseif outcome == "rejected" then
-        local forwardedRejected = type(self.forwardTrial) == "table"
-          and self.forwardTrial.scope == loginScope
-          and self.forwardTrial.password == password
+        local forwardedTrial = self.forwardTrial
+        local forwardedRejected = type(forwardedTrial) == "table"
+          and forwardedTrial.scope == loginScope
+          and forwardedTrial.password == password
         if forwardedRejected then
           rejectedTrialReasons[loginScope] = (type(result) == "table" and result.reason)
             or "Authentication required"
+          if type(forwardedTrial.token) == "number"
+            and scopeActiveToken[loginScope] == forwardedTrial.token then
+            scopeActiveToken[loginScope] = scopeReplacementToken[loginScope]
+          end
         end
         self.preLoginCredential = nil
         self.forwardTrial = nil
@@ -1357,7 +1419,7 @@ function M.new(adapters)
         self.saveCleanupPending = false
         clearSaveAttempt(self.base_url)
         self.credential_epoch = self.credential_epoch + 1
-        bumpReplacementToken(self.base_url)
+        if not forwardedRejected then bumpReplacementToken(self.base_url) end
         self.remembered = false
         self.storage_status = "not_requested"
         self.storage_warning = nil
@@ -1368,6 +1430,7 @@ function M.new(adapters)
           self.storage_warning = guardedStorageWarning(true,
             failedSaveScopes[self.base_url] == true or guardWriteFailedScopes[self.base_url] == true, nil)
         end
+        if forwardedRejected then restoreCommittedIdentity() end
         self:clearRetry()
         local wantsErase = self.remember_password and self.eraseOnReject
         local shouldErase = wantsErase and type(secretStore.erase) == "function"
@@ -1518,6 +1581,12 @@ function M.new(adapters)
     local previousEraseOnReject = self.eraseOnReject
     local previousPreLoginCredential = self.preLoginCredential
     local previousForwardTrial = self.forwardTrial
+    local previousLoginInFlightManual = self.loginInFlightManual == true
+    local previousPendingAuthRestartExplicit = self.pendingAuthRestartExplicit == true
+    local previousPendingReplacement = nil
+    if previousBaseUrl ~= "" then
+      previousPendingReplacement = pendingReplacementLogins[previousBaseUrl]
+    end
     local previousEpoch = self.credential_epoch
 
     self.generation = self.generation + 1
@@ -1667,9 +1736,10 @@ function M.new(adapters)
       if not self.remember_password or self.auth_mode ~= "password" then return end
       if self.forwardTrial ~= trial or trial.scope ~= self.base_url then return end
       if type(trial.token) ~= "number" then
-        -- Bind this trial's credential identity/saved state from trial start
-        -- so older pending save callbacks cannot mark or suppress this one.
-        trial.token = bumpReplacementToken(self.base_url)
+        -- Bind active trial UI identity from trial start without invalidating
+        -- previously committed credential/write supersession before this trial
+        -- actually authenticates.
+        trial.token = bumpActiveToken(self.base_url)
       end
       self.currentPassword = trial.password
       self.currentPasswordManual = trial.manual == true
@@ -1760,6 +1830,11 @@ function M.new(adapters)
         self.storage_warning = nil
       end
       self:clearRetry()
+      local continuationExplicit = previousLoginInFlightManual
+        or previousPendingAuthRestartExplicit
+        or (type(previousPendingReplacement) == "table"
+          and previousPendingReplacement.explicit == true
+          and previousPendingReplacement.password == previousPassword)
       local guardToken = scopeReplacementToken[self.base_url]
       local needsGuardSettlement = supersededScopes[self.base_url] == true
         or markerGuard or guardWriteFailedScopes[self.base_url] == true
@@ -1771,12 +1846,13 @@ function M.new(adapters)
       end
       if settled then
         pendingReplacementLogins[self.base_url] = nil
-        self:startLogin(self.currentPassword, generation, self.currentPasswordManual, false)
+        self:startLogin(self.currentPassword, generation, self.currentPasswordManual,
+          continuationExplicit)
       else
         pendingReplacementLogins[self.base_url] = {
           password = self.currentPassword,
           manual = self.currentPasswordManual,
-          explicit = false,
+          explicit = continuationExplicit,
           token = guardToken,
         }
         self:waitForReplacementGuard()
@@ -1919,6 +1995,9 @@ function M.new(adapters)
       return false
     end
     if self.loginInFlight and self.loginInFlightManual == true then return false end
+    if self.pendingAuthRestart == true and self.pendingAuthRestartExplicit == true then
+      return false
+    end
     if self.base_url == "" then
       self:setUnconfigured("Server URL is not configured")
       return false
@@ -2029,6 +2108,10 @@ function M.new(adapters)
   end
 
   function self:restartAuthWork()
+    local pending = pendingReplacementLogins[self.base_url]
+    local explicit = self.loginInFlightManual == true
+      or self.pendingAuthRestartExplicit == true
+      or (type(pending) == "table" and pending.explicit == true)
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
     self.loginInFlight = false
@@ -2039,7 +2122,7 @@ function M.new(adapters)
     self.sessionCookie = nil
     self:clearRetry()
     self.pendingAuthRestart = true
-    self.pendingAuthRestartExplicit = false
+    self.pendingAuthRestartExplicit = explicit
     self:maybeRunPendingAuthOp()
     return true
   end

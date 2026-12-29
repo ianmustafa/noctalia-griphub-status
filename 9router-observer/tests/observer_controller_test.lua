@@ -5271,4 +5271,159 @@ do
   end
 end
 
+-- 45. A started forwarded trial does not invalidate a previously committed
+-- queued write until authentication succeeds; explicit manual continuation
+-- origin survives same-server reload/auth restart while renewals stay automatic.
+do
+  local S0 = "http://p.example:20128"
+  local C = "http://c.example:20128"
+  local D = "http://d.example:20128"
+  local B = "http://b.example:20128"
+
+  -- C->B authenticated queued write survives starting D->B trial and D policy
+  -- denial; old active store completion drains C write instead of dropping it.
+  do
+    local stored = {
+      [S0] = "p-secret",
+      [C] = "c-secret",
+      [D] = "d-secret",
+    }
+    local storeCalls = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = S0, refresh_seconds = 5 }),
+      now = 100,
+      files = {},
+      dataDir = "/data/observer-trial-ui-identity-order-test",
+      loadHandler = function(scope, callback)
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        stored[scope] = secret
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=p-cookie" })
+    -- S0->B trial starts active write; C->B trial queues behind it.
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 2, "S0->B trial login starts")
+    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=b-p-cookie" })
+    assertEqual(#storeCalls, 1, "S0->B write active/pending")
+    h.settings.base_url = C
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 3, "C login starts")
+    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=c-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 4, "C->B trial login starts")
+    h.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=b-c-cookie" })
+    assertEqual(#storeCalls, 1, "C->B write queued behind active S0->B write")
+    h.settings.base_url = D
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 5, "D login starts")
+    h.loginCalls[5].callback({ outcome = "success", cookie = "auth_token=d-cookie" })
+
+    -- Starting D->B trial must not invalidate queued C->B write before D auth.
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 6, "D->B trial login starts")
+    assertEqual(h.loginCalls[6].password, "d-secret", "D->B trial uses D credential")
+    h.loginCalls[6].callback({
+      outcome = "policy_denied",
+      reason = "Dashboard access through the tunnel is disabled on 9Router",
+    })
+    assertEqual(h.controller:getState().status, "authentication_required",
+      "D policy denial requires attention")
+    -- Complete old active S0->B write; C->B queued write must still run.
+    storeCalls[1].callback({ ok = true })
+    assertEqual(#storeCalls, 2, "queued C->B write is not lost after D trial denial")
+    assertEqual(storeCalls[2].scope, B, "drained C write scope B")
+    assertEqual(storeCalls[2].secret, "c-secret", "drained C write persists C credential")
+    storeCalls[2].callback({ ok = true })
+    local preserved = h.controller:getState()
+    assertEqual(stored[B], "c-secret", "B keyring preserves previously authenticated C credential")
+    assertEqual(preserved.storage_status, "saved", "preserved C credential reports saved")
+    assertEqual(preserved.remembered, true, "preserved C credential remains remembered")
+  end
+
+  -- Explicit manual replacement pending due auth-slot capacity keeps its
+  -- explicit request origin across same-server settings reload and auth restart,
+  -- refusing a second manual login until continuation resolves.
+  do
+    local loadCalls = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+      now = 100,
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.setNow(113)
+    h.controller:tick()
+    h.setNow(115)
+    h.controller:tick()
+    h.setNow(128)
+    h.controller:tick()
+    assertEqual(#loadCalls, 2, "two lookups occupy normal auth slots")
+    h.setNow(129)
+    assertTrue(h.controller:login("first-manual-secret"), "first explicit login accepted")
+    h.setNow(165)
+    h.controller:tick()
+    assertEqual(h.controller:getState().status, "connection_error", "first manual login timed out")
+    assertTrue(h.controller:login("second-pending-manual"), "second explicit login pending accepted")
+    assertEqual(#h.loginCalls, 1, "second explicit login waits for physical auth slot")
+    assertEqual(h.controller:getState().reason, "Waiting to retry sign in",
+      "pending explicit continuation reported")
+
+    -- Same-server settings reload must preserve explicit origin.
+    h.settings.refresh_seconds = 30
+    h.controller:onConfigChanged()
+    assertEqual(h.controller:getState().reason, "Waiting to retry sign in",
+      "reload keeps pending explicit continuation")
+    assertEqual(h.controller:login("third-blocked-manual"), false,
+      "reload cannot turn pending explicit replacement automatic")
+    -- Auth restart must also preserve explicit origin.
+    assertTrue(h.controller:refresh(), "refresh triggers auth restart")
+    assertEqual(h.controller:login("fourth-blocked-manual"), false,
+      "auth restart cannot turn pending explicit replacement automatic")
+    assertEqual(h.controller:getState().reason, "Waiting to retry sign in",
+      "restart keeps pending explicit continuation")
+
+    -- Release the old timed-out physical operation; preserved pending manual
+    -- starts with explicit origin, so another manual login is still refused.
+    h.loginCalls[1].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+    assertEqual(#h.loginCalls, 2, "preserved pending explicit replacement starts after slot frees")
+    assertEqual(h.loginCalls[2].password, "second-pending-manual", "pending replacement preserves its password")
+    assertEqual(h.controller:login("fifth-blocked-manual"), false,
+      "continuation remains explicit origin while in flight")
+  end
+
+  -- Automatic renewal of a manually-provenance password remains automatic
+  -- across same-server reload, so explicit replacement can supersede it.
+  do
+    local h = newHarness({
+      config = config({ remember_password = false, base_url = A, refresh_seconds = 5 }),
+      now = 300,
+    })
+    h.controller:start()
+    assertTrue(h.controller:login("manual-origin-reload-secret"), "manual login accepted")
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=manual-reload-cookie" })
+    assertTrue(h.controller:handleSessionRejected("Session expired"), "automatic renewal starts")
+    assertEqual(#h.loginCalls, 2, "renewal login dispatched")
+    h.settings.refresh_seconds = 30
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 3, "same-server reload dispatches renewal continuation")
+    assertEqual(h.loginCalls[3].password, "manual-origin-reload-secret",
+      "renewal continuation reuses manual-provenance password")
+    assertTrue(h.controller:login("explicit-over-renewal-reload"), "explicit replacement supersedes renewal continuation")
+    assertEqual(#h.loginCalls, 4, "explicit replacement dispatched after renewal continuation")
+    assertEqual(h.loginCalls[4].password, "explicit-over-renewal-reload", "explicit replacement uses new password")
+  end
+end
+
 print("observer controller setup and auth state tests passed")
