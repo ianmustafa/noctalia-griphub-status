@@ -3443,4 +3443,90 @@ do
     "retained pending consumes cooldown at retry dispatch and avoids back-to-back cycle")
 end
 
+-- 50. A forced cycle consumes its cycle-local reconciliation flag exactly once
+-- on first request dispatch. If that first period exceeds the cooldown and a
+-- new ambiguity becomes pending, later periods of the same cycle must not
+-- consume it while starting the follow-up without its own dispatch cooldown.
+do
+  local h = newHarness({ now = 10000, config = { refresh_seconds = 2 } })
+  local statsTodayUrl = "http://localhost:20128/api/usage/stats?period=today"
+  local function body(total)
+    return {
+      totalRequests = total, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    }
+  end
+  local function pending(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      if not calls[index].call.done then return calls[index].call end
+    end
+    return nil
+  end
+  local function todayCount()
+    return #findHttp(h, function(request) return request.url == statsTodayUrl end)
+  end
+  local function sendActivity(key, providers)
+    h.decoded[key] = providers
+    local stream = h.streamCalls[#h.streamCalls]
+    stream.onLine("event: activity")
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  local function respond(period, total)
+    local call = pending(period)
+    assertTrue(call ~= nil, "pending stats " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = body(total) })
+  end
+
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  -- Initial normal cycle schedules a pending forced reconciliation.
+  local initialToday = pending("today")
+  assertTrue(initialToday ~= nil, "initial today request in flight")
+  sendActivity("cycle-once-a", { "openai" })
+  initialToday.done = true
+  initialToday.callback({ ok = true, status = 200, body = body(1) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 2) end
+  assertEqual(todayCount(), 1, "initial cycle has one today request")
+
+  -- Forced cycle #1 dispatches at 10001 and sets cooldown to 10013.
+  h.setNow(10001)
+  h.data:update()
+  assertEqual(todayCount(), 2, "forced cycle #1 today request dispatches at 10001")
+  -- First period exceeds the cooldown: its response arrives at 10014 after a
+  -- new provider event, scheduling another pending ambiguity.
+  h.setNow(10014)
+  sendActivity("cycle-once-b", { "antigravity" })
+  local forcedFirst = pending("today")
+  assertTrue(forcedFirst ~= nil, "forced cycle #1 today request still in flight")
+  forcedFirst.done = true
+  forcedFirst.callback({ ok = true, status = 200, body = body(3) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 4) end
+  assertEqual(todayCount(), 2, "cycle #1 does not start another request")
+
+  -- Follow-up forced cycle dispatches at 10015. It must consume the retained
+  -- pending intent and start its own cooldown at 10027, not leave the old
+  -- later-period cooldown of 10026.
+  h.setNow(10015)
+  h.data:update()
+  assertEqual(todayCount(), 3, "follow-up forced cycle dispatches at 10015")
+  h.setNow(10016)
+  sendActivity("cycle-once-c", { "openai" })
+  h.setNow(10026)
+  local followupToday = pending("today")
+  assertTrue(followupToday ~= nil, "follow-up today request still in flight")
+  followupToday.done = true
+  followupToday.callback({ ok = true, status = 200, body = body(5) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 6) end
+  local beforeThirdCheck = todayCount()
+  h.setNow(10027)
+  h.data:update()
+  assertEqual(todayCount(), beforeThirdCheck,
+    "follow-up dispatch cooldown is consumed from its first dispatch, not later periods")
+  assertEqual(beforeThirdCheck, 3, "exactly two forced cycles plus initial were dispatched")
+end
+
 print("observer data tests passed")

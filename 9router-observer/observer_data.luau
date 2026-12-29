@@ -1834,12 +1834,16 @@ function M.new(adapters)
           activitySeqAtDispatch = streamSnapshotSeq
           providerSeqAtDispatch = providerEventSeq
           activityEpochAtDispatch = activityEpoch
-          if reconcileCycle and activityReconcilePending then
-            -- Start paced cooldown only when the forced reconciliation's first
-            -- usage request actually dispatches; queue delays and expiry
-            -- before dispatch keep the pending intent coalesced for retry.
-            activityReconcilePending = false
-            activityReconcileNotBefore = startedAt + pollSeconds()
+          if reconcileCycle then
+            -- Consume the cycle-local reconciliation flag exactly once on the
+            -- first request dispatch. Queue delays and expiry before dispatch
+            -- keep the pending intent coalesced for retry, while later periods
+            -- in this same cycle must retain any newly scheduled ambiguity.
+            reconcileCycle = false
+            if activityReconcilePending then
+              activityReconcilePending = false
+              activityReconcileNotBefore = startedAt + pollSeconds()
+            end
           end
         end,
         {
