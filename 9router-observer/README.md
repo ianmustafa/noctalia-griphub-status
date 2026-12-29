@@ -88,6 +88,15 @@ plugin data directory rather than argv.
 Session rejection (for example HTTP 401/403 from an authenticated request) starts
 a fresh login with the current remembered password when one is available. If it
 is unavailable, Observer asks for a password instead of inventing credentials.
+9Router 0.6.5 does not revoke existing session cookies/JWTs when the dashboard
+password is rotated, so a connected Observer can keep working on its old
+session. In connected password mode, the panel header offers an explicit
+**Update sign-in password** control with a masked input. It reuses the normal
+fresh-login path without logging out first, replaces the in-memory session
+cookie and (when remembering is enabled) saves the replacement under the same
+server scope, and leaves Monitor-derived settings untouched. A rejected update
+clears the stale stored credential and asks for correction instead of falling
+back to the old cookie or password.
 Transport failures are treated as connection problems: the session stays in
 `connection_error` rather than `authentication_required`, and periodic service
 updates retry with short bounded backoff (2 seconds initially, doubling and
@@ -341,7 +350,63 @@ included in rendered UI, published plugin state, logs, tests or diagnostics.
 Observer does not persist the login cookie; a remembered password is optional
 and lives only in the system secret store outside Monitor's keyring entries.
 Logging out clears the in-memory session and the remembered password for the
-configured server when present.
+configured server when present. Secret-store operations, including
+remembered-password loads, are serialized per server scope, so an asynchronous
+logout or rejection erase completes before a later credential save or same-scope
+remembered-password lookup, and a pending save cannot land after logout. A
+rejected replacement whose stored-credential erase fails shows the generic
+storage warning. Failed erasure records a per-server-scope guard that blocks
+automatic loading of the old saved password and keeps that warning visible
+across reloads, generation changes and switch-back until a later erase succeeds
+or an explicit replacement credential is saved. Before attempting an erase,
+Observer writes a non-secret tombstone (`1`) to an owner-only file in the
+plugin data directory named from the SHA-256 hash of the server scope, using
+Noctalia's `pluginDataDir`/`writeFile`/`readFile`/`fileExists`/`removeFile`
+APIs (reviewed v5.4.0 and v5.8.0: owner-only data directory, `writeFile`
+creates mode `0600`). The host's `readFile` returns nil with the same
+`cannot open file` message for a missing file, an unreadable file, or another
+open error, so it cannot distinguish absence alone; Observer confirms absence
+only when `readFile` opened successfully with a nil result and
+`fileExists(path)` is false, while a present/unreadable result or an unavailable
+or failing `fileExists` is treated as an unreadable barrier and fails closed.
+A restart checks that tombstone and stays fail-closed if an erase was
+interrupted or failed. Successful erase or replacement store removes the
+tombstone and only clears the guard after confirmed absence; if removal fails
+or cannot be verified the tombstone remains conservatively fail-closed. If the
+host filesystem refuses the tombstone write or the plugin data directory is
+unavailable, Observer still keeps the in-memory guard and attempts the erase,
+but a fail-closed guarantee across recreation is impossible without a persisted
+marker; that limitation is stated rather than hidden. The host's `fileExists`
+also collapses stat errors into false, so an unsearchable parent directory that
+makes both `readFile` and `fileExists` look absent remains a host API limitation
+rather than a claimed guarantee.
+A failed replacement save preserves and combines the outstanding erase warning
+with the generic save warning until an erase or replacement store succeeds.
+Queued remembered-password lookups are dropped when a generation change
+invalidates them. Pending (non-active) mutations are coalesced to at most one
+erase followed by the newest store for that scope, preserving final ordering
+while clearing superseded plaintext passwords and skipped callbacks. If the host
+never delivers a callback for an active mutation, later operations for that
+scope wait rather than racing.
+
+Noctalia v5.4.0–v5.8.0 `noctalia.runAsync(argv, callback, timeoutMs)` clamps
+timeouts to 50 ms–60 s, runs the command on a detached worker thread, and on
+timeout sends `SIGTERM` then `SIGKILL` to the child process group before
+delivering a `timedOut` result (`src/scripting/luau_host.cpp` and the process
+runner). The plugin API returns only whether the command was accepted and
+exposes no cancellation handle or PID. Observer passes host timeouts for
+`secret-tool` (lookup 5 s, store 10 s, erase 5 s); the 12 s controller lookup
+deadline is only a fallback beyond the host's 5 s lookup timeout. A timed-out
+lookup releases its queue slot so it cannot block logout or replacement saves,
+and any late callback is ignored, but because termination is not confirmed the
+unconfirmed physical operation keeps counting against the 2-operation auth cap
+until that callback arrives (or remains occupied if it never does). This bounds
+real authentication subprocesses to 2 at the cost that lost callbacks can
+permanently consume a slot. Mutations are never logically abandoned on timeout
+because doing so could reorder keyring writes; the store helper removes its
+temporary secret file on shell exit/signal as well as callback cleanup, but a
+completely lost host/kernel failure can still leave cleanup to OS process
+termination.
 
 HTTP and HTTPS are both accepted without a security-trade-off warning. Observer
 does not use `secret = true` settings because that requires plugin API 47 and

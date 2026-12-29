@@ -45,6 +45,7 @@ noctalia = {
     return true
   end,
   readFile = function(path) return files[path] end,
+  fileExists = function(path) return files[path] ~= nil end,
   removeFile = function(path)
     files[path] = nil
     return true

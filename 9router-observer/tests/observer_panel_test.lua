@@ -32,6 +32,13 @@ local translations = {
   ["panel.sign_in"] = "Sign in",
   ["panel.signing_in"] = "Signing in…",
   ["panel.password_required"] = "Enter a password to sign in.",
+  ["panel.update_password"] = "Update sign-in password",
+  ["panel.update_password_title"] = "Update sign-in password",
+  ["panel.update_password_hint"] = "Signs in again with the new server password without signing out. Monitor settings are not changed.",
+  ["panel.update_password_label"] = "New 9Router dashboard password",
+  ["panel.update_password_placeholder"] = "Enter new dashboard password",
+  ["panel.update_password_submit"] = "Update password",
+  ["panel.cancel"] = "Cancel",
   ["panel.remember_on"] = "Remember password is enabled in Settings: the password will be saved in the system keyring.",
   ["panel.remember_off"] = "Session-only login: the password will not be saved.",
   ["panel.storage_warning"] = "Storage warning",
@@ -344,6 +351,102 @@ local logoutButton = findButton(rendered, "Log out")
 assertTrue(logoutButton ~= nil, "logout button present on activity")
 click(logoutButton)
 assertEqual(commandSets[#commandSets].action, "logout", "logout button sends logout command")
+
+-- 3b. Connected password mode offers explicit masked password update without logout.
+resetOutputs()
+local updateState = {
+  status = "connected", base_url = "https://vps.example:20128",
+  auth_mode = "password", remember_password = true, show_model_label = true,
+  busy = false, display_model = "", last_model = "", last_provider = "",
+  active_requests = {}, recent_requests = {}, activity_available = false,
+  period_totals = {}, models_usage = {}, quotas = {}, quotas_available = false,
+  last_fetch_at = os.time(),
+}
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(updateState)
+assertTrue(findButton(rendered, "Update sign-in password") ~= nil, "connected password mode shows update control")
+assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) == nil,
+  "connected panel hides password input until explicit update")
+click(findButton(rendered, "Update sign-in password"))
+local updateInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
+assertTrue(updateInput ~= nil, "update control reveals masked password input")
+assertEqual(updateInput.opts.value, "", "update input starts empty")
+assertTrue(findButton(rendered, "Update password") ~= nil, "update submit control visible")
+assertTrue(findButton(rendered, "Activity") ~= nil, "tabs preserved while update form open")
+assertTrue(findButton(rendered, "Log out") ~= nil, "logout remains a separate control")
+assertTrue(allText(rendered):find("without signing out", 1, true) ~= nil, "update hint explains re-sign-in")
+
+onPasswordChange("cancel-update-secret")
+click(findButton(rendered, "Cancel"))
+assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) == nil,
+  "cancel closes update form")
+assertTrue(not allText(rendered):find("cancel-update-secret", 1, true), "cancelled password not rendered")
+assertEqual(#commandSets, 0, "cancel sends no command")
+
+click(findButton(rendered, "Update sign-in password"))
+click(findButton(rendered, "Update password"))
+assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= nil,
+  "empty update reports password requirement")
+assertEqual(#commandSets, 0, "empty update sends no command")
+
+local replacementSecret = "rotated-panel-password-secret"
+onPasswordChange(replacementSecret)
+click(findButton(rendered, "Update password"))
+assertEqual(commandSets[#commandSets].action, "login", "update uses existing login command")
+assertEqual(commandSets[#commandSets].password, replacementSecret, "update passes replacement password")
+assertEqual(#commandSets, 1, "update never sends logout")
+assertTrue(not allText(rendered):find(replacementSecret, 1, true), "replacement password not rendered")
+assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) == nil,
+  "update form closes after submit")
+renderStatus(updateState)
+assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) == nil,
+  "update form stays closed on connected refresh")
+assertTrue(findButton(rendered, "Activity") ~= nil, "connected views preserved after update")
+resetOutputs()
+openedSettings = false
+click(findButtonByGlyph(rendered, "settings"))
+assertTrue(openedSettings == true, "open settings preserved in connected update mode")
+
+local cliConnected = {}
+for key, value in pairs(updateState) do cliConnected[key] = value end
+cliConnected.auth_mode = "cli_token"
+renderStatus(cliConnected)
+assertTrue(findButton(rendered, "Update sign-in password") == nil,
+  "CLI token mode does not offer password update")
+
+-- 3c. A status transition hiding the update form clears its secret, input key and error.
+resetOutputs()
+renderStatus(updateState)
+click(findButton(rendered, "Update sign-in password"))
+onPasswordChange("hidden-transition-secret")
+local transitionInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
+local keyBeforeTransition = tonumber(tostring(transitionInput.opts.key):match("(%d+)$"))
+local connectionErrorState = {}
+for key, value in pairs(updateState) do connectionErrorState[key] = value end
+connectionErrorState.status = "connection_error"
+connectionErrorState.reason = "Unable to reach 9Router"
+renderStatus(connectionErrorState)
+local setupInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
+assertTrue(setupInput ~= nil, "setup form shown after connected state transition")
+local keyAfterTransition = tonumber(tostring(setupInput.opts.key):match("(%d+)$"))
+assertTrue(keyAfterTransition ~= keyBeforeTransition, "password input key bumps on status transition")
+assertEqual(setupInput.opts.value, "", "setup input starts empty after transition")
+assertTrue(not allText(rendered):find("hidden-transition-secret", 1, true), "hidden transition secret is not rendered")
+click(findButton(rendered, "Sign in"))
+assertEqual(#commandSets, 0, "hidden transition secret is not submitted")
+assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= nil,
+  "empty visible setup field reports password requirement")
+
+resetOutputs()
+renderStatus(updateState)
+click(findButton(rendered, "Update sign-in password"))
+click(findButton(rendered, "Update password"))
+assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= nil,
+  "empty update form shows its error")
+renderStatus(connectionErrorState)
+assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) == nil,
+  "status transition clears stale update form error")
+renderStatus(fullState)
 
 -- 4. Models tab renders model breakdown and switches periods, distinguishing unavailable.
 resetOutputs()

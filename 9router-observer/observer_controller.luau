@@ -11,6 +11,11 @@ local AUTH_REQUEST_TIMEOUT_SECONDS = 35
 local SECRET_OPERATION_TIMEOUT_SECONDS = 12
 local WAKE_GAP_SECONDS = 80
 local MAX_CONCURRENT_AUTH_OPERATIONS = 2
+local ERASE_FAILURE_WARNING = "Could not remove the remembered password from the system secret store"
+local SAVE_FAILURE_WARNING = "Could not save password in the system secret store"
+local READ_FAILURE_WARNING = "Could not read the remembered password from the system secret store"
+local TOMBSTONE_PREFIX = ".erase-pending-"
+local TOMBSTONE_CONTENT = "1"
 
 local function trim(value)
   return tostring(value or ""):match("^%s*(.-)%s*$")
@@ -101,6 +106,254 @@ function M.new(adapters)
     return result
   end
 
+  local function resolveDataDir()
+    if type(host.pluginDataDir) == "function" then
+      local ok, value = pcall(host.pluginDataDir)
+      if ok and type(value) == "string" and value ~= "" then return value end
+    end
+    if type(host.dataDir) == "string" and host.dataDir ~= "" then return host.dataDir end
+    return nil
+  end
+
+  local function tombstonePath(scope)
+    if type(scope) ~= "string" or scope == "" then return nil end
+    local dir = resolveDataDir()
+    if dir == nil then return nil end
+    return dir .. "/" .. TOMBSTONE_PREFIX .. sha256.hex(scope)
+  end
+
+  local function writeEraseTombstone(scope)
+    local path = tombstonePath(scope)
+    if path == nil or type(host.writeFile) ~= "function" then return false end
+    local ok, result = pcall(host.writeFile, path, TOMBSTONE_CONTENT)
+    return ok and result == true
+  end
+
+  local function removeEraseTombstone(scope)
+    local path = tombstonePath(scope)
+    if path == nil or type(host.removeFile) ~= "function" then return false end
+    local ok, result = pcall(host.removeFile, path)
+    return ok and result == true
+  end
+
+  local function tombstoneState(scope)
+    local path = tombstonePath(scope)
+    if path == nil then return "unavailable" end
+    local hasRead = type(host.readFile) == "function"
+    local hasExists = type(host.fileExists) == "function"
+    if not hasRead and not hasExists then return "unavailable" end
+    if hasRead then
+      local okRead, content = pcall(host.readFile, path)
+      if not okRead then return "unreadable" end
+      if content ~= nil then return "present" end
+    end
+    if not hasExists then return "unavailable" end
+    local okExists, exists = pcall(host.fileExists, path)
+    if not okExists or type(exists) ~= "boolean" then return "unreadable" end
+    if exists then return "present" end
+    if hasRead then return "absent" end
+    return "unavailable"
+  end
+
+  local function warningContains(warning, part)
+    return type(warning) == "string" and warning:find(part, 1, true) ~= nil
+  end
+
+  local function withEraseWarning(warning, guardActive, saveFailed)
+    if not guardActive then return warning end
+    if saveFailed then
+      return ERASE_FAILURE_WARNING .. " " .. SAVE_FAILURE_WARNING
+    end
+    if warning == nil or warning == "" then return ERASE_FAILURE_WARNING end
+    if warningContains(warning, ERASE_FAILURE_WARNING) then return warning end
+    return ERASE_FAILURE_WARNING .. " " .. warning
+  end
+
+  local function stripEraseWarning(warning)
+    if not warningContains(warning, ERASE_FAILURE_WARNING) then return warning end
+    if warning == ERASE_FAILURE_WARNING then return nil end
+    if warning:sub(1, #ERASE_FAILURE_WARNING) == ERASE_FAILURE_WARNING then
+      local rest = warning:sub(#ERASE_FAILURE_WARNING + 1):gsub("^%s+", "")
+      if rest ~= "" then return rest end
+      return nil
+    end
+    return warning
+  end
+
+  -- Secret-store operations are serialized per server scope so async erases
+  -- cannot race later stores or same-scope loads. Queued reads are dropped on
+  -- generation changes or failed-erase guards; pending mutations coalesce to
+  -- the final ordering. Timed-out reads release the queue while late callbacks
+  -- are ignored and unconfirmed physical operations remain counted until settle.
+  local secretQueues = {}
+  local failedEraseScopes = {}
+  local failedSaveScopes = {}
+  local pendingEraseCounts = {}
+
+  local function incPendingErase(scope)
+    if type(scope) ~= "string" or scope == "" then return end
+    pendingEraseCounts[scope] = (pendingEraseCounts[scope] or 0) + 1
+  end
+
+  local function decPendingErase(scope)
+    if type(scope) ~= "string" or scope == "" then return end
+    local count = (pendingEraseCounts[scope] or 0) - 1
+    if count <= 0 then
+      pendingEraseCounts[scope] = nil
+    else
+      pendingEraseCounts[scope] = count
+    end
+  end
+
+  local function dropQueuedItem(item)
+    if item == nil then return end
+    item.secret = nil
+    if item.kind == "erase" then decPendingErase(item.scope) end
+    local callback = item.onComplete
+    item.onComplete = nil
+    if type(callback) == "function" then
+      pcall(callback, { ok = false }, false, true)
+    end
+  end
+
+  local function coalescePendingMutations(queue)
+    local items = queue.items
+    local mutationIndices = {}
+    for index, item in ipairs(items) do
+      if item.kind == "store" or item.kind == "erase" then
+        mutationIndices[#mutationIndices + 1] = index
+      end
+    end
+    if #mutationIndices <= 1 then return end
+    local lastIndex = mutationIndices[#mutationIndices]
+    local lastItem = items[lastIndex]
+    local keep = {}
+    if lastItem.kind == "store" then
+      for index = #mutationIndices - 1, 1, -1 do
+        local candidate = mutationIndices[index]
+        if items[candidate].kind == "erase" then
+          keep[candidate] = true
+          break
+        end
+      end
+    end
+    keep[lastIndex] = true
+    local remaining = {}
+    for index, item in ipairs(items) do
+      if item.kind == "store" or item.kind == "erase" then
+        if keep[index] then
+          remaining[#remaining + 1] = item
+        else
+          dropQueuedItem(item)
+        end
+      else
+        remaining[#remaining + 1] = item
+      end
+    end
+    queue.items = remaining
+  end
+
+  local function drainSecretQueue(scope, queue)
+    if queue.active then return end
+    local item = table.remove(queue.items, 1)
+    if item == nil then
+      secretQueues[scope] = nil
+      return
+    end
+    queue.active = true
+    local completed = false
+    local cancel = nil
+    local function complete(result, accepted, skipped)
+      if completed then return end
+      completed = true
+      if item.op ~= nil and cancel ~= nil and item.op.cancelQueue == cancel then
+        item.op.cancelQueue = nil
+      end
+      if type(item.onComplete) == "function" then
+        item.onComplete(result, accepted, skipped)
+      end
+      if item.kind == "erase" then decPendingErase(scope) end
+      item.secret = nil
+      queue.active = false
+      drainSecretQueue(scope, queue)
+    end
+    cancel = function()
+      if completed then return end
+      complete({ ok = false }, false, true)
+    end
+    if type(item.shouldSkip) == "function" then
+      local okSkip, skip = pcall(item.shouldSkip)
+      if not okSkip or skip == true then
+        complete({ ok = false }, false, true)
+        return
+      end
+    end
+    if type(item.onStart) == "function" then
+      local okStart = pcall(item.onStart)
+      if not okStart then
+        complete({ ok = false }, false)
+        return
+      end
+    end
+    if item.op ~= nil then
+      item.dispatched = true
+      item.op.inFlight = true
+      item.op.cancelQueue = cancel
+    end
+    local function settlePhysical()
+      if type(item.onSettle) == "function" then
+        pcall(item.onSettle)
+      end
+    end
+    local accepted = nil
+    local ok = pcall(function()
+      if item.kind == "store" then
+        local storeSecret = item.secret
+        item.secret = nil
+        accepted = callSecret("store", scope, storeSecret, function(result)
+          complete(result, true)
+        end)
+      elseif item.kind == "load" then
+        accepted = callSecret("load", scope, function(result)
+          settlePhysical()
+          complete(result, true)
+        end)
+      else
+        accepted = callSecret("erase", scope, function(result)
+          complete(result, true)
+        end)
+      end
+    end)
+    if (not ok or accepted == false) and not completed then
+      settlePhysical()
+      complete({ ok = false }, false)
+    end
+  end
+
+  local function enqueueSecretOp(kind, scope, secret, onComplete, options)
+    local queue = secretQueues[scope]
+    if queue == nil then
+      queue = { active = false, items = {} }
+      secretQueues[scope] = queue
+    end
+    queue.items[#queue.items + 1] = {
+      kind = kind,
+      scope = scope,
+      secret = secret,
+      onComplete = onComplete,
+      shouldSkip = options and options.shouldSkip,
+      onStart = options and options.onStart,
+      onSettle = options and options.onSettle,
+      op = options and options.op,
+    }
+    if kind == "erase" then incPendingErase(scope) end
+    if kind == "store" or kind == "erase" then
+      coalescePendingMutations(queue)
+    end
+    drainSecretQueue(scope, queue)
+    return true
+  end
+
   local self = {
     generation = 0,
     loginInFlight = false,
@@ -115,6 +368,8 @@ function M.new(adapters)
     pendingAuthRestart = false,
     active_auth_ops = {},
     active_auth_count = 0,
+    unconfirmed_auth_ops = {},
+    unconfirmed_auth_count = 0,
     last_update_at = nil,
     retry_at = nil,
     retry_delay = 0,
@@ -153,6 +408,10 @@ function M.new(adapters)
     return AUTH_REQUEST_TIMEOUT_SECONDS
   end
 
+  function self:authPhysicalCount()
+    return self.active_auth_count + self.unconfirmed_auth_count
+  end
+
   function self:finishAuthOp(op)
     if op == nil or op.finished then return end
     op.finished = true
@@ -164,9 +423,93 @@ function M.new(adapters)
     if self.pendingSecretOp == op then self.pendingSecretOp = nil end
   end
 
-  function self:reserveAuthOp(kind)
-    if self.active_auth_count >= MAX_CONCURRENT_AUTH_OPERATIONS then return nil end
-    local op = { kind = kind, startedAt = self:now(), finished = false }
+  function self:holdUnconfirmedAuthOp(op)
+    if op == nil or not op.inFlight or op.unconfirmed then return end
+    op.unconfirmed = true
+    self.unconfirmed_auth_ops[op] = true
+    self.unconfirmed_auth_count = self.unconfirmed_auth_count + 1
+  end
+
+  function self:settleAuthOpPhysical(op)
+    if op == nil then return end
+    op.inFlight = false
+    if not op.unconfirmed then return end
+    op.unconfirmed = false
+    if self.unconfirmed_auth_ops[op] then
+      self.unconfirmed_auth_ops[op] = nil
+      self.unconfirmed_auth_count = self.unconfirmed_auth_count - 1
+    end
+    self:maybeRunPendingAuthOp()
+  end
+
+  function self:markFailedErase(scope)
+    if type(scope) ~= "string" or scope == "" then return end
+    failedEraseScopes[scope] = true
+    writeEraseTombstone(scope)
+    if self.auth_mode == "password" and self.base_url == scope then
+      self.storage_status = "failed"
+      self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[scope] == true)
+      self:emit()
+    end
+  end
+
+  function self:clearFailedErase(scope, silent)
+    if type(scope) ~= "string" or scope == "" then return false end
+    removeEraseTombstone(scope)
+    if tombstoneState(scope) ~= "absent" then
+      failedEraseScopes[scope] = true
+      if self.auth_mode == "password" and self.base_url == scope then
+        self.storage_status = "failed"
+        self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[scope] == true)
+        if not silent then self:emit() end
+      end
+      return false
+    end
+    failedEraseScopes[scope] = nil
+    failedSaveScopes[scope] = nil
+    local changed = false
+    if self.base_url == scope and warningContains(self.storage_warning, ERASE_FAILURE_WARNING) then
+      self.storage_warning = stripEraseWarning(self.storage_warning)
+      if self.storage_warning == nil and self.storage_status == "failed" then
+        self.storage_status = "not_requested"
+      end
+      changed = true
+    end
+    if changed and not silent then self:emit() end
+    return true
+  end
+
+  function self:dropQueuedSecretLoads()
+    local emptyScopes = {}
+    for scope, queue in pairs(secretQueues) do
+      local remaining = {}
+      for _, item in ipairs(queue.items) do
+        if item.kind == "load" and item.dispatched ~= true then
+          if item.op ~= nil and not item.op.finished then
+            self:finishAuthOp(item.op)
+          end
+        else
+          remaining[#remaining + 1] = item
+        end
+      end
+      if not queue.active and #remaining == 0 then
+        emptyScopes[#emptyScopes + 1] = scope
+      else
+        queue.items = remaining
+      end
+    end
+    for _, scope in ipairs(emptyScopes) do secretQueues[scope] = nil end
+  end
+
+  function self:reserveAuthOp(kind, deferredStart)
+    if self:authPhysicalCount() >= MAX_CONCURRENT_AUTH_OPERATIONS then return nil end
+    local startedAt = nil
+    if not deferredStart then startedAt = self:now() end
+    local op = {
+      kind = kind,
+      startedAt = startedAt,
+      finished = false,
+    }
     self.active_auth_ops[op] = true
     self.active_auth_count = self.active_auth_count + 1
     return op
@@ -178,9 +521,15 @@ function M.new(adapters)
     for op in pairs(self.active_auth_ops) do ops[#ops + 1] = op end
     local expired = false
     local currentSecretTimedOut = false
+    local queueCancels = {}
     for _, op in ipairs(ops) do
-      if current - op.startedAt > authOpTimeout(op) then
+      if op.startedAt ~= nil and current - op.startedAt > authOpTimeout(op) then
         if self.pendingSecretOp == op then currentSecretTimedOut = true end
+        if type(op.cancelQueue) == "function" then
+          queueCancels[#queueCancels + 1] = op.cancelQueue
+          op.cancelQueue = nil
+        end
+        if op.inFlight then self:holdUnconfirmedAuthOp(op) end
         self:finishAuthOp(op)
         expired = true
       end
@@ -191,6 +540,7 @@ function M.new(adapters)
       self:setState("connection_error", "Remembered password lookup timed out")
       self:scheduleRetry()
     end
+    for _, cancel in ipairs(queueCancels) do cancel() end
     return expired
   end
 
@@ -304,6 +654,7 @@ function M.new(adapters)
     local function onLoginResult(result)
       delivered = true
       self:finishAuthOp(op)
+      self:settleAuthOpPhysical(op)
       if generation ~= self.generation then
         self:maybeRunPendingAuthOp()
         return
@@ -318,8 +669,13 @@ function M.new(adapters)
         if not remember then
           self.credentialStored = false
           self.remembered = false
-          self.storage_status = "not_requested"
-          self.storage_warning = nil
+          if failedEraseScopes[self.base_url] == true then
+            self.storage_status = "failed"
+            self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
+          else
+            self.storage_status = "not_requested"
+            self.storage_warning = nil
+          end
         elseif self.credentialStored then
           self.remembered = true
           self.storage_status = "saved"
@@ -330,42 +686,50 @@ function M.new(adapters)
         else
           self.storage_status = "pending"
           self.remembered = false
-          self.storage_warning = nil
+          if failedEraseScopes[self.base_url] == true then
+            self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
+          else
+            self.storage_warning = nil
+          end
           self:setState("connected", nil)
           self:startData()
           if type(secretStore.store) == "function" then
             local scope = self.base_url
             local epoch = self.credential_epoch
-            local delivered = false
             local function onStored(storeResult)
-              delivered = true
               if epoch ~= self.credential_epoch or scope ~= self.base_url then return end
               if type(storeResult) == "table" and storeResult.ok == true then
+                local cleared = self:clearFailedErase(scope, true)
+                failedSaveScopes[scope] = nil
                 self.credentialStored = true
                 self.remembered = true
-                self.storage_status = "saved"
-                self.storage_warning = nil
+                if cleared then
+                  self.storage_status = "saved"
+                  self.storage_warning = nil
+                else
+                  self.storage_status = "failed"
+                  self.storage_warning = ERASE_FAILURE_WARNING
+                end
               else
+                failedSaveScopes[scope] = true
                 self.credentialStored = false
                 self.remembered = false
                 self.storage_status = "failed"
-                self.storage_warning = "Could not save password in the system secret store"
+                self.storage_warning = withEraseWarning(SAVE_FAILURE_WARNING, failedEraseScopes[scope] == true, failedSaveScopes[scope] == true)
               end
               self:emit()
             end
-            local accepted = callSecret("store", scope, password, onStored)
-            if accepted == false and not delivered and epoch == self.credential_epoch
-              and scope == self.base_url then
-              self.credentialStored = false
-              self.remembered = false
-              self.storage_status = "failed"
-              self.storage_warning = "Could not save password in the system secret store"
-              self:emit()
-            end
+            enqueueSecretOp("store", scope, password, function(storeResult, accepted, skipped)
+              if skipped then return end
+              if accepted == false then storeResult = { ok = false } end
+              onStored(storeResult)
+            end)
           else
+            local scope = self.base_url
+            failedSaveScopes[scope] = true
             self.remembered = false
             self.storage_status = "failed"
-            self.storage_warning = "Could not save password in the system secret store"
+            self.storage_warning = withEraseWarning(SAVE_FAILURE_WARNING, failedEraseScopes[scope] == true, true)
             self:setState("connected", nil)
           end
           return
@@ -380,21 +744,42 @@ function M.new(adapters)
         self.remembered = false
         self.storage_status = "not_requested"
         self.storage_warning = nil
-        self:clearRetry()
-        if self.remember_password and self.eraseOnReject and type(secretStore.erase) == "function" then
-          callSecret("erase", self.base_url, function() end)
+        failedSaveScopes[self.base_url] = nil
+        if failedEraseScopes[self.base_url] == true then
+          self.storage_warning = withEraseWarning(nil, true, false)
         end
+        self:clearRetry()
+        local wantsErase = self.remember_password and self.eraseOnReject
+        local shouldErase = wantsErase and type(secretStore.erase) == "function"
         self.eraseOnReject = false
         self:setState("authentication_required", result.reason or "Authentication required")
+        if wantsErase and not shouldErase then
+          self:markFailedErase(self.base_url)
+        end
+        if shouldErase then
+          local scope = self.base_url
+          writeEraseTombstone(scope)
+          enqueueSecretOp("erase", scope, nil, function(eraseResult, accepted, skipped)
+            if skipped then return end
+            if accepted == false then eraseResult = { ok = false } end
+            if type(eraseResult) == "table" and eraseResult.ok == true then
+              self:clearFailedErase(scope)
+            else
+              self:markFailedErase(scope)
+            end
+          end)
+        end
       else
         self.sessionCookie = nil
         self:setState("connection_error", result and result.reason or "Unable to reach 9Router")
         self:scheduleRetry()
       end
     end
+    op.inFlight = true
     local ok, accepted = pcall(login, self.base_url, password, onLoginResult)
     if (not ok or accepted == false) and not delivered then
       self:finishAuthOp(op)
+      self:settleAuthOpPhysical(op)
       if generation == self.generation then
         self.loginInFlight = false
         self.pendingAuthAt = nil
@@ -437,6 +822,7 @@ function M.new(adapters)
     local function completed(response)
       called = true
       self:finishAuthOp(op)
+      self:settleAuthOpPhysical(op)
       if generation ~= self.generation then
         self:maybeRunPendingAuthOp()
         return
@@ -466,10 +852,12 @@ function M.new(adapters)
         self:scheduleRetry()
       end
     end
+    op.inFlight = true
     local ok, accepted = pcall(http, request, completed)
     if not ok then accepted = false end
     if not called and accepted == false then
       self:finishAuthOp(op)
+      self:settleAuthOpPhysical(op)
       if generation == self.generation then
         self.pendingAuthAt = nil
         self:setState("connection_error", "Unable to start request to 9Router")
@@ -486,6 +874,7 @@ function M.new(adapters)
     local previousRemember = self.remember_password
 
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     local generation = self.generation
     self.loginInFlight = false
     self.pendingAuthAt = nil
@@ -537,6 +926,16 @@ function M.new(adapters)
       return
     end
 
+    local erasePending = (pendingEraseCounts[self.base_url] or 0) > 0
+    if not erasePending and tombstoneState(self.base_url) ~= "absent" then
+      failedEraseScopes[self.base_url] = true
+    end
+    local scopeGuard = failedEraseScopes[self.base_url] == true
+    if scopeGuard then
+      self.storage_status = "failed"
+      self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
+    end
+
     -- An explicit server-address change authorizes trying the current
     -- remembered password against the new address only. Stored entries remain
     -- scoped to their own server and a successful login saves separately.
@@ -550,18 +949,22 @@ function M.new(adapters)
     end
 
     if self.remember_password then
+      if scopeGuard then
+        self.storage_status = "failed"
+        self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[self.base_url] == true)
+        self:setUnconfigured("Enter a password to connect")
+        return
+      end
       if type(secretStore.load) == "function" then
         self:setState("connecting", "Checking remembered password")
-        local op = self:reserveAuthOp("secret")
+        local op = self:reserveAuthOp("secret", true)
         if op == nil then
           self.pendingAuthRestart = true
           self:setState("connecting", "Waiting to check remembered password")
           return
         end
         self.pendingSecretOp = op
-        local delivered = false
         local function onLoaded(result)
-          delivered = true
           self:finishAuthOp(op)
           if generation ~= self.generation then
             self:maybeRunPendingAuthOp()
@@ -582,20 +985,51 @@ function M.new(adapters)
           end
           self.remembered = false
           self.storage_status = "failed"
-          self.storage_warning = "Could not read the remembered password from the system secret store"
+          self.storage_warning = READ_FAILURE_WARNING
           self:setUnconfigured("Enter a password to connect")
         end
-        local accepted = callSecret("load", self.base_url, onLoaded)
-        if accepted == false and not delivered then
-          self:finishAuthOp(op)
-          if generation == self.generation then
-            self.remembered = false
-            self.storage_status = "failed"
-            self.storage_warning = "Could not read the remembered password from the system secret store"
-            self:setUnconfigured("Enter a password to connect")
+        local loadGeneration = generation
+        enqueueSecretOp("load", self.base_url, nil, function(result, accepted, skipped)
+          if skipped then
+            self:finishAuthOp(op)
+            if loadGeneration == self.generation and failedEraseScopes[self.base_url] == true then
+              self.storage_status = "failed"
+              self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[self.base_url] == true)
+              self:setUnconfigured("Enter a password to connect")
+            else
+              self:maybeRunPendingAuthOp()
+            end
+            return
           end
-          self:maybeRunPendingAuthOp()
-        end
+          if op.finished or loadGeneration ~= self.generation then
+            self:finishAuthOp(op)
+            self:maybeRunPendingAuthOp()
+            return
+          end
+          if accepted == false then
+            self:finishAuthOp(op)
+            if loadGeneration == self.generation then
+              self.remembered = false
+              self.storage_status = "failed"
+              self.storage_warning = READ_FAILURE_WARNING
+              self:setUnconfigured("Enter a password to connect")
+            end
+            self:maybeRunPendingAuthOp()
+            return
+          end
+          onLoaded(result)
+        end, {
+          op = op,
+          shouldSkip = function()
+            return op.finished or loadGeneration ~= self.generation or failedEraseScopes[self.base_url] == true
+          end,
+          onStart = function()
+            op.startedAt = self:now()
+          end,
+          onSettle = function()
+            self:settleAuthOpPhysical(op)
+          end,
+        })
       else
         self:setUnconfigured("Enter a password to connect")
       end
@@ -623,6 +1057,7 @@ function M.new(adapters)
       return false
     end
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
     self:stopDataSession()
@@ -637,14 +1072,18 @@ function M.new(adapters)
     self:clearRetry()
     self.remembered = false
     self.storage_status = "not_requested"
-    self.storage_warning = nil
+    if failedEraseScopes[self.base_url] == true then
+      self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
+    else
+      self.storage_warning = nil
+    end
     self:startLogin(password, generation)
     return true
   end
 
   function self:maybeRunPendingAuthOp()
     if not self.pendingAuthRestart then return false end
-    if self.active_auth_count >= MAX_CONCURRENT_AUTH_OPERATIONS then return false end
+    if self:authPhysicalCount() >= MAX_CONCURRENT_AUTH_OPERATIONS then return false end
     if self.status == "connected" or self.status == "authentication_required"
       or self.status == "unconfigured" then
       self.pendingAuthRestart = false
@@ -672,6 +1111,7 @@ function M.new(adapters)
 
   function self:restartAuthWork()
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     self.loginInFlight = false
     self.pendingAuthAt = nil
     self.pendingAuthOp = nil
@@ -688,11 +1128,15 @@ function M.new(adapters)
     if self:now() - self.pendingAuthAt <= AUTH_REQUEST_TIMEOUT_SECONDS then return false end
     local op = self.pendingAuthOp
     self.pendingAuthOp = nil
-    if op ~= nil then self:finishAuthOp(op) end
+    if op ~= nil then
+      if op.inFlight then self:holdUnconfirmedAuthOp(op) end
+      self:finishAuthOp(op)
+    end
     self.pendingAuthAt = nil
     self.loginInFlight = false
     self.sessionCookie = nil
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     if self.auth_mode == "cli_token" then
       self:setState("connection_error", "CLI token check timed out")
     else
@@ -712,6 +1156,7 @@ function M.new(adapters)
     if self.auth_mode == "cli_token" then
       if self.cliToken == nil then return false end
       self.generation = self.generation + 1
+      self:dropQueuedSecretLoads()
       local generation = self.generation
       self:probeCliToken(generation)
       return true
@@ -725,6 +1170,7 @@ function M.new(adapters)
       return false
     end
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
     self:startLogin(self.currentPassword, generation)
@@ -742,6 +1188,7 @@ function M.new(adapters)
       return false
     end
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
     self:startLogin(self.currentPassword, generation)
@@ -779,12 +1226,14 @@ function M.new(adapters)
     self:clearRetry()
     if self.auth_mode == "cli_token" and self.cliToken ~= nil and self.status ~= "unconfigured" then
       self.generation = self.generation + 1
+      self:dropQueuedSecretLoads()
       self:probeCliToken(self.generation)
       return true
     end
     if self.auth_mode == "password" and self.status == "connection_error"
       and type(self.currentPassword) == "string" and self.currentPassword ~= "" then
       self.generation = self.generation + 1
+      self:dropQueuedSecretLoads()
       local generation = self.generation
       self.sessionCookie = nil
       self:startLogin(self.currentPassword, generation)
@@ -814,7 +1263,7 @@ function M.new(adapters)
 
   function self:logout()
     self.generation = self.generation + 1
-    local generation = self.generation
+    self:dropQueuedSecretLoads()
     self.loginInFlight = false
     self.pendingAuthAt = nil
     self.pendingAuthOp = nil
@@ -830,28 +1279,35 @@ function M.new(adapters)
     self.remembered = false
     self.storage_status = "not_requested"
     self.storage_warning = nil
+    failedSaveScopes[self.base_url] = nil
     local scope = self.base_url
-    local shouldErase = self.auth_mode == "password" and self.remember_password
-      and scope ~= "" and type(secretStore.erase) == "function"
+    local guardedScope = failedEraseScopes[scope] == true
+    local wantsErase = self.auth_mode == "password" and self.remember_password and scope ~= ""
+    local shouldErase = wantsErase and type(secretStore.erase) == "function"
+    if guardedScope then
+      self.storage_status = "failed"
+      self.storage_warning = withEraseWarning(nil, true, false)
+    end
     self:setState("authentication_required", "Signed out")
     self:resetData()
+    if wantsErase and not shouldErase then
+      self:markFailedErase(scope)
+    elseif not wantsErase and self.auth_mode == "password" and failedEraseScopes[scope] == true then
+      self.storage_status = "failed"
+      self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[scope] == true)
+      self:emit()
+    end
     if shouldErase then
-      local delivered = false
-      local function onErased(result)
-        delivered = true
-        if generation ~= self.generation then return end
-        if not (type(result) == "table" and result.ok == true) then
-          self.storage_status = "failed"
-          self.storage_warning = "Could not remove the remembered password from the system secret store"
-          self:emit()
+      writeEraseTombstone(scope)
+      enqueueSecretOp("erase", scope, nil, function(result, accepted, skipped)
+        if skipped then return end
+        if accepted == false then result = { ok = false } end
+        if type(result) == "table" and result.ok == true then
+          self:clearFailedErase(scope)
+        else
+          self:markFailedErase(scope)
         end
-      end
-      local accepted = callSecret("erase", scope, onErased)
-      if accepted == false and not delivered and generation == self.generation then
-        self.storage_status = "failed"
-        self.storage_warning = "Could not remove the remembered password from the system secret store"
-        self:emit()
-      end
+      end)
     end
     return true
   end
@@ -909,6 +1365,7 @@ function M.new(adapters)
 
   function self:stop()
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     self.credential_epoch = self.credential_epoch + 1
     self.loginInFlight = false
     self.pendingAuthAt = nil

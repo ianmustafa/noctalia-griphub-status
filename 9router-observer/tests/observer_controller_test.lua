@@ -56,6 +56,21 @@ local function newHarness(options)
   local httpCalls = {}
   local secretStoreCalls = { load = {}, store = {}, erase = {} }
   local files = options.files or {}
+  local readFile = options.readFile or function(path)
+    if files[path] == nil then return nil, "not found" end
+    return files[path]
+  end
+  local fileExists = options.fileExists or function(path)
+    return files[path] ~= nil
+  end
+  local writeFile = options.writeFile or function(path, content)
+    files[path] = content
+    return true
+  end
+  local removeFile = options.removeFile or function(path)
+    files[path] = nil
+    return true
+  end
   local controller
   local harness = {
     settings = settings,
@@ -86,11 +101,12 @@ local function newHarness(options)
   controller = Controller.new({
     host = {
       getConfig = function(key) return settings[key] end,
-      readFile = function(path)
-        if files[path] == nil then return nil, "not found" end
-        return files[path]
-      end,
+      readFile = readFile,
+      fileExists = fileExists,
       expandPath = function(path) return path end,
+      pluginDataDir = function() return options.dataDir or "/data/observer-controller-test" end,
+      writeFile = writeFile,
+      removeFile = removeFile,
     },
     clock = function() return now end,
     http = options.http or function(request, callback)
@@ -683,6 +699,61 @@ do
   assertEqual(explicit.loginCalls[1].password, "manual-replacement", "explicit login replaces remembered credential")
 end
 
+-- 20b. Connected password update reuses login, replaces the session and stored credential, and never logs out.
+do
+  local oldPassword = "connected-old-password"
+  local newPassword = "connected-new-password"
+  local storeCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = oldPassword },
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=connected-old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "old remembered password connected")
+
+  assertEqual(h.controller:login(""), false, "empty update is rejected")
+  assertEqual(h.controller:getState().status, "connected", "empty update keeps the connected session")
+  assertEqual(#h.loginCalls, 1, "empty update makes no login request")
+
+  assertEqual(h.controller:login(newPassword), true, "connected password update starts")
+  local connecting = h.controller:getState()
+  assertEqual(connecting.status, "connecting", "connected update reports connecting")
+  assertTrue(connecting.reason ~= "Signed out", "connected update is not a logout")
+  assertEqual(#h.loginCalls, 2, "connected update submits one fresh login")
+  assertEqual(h.loginCalls[2].base_url, "http://localhost:20128", "connected update targets configured server")
+  assertEqual(h.loginCalls[2].password, newPassword, "connected update submits replacement password")
+  assertEqual(#h.secretStoreCalls.erase, 0, "connected update does not erase before trying replacement")
+
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=connected-new-cookie" })
+  local connected = h.controller:getState()
+  assertEqual(connected.status, "connected", "successful connected update stays connected")
+  assertEqual(connected.storage_status, "pending", "successful connected update saves the replacement")
+  assertEqual(#h.secretStoreCalls.store, 1, "replacement credential stored once")
+  assertEqual(h.secretStoreCalls.store[1].scope, "http://localhost:20128", "replacement scoped to server")
+  assertEqual(storeCallbacks[1].scope, "http://localhost:20128", "replacement save scoped to server")
+  assertEqual(storeCallbacks[1].secret, newPassword, "replacement password saved")
+  storeCallbacks[1].callback({ ok = true })
+  local saved = h.controller:getState()
+  assertEqual(saved.storage_status, "saved", "replacement save recorded")
+  assertEqual(saved.remembered, true, "replacement credential remembered")
+
+  h.controller:handleSessionRejected("Session expired")
+  assertEqual(#h.loginCalls, 3, "renewal after update submits fresh login")
+  assertEqual(h.loginCalls[3].password, newPassword, "renewal uses replacement, not old password")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=connected-renewed-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "renewed replacement session connects")
+  assertEqual(#h.secretStoreCalls.store, 1, "renewal does not save replacement again")
+  assertEqual(#h.secretStoreCalls.erase, 0, "successful connected update never erases the stored credential")
+  for _, event in ipairs(h.emits) do
+    assertTrue(event.reason ~= "Signed out", "connected update never emits signed out")
+  end
+  assertSecretsAbsent(h.emits, { oldPassword, newPassword, "connected-old-cookie", "connected-new-cookie", "connected-renewed-cookie" }, "connected update state")
+end
+
 -- 21. Rotation with failed or pending storage keeps the session usable and the warning accurate.
 do
   local rotated = "rotated-secret-with-broken-keyring"
@@ -734,6 +805,1297 @@ do
   assertEqual(settled.storage_status, "saved", "pending save result still applies after renewal")
   assertEqual(settled.remembered, true, "remembered set when pending save settles")
   assertEqual(settled.storage_warning, nil, "no warning after successful save")
+end
+
+-- 21b. Logout's asynchronous secret erase completes before a replacement credential is stored.
+do
+  local eraseCallbacks = {}
+  local storeCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = "race-old-stored-password" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=race-old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "race setup connected")
+
+  h.controller:logout()
+  assertEqual(h.controller:getState().status, "authentication_required", "logout starts sign out")
+  assertEqual(#eraseCallbacks, 1, "logout launches async erase")
+  assertEqual(eraseCallbacks[1].scope, "http://localhost:20128", "logout erase uses server scope")
+
+  assertEqual(h.controller:login("race-new-password"), true, "replacement login starts while erase pending")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=race-new-cookie" })
+  local waiting = h.controller:getState()
+  assertEqual(waiting.status, "connected", "replacement session connects")
+  assertEqual(waiting.storage_status, "pending", "replacement credential waits to save")
+  assertEqual(#storeCallbacks, 0, "replacement store does not race the pending logout erase")
+
+  eraseCallbacks[1].callback({ ok = true })
+  assertEqual(#storeCallbacks, 1, "replacement store starts after logout erase completes")
+  assertEqual(storeCallbacks[1].scope, "http://localhost:20128", "replacement store uses server scope")
+  assertEqual(storeCallbacks[1].secret, "race-new-password", "replacement store receives new password")
+  storeCallbacks[1].callback({ ok = true })
+  local settled = h.controller:getState()
+  assertEqual(settled.status, "connected", "settled replacement remains connected")
+  assertEqual(settled.storage_status, "saved", "settled replacement saved")
+  assertEqual(settled.remembered, true, "settled replacement remembered")
+  assertEqual(settled.storage_warning, nil, "settled replacement has no warning")
+  assertSecretsAbsent(h.emits, { "race-old-stored-password", "race-new-password", "race-old-cookie", "race-new-cookie" }, "race replacement emits")
+end
+
+-- 21c. Logout erase waits for a pending credential save, so the credential cannot land after sign out.
+do
+  local storeCallbacks = {}
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = nil },
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.controller:login("pending-before-logout-secret")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=pending-before-logout-cookie" })
+  assertEqual(#storeCallbacks, 1, "initial credential save pending")
+  assertEqual(h.controller:getState().storage_status, "pending", "initial save pending in state")
+
+  h.controller:logout()
+  assertEqual(h.controller:getState().status, "authentication_required", "logout signs out while save pending")
+  assertEqual(#eraseCallbacks, 0, "logout erase waits for pending save")
+  storeCallbacks[1].callback({ ok = true })
+  assertEqual(#eraseCallbacks, 1, "logout erase starts after pending save completes")
+  assertEqual(eraseCallbacks[1].scope, "http://localhost:20128", "logout erase keeps server scope")
+  eraseCallbacks[1].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "authentication_required", "logout remains signed out")
+  assertEqual(final.storage_status, "not_requested", "stale save result cannot mark signed-out state saved")
+  assertEqual(final.remembered, false, "logout remains not remembered")
+  assertEqual(final.storage_warning, nil, "successful ordered erase has no warning")
+  assertSecretsAbsent(h.emits, { "pending-before-logout-secret", "auth_token=pending-before-logout-cookie" }, "ordered save then logout emits")
+end
+
+-- 21d. A rejected replacement's async erase completes before a corrected credential is stored.
+do
+  local eraseCallbacks = {}
+  local storeCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = "rejected-old-stored-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=rejected-old-cookie" })
+  assertEqual(h.controller:login("rejected-wrong-secret"), true, "rejected replacement starts")
+  h.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+  assertEqual(#eraseCallbacks, 1, "rejected replacement starts async erase of old credential")
+  assertEqual(h.controller:getState().status, "authentication_required", "rejected replacement asks for correction")
+
+  assertEqual(h.controller:login("corrected-replacement-secret"), true, "corrected replacement starts")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=corrected-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "corrected replacement connects")
+  assertEqual(#storeCallbacks, 0, "corrected save waits for rejected erase")
+  eraseCallbacks[1].callback({ ok = true })
+  assertEqual(#storeCallbacks, 1, "corrected save starts after rejected erase completes")
+  assertEqual(storeCallbacks[1].secret, "corrected-replacement-secret", "corrected save uses corrected password")
+  storeCallbacks[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "corrected save settles")
+  assertSecretsAbsent(h.emits, { "rejected-old-stored-secret", "rejected-wrong-secret", "corrected-replacement-secret", "rejected-old-cookie", "corrected-cookie" }, "rejected then corrected emits")
+end
+
+-- 21e. A failed logout erase still releases the queue so a later replacement save runs and settles cleanly.
+do
+  local storeCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = "failed-erase-old-secret" },
+    eraseResult = { ok = false, error = "keyring locked" },
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=failed-erase-old-cookie" })
+  h.controller:logout()
+  assertEqual(h.controller:getState().storage_status, "failed", "logout erase failure is visible")
+  assertEqual(#storeCallbacks, 0, "no replacement save before logout")
+  h.controller:login("failed-erase-new-secret")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=failed-erase-new-cookie" })
+  assertEqual(#storeCallbacks, 1, "replacement save runs after failed logout erase")
+  assertEqual(storeCallbacks[1].secret, "failed-erase-new-secret", "replacement save uses new password")
+  storeCallbacks[1].callback({ ok = true })
+  local settled = h.controller:getState()
+  assertEqual(settled.status, "connected", "replacement remains connected after previous erase failure")
+  assertEqual(settled.storage_status, "saved", "replacement save settles")
+  assertEqual(settled.storage_warning, nil, "previous erase failure warning is cleared by new session")
+  assertSecretsAbsent(h.emits, { "failed-erase-old-secret", "failed-erase-new-secret", "failed-erase-old-cookie", "failed-erase-new-cookie", "keyring locked" }, "failed erase queue emits")
+end
+
+-- 21f. Same-scope loads wait behind a pending logout erase on reload and switch-back.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+  local function newDelayedLogout()
+    local stored = { [A] = "logout-stale-secret" }
+    local settings = config({ remember_password = true, base_url = A })
+    local loadCalls = {}
+    local eraseCalls = {}
+    local h = newHarness({
+      config = settings,
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      eraseHandler = function(scope, callback)
+        eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=logout-stale-cookie" })
+    assertEqual(h.controller:getState().status, "connected", "logout load race setup connected")
+    h.controller:logout()
+    assertEqual(#eraseCalls, 1, "logout starts delayed erase")
+    return h, settings, stored, loadCalls, eraseCalls
+  end
+
+  local h, _, stored, loadCalls, eraseCalls = newDelayedLogout()
+  h.controller:onConfigChanged()
+  assertEqual(h.controller:getState().status, "connecting", "reload reports password check")
+  assertEqual(#loadCalls, 1, "same-scope reload load waits behind pending logout erase")
+  assertEqual(#h.loginCalls, 1, "reload does not submit stale password")
+  stored[A] = nil
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#loadCalls, 2, "reload load starts after logout erase completes")
+  assertEqual(h.controller:getState().status, "unconfigured", "reload finds no stale credential")
+  assertEqual(#h.loginCalls, 1, "reload never re-submits stale password")
+  assertSecretsAbsent(h.emits, { "logout-stale-secret", "auth_token=logout-stale-cookie" }, "logout reload race emits")
+
+  local h2, settings2, stored2, loadCalls2, eraseCalls2 = newDelayedLogout()
+  settings2.base_url = B
+  h2.controller:onConfigChanged()
+  assertEqual(#loadCalls2, 2, "switching away loads new server scope")
+  assertEqual(loadCalls2[2].scope, B, "switching away load targets new server")
+  assertEqual(h2.controller:getState().status, "unconfigured", "new server has no credential")
+  settings2.base_url = A
+  h2.controller:onConfigChanged()
+  assertEqual(#loadCalls2, 2, "switching back waits behind pending old-scope erase")
+  assertEqual(#h2.loginCalls, 1, "switching back does not submit stale password")
+  stored2[A] = nil
+  eraseCalls2[1].callback({ ok = true })
+  assertEqual(#loadCalls2, 3, "switching back load starts after erase completes")
+  assertEqual(loadCalls2[3].scope, A, "switching back load targets original server")
+  assertEqual(h2.controller:getState().status, "unconfigured", "switching back finds no stale credential")
+  assertEqual(#h2.loginCalls, 1, "switching back never re-submits stale password")
+  assertSecretsAbsent(h2.emits, { "logout-stale-secret", "auth_token=logout-stale-cookie" }, "logout switch race emits")
+end
+
+-- 21g. Same-scope loads wait behind a pending rejection erase on reload and switch-back.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+  local function newDelayedRejection()
+    local stored = { [A] = "rejection-stale-secret" }
+    local settings = config({ remember_password = true, base_url = A })
+    local loadCalls = {}
+    local eraseCalls = {}
+    local h = newHarness({
+      config = settings,
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      eraseHandler = function(scope, callback)
+        eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=rejection-old-cookie" })
+    assertEqual(h.controller:login("rejection-wrong-secret"), true, "rejected replacement starts")
+    h.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+    assertEqual(h.controller:getState().status, "authentication_required", "rejected replacement requires correction")
+    assertEqual(#eraseCalls, 1, "rejected replacement starts delayed erase")
+    return h, settings, stored, loadCalls, eraseCalls
+  end
+
+  local h, _, stored, loadCalls, eraseCalls = newDelayedRejection()
+  h.controller:onConfigChanged()
+  assertEqual(h.controller:getState().status, "connecting", "rejection reload reports password check")
+  assertEqual(#loadCalls, 1, "rejection reload load waits behind pending erase")
+  assertEqual(#h.loginCalls, 2, "rejection reload does not submit stale password")
+  stored[A] = nil
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#loadCalls, 2, "rejection reload load starts after erase completes")
+  assertEqual(h.controller:getState().status, "unconfigured", "rejection reload finds no stale credential")
+  assertEqual(#h.loginCalls, 2, "rejection reload never re-submits stale password")
+  assertSecretsAbsent(h.emits, { "rejection-stale-secret", "rejection-wrong-secret", "auth_token=rejection-old-cookie" }, "rejection reload race emits")
+
+  local h2, settings2, stored2, loadCalls2, eraseCalls2 = newDelayedRejection()
+  settings2.base_url = B
+  h2.controller:onConfigChanged()
+  assertEqual(#loadCalls2, 2, "rejection switching away loads new server scope")
+  assertEqual(loadCalls2[2].scope, B, "rejection switching away load targets new server")
+  settings2.base_url = A
+  h2.controller:onConfigChanged()
+  assertEqual(#loadCalls2, 2, "rejection switching back waits behind pending erase")
+  assertEqual(#h2.loginCalls, 2, "rejection switching back does not submit stale password")
+  stored2[A] = nil
+  eraseCalls2[1].callback({ ok = true })
+  assertEqual(#loadCalls2, 3, "rejection switching back load starts after erase completes")
+  assertEqual(loadCalls2[3].scope, A, "rejection switching back load targets original server")
+  assertEqual(h2.controller:getState().status, "unconfigured", "rejection switching back finds no stale credential")
+  assertEqual(#h2.loginCalls, 2, "rejection switching back never re-submits stale password")
+  assertSecretsAbsent(h2.emits, { "rejection-stale-secret", "rejection-wrong-secret", "auth_token=rejection-old-cookie" }, "rejection switch race emits")
+end
+
+-- 21h. Rejection erase failure is visible as a generic warning for callback and immediate failures.
+do
+  local function rejectedWithEraseHandler(eraseHandler)
+    local h = newHarness({
+      config = config({ remember_password = true }),
+      loadResult = { ok = true, secret = "rejection-failure-old-secret" },
+      eraseHandler = eraseHandler,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=rejection-failure-old-cookie" })
+    h.controller:login("rejection-failure-wrong-secret")
+    h.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+    return h
+  end
+
+  local callbackFailure = rejectedWithEraseHandler(function(scope, callback)
+    callback({ ok = false, error = "raw-keyring-callback-detail" })
+    return true
+  end)
+  local callbackState = callbackFailure.controller:getState()
+  assertEqual(callbackState.status, "authentication_required", "callback erase failure keeps rejection state")
+  assertEqual(callbackState.storage_status, "failed", "callback erase failure is classified")
+  assertTrue(callbackState.storage_warning ~= nil and callbackState.storage_warning ~= "",
+    "callback erase failure shows warning")
+  assertTrue(not contains(callbackState.storage_warning, "raw-keyring-callback-detail"),
+    "callback erase warning is generic")
+  assertSecretsAbsent(callbackFailure.emits, {
+    "rejection-failure-old-secret", "rejection-failure-wrong-secret",
+    "auth_token=rejection-failure-old-cookie", "raw-keyring-callback-detail",
+  }, "rejection callback erase failure emits")
+
+  local immediateFailure = rejectedWithEraseHandler(function(scope, callback)
+    return false
+  end)
+  local immediateState = immediateFailure.controller:getState()
+  assertEqual(immediateState.status, "authentication_required", "immediate erase failure keeps rejection state")
+  assertEqual(immediateState.storage_status, "failed", "immediate erase failure is classified")
+  assertTrue(immediateState.storage_warning ~= nil and immediateState.storage_warning ~= "",
+    "immediate erase failure shows warning")
+  assertSecretsAbsent(immediateFailure.emits, {
+    "rejection-failure-old-secret", "rejection-failure-wrong-secret",
+    "auth_token=rejection-failure-old-cookie",
+  }, "rejection immediate erase failure emits")
+end
+
+-- 21i. A delayed erase beyond the lookup timeout keeps the queued lookup waiting;
+-- its timeout starts at dispatch, late results are ignored, and later work proceeds.
+do
+  local A = "http://a.example:20128"
+  local stored = { [A] = "late-erase-old-secret" }
+  local loadCalls = {}
+  local eraseCalls = {}
+  local storeCalls = {}
+  local queuedLoadCallback = nil
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      if #loadCalls == 1 then
+        callback({ ok = true, secret = stored[scope] })
+      elseif #loadCalls == 2 then
+        queuedLoadCallback = callback
+      else
+        callback({ ok = true, secret = nil })
+      end
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "initial remembered lookup started")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=late-erase-old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "late erase setup connected")
+
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "logout starts delayed erase")
+  h.controller:onConfigChanged()
+  assertEqual(#loadCalls, 1, "reload lookup waits behind pending erase")
+  assertEqual(h.controller:getState().status, "connecting", "reload reports connecting")
+  assertEqual(h.controller:getState().reason, "Checking remembered password", "reload reason shows lookup wait")
+
+  h.setNow(200)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connecting", "elapsed time does not expire queued lookup")
+  assertEqual(h.controller:getState().reason, "Checking remembered password", "queued lookup keeps wait reason")
+  h.setNow(250)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connecting", "long delayed erase still does not expire queued lookup")
+  assertEqual(#loadCalls, 1, "queued lookup is not dispatched while erase pending")
+  assertEqual(#h.loginCalls, 1, "no stale password submitted while erase pending")
+
+  stored[A] = nil
+  h.setNow(250)
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#loadCalls, 2, "queued lookup dispatches after erase completes")
+  assertEqual(h.controller:getState().status, "connecting", "dispatched lookup reports connecting")
+
+  h.setNow(261)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connecting", "lookup timeout starts at dispatch, not enqueue")
+  h.setNow(263)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "dispatched lookup times out after dispatch deadline")
+  assertEqual(h.controller:getState().reason, "Remembered password lookup timed out", "lookup timeout reason shown")
+  queuedLoadCallback({ ok = true, secret = "late-timed-out-secret" })
+  assertEqual(h.controller:getState().status, "connection_error", "late timed-out lookup result is ignored")
+  assertEqual(#h.loginCalls, 1, "late timed-out lookup cannot submit stale password")
+
+  h.setNow(266)
+  h.controller:tick()
+  assertEqual(#loadCalls, 3, "one paced retry lookup starts after timeout")
+  assertEqual(h.controller:getState().status, "unconfigured", "retry finds no stale credential")
+  assertTrue(h.controller:login("after-timeout-new-secret"), "new login starts after delayed lookup")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=after-timeout-cookie" })
+  assertEqual(#storeCalls, 1, "subsequent credential store proceeds after delayed lookup")
+  assertEqual(storeCalls[1].secret, "after-timeout-new-secret", "subsequent store receives new password")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "subsequent store settles")
+  assertSecretsAbsent(h.emits, {
+    "late-erase-old-secret", "late-timed-out-secret", "after-timeout-new-secret",
+    "auth_token=late-erase-old-cookie", "auth_token=after-timeout-cookie",
+  }, "delayed erase timeout emits")
+end
+
+-- 21j. Queued stale lookups are skipped after a delayed erase, retries stay bounded,
+-- and the queue then accepts new operations.
+do
+  local A = "http://a.example:20128"
+  local stored = { [A] = "cancel-queued-old-secret" }
+  local loadCalls = {}
+  local eraseCalls = {}
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=cancel-queued-old-cookie" })
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "cancelled lookup setup has delayed erase")
+
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  assertEqual(h.controller:getState().status, "connecting", "bounded auth wait stays connecting")
+  assertEqual(h.controller:getState().reason, "Checking remembered password", "reload replaces stale queued lookup")
+  assertEqual(#loadCalls, 1, "queued cancelled lookups are not dispatched")
+  for _ = 1, 5 do h.controller:refresh() end
+  h.setNow(1000)
+  for _ = 1, 5 do h.controller:tick() end
+  assertEqual(h.controller:getState().status, "connecting", "repeated refreshes and ticks do not expire queued lookups")
+  assertEqual(#loadCalls, 1, "repeated refreshes do not dispatch queued stale lookups")
+  assertEqual(#h.loginCalls, 1, "repeated refreshes do not submit stale password")
+
+  stored[A] = nil
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#loadCalls, 2, "only one fresh lookup runs after skipping cancelled queued lookups")
+  assertEqual(loadCalls[2].scope, A, "fresh lookup uses configured scope")
+  assertEqual(h.controller:getState().status, "unconfigured", "fresh lookup finds no stale credential")
+  assertEqual(#h.loginCalls, 1, "no stale password submitted after cancelled lookup cleanup")
+  assertTrue(h.controller:login("after-cancelled-new-secret"), "login starts after queue drains")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=after-cancelled-cookie" })
+  assertEqual(#storeCalls, 1, "store runs after stale queued lookups are skipped")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "store settles after queue cleanup")
+  assertEqual(#loadCalls, 2, "no extra stale lookup dispatches after cleanup")
+  assertSecretsAbsent(h.emits, {
+    "cancel-queued-old-secret", "after-cancelled-new-secret",
+    "auth_token=cancel-queued-old-cookie", "auth_token=after-cancelled-cookie",
+  }, "cancelled lookup emits")
+end
+
+-- 21k. A timed-out remembered lookup whose callback never arrives releases the scope queue for logout erase.
+do
+  local A = "http://a.example:20128"
+  local loadCalls = {}
+  local eraseCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "lost lookup started")
+  h.setNow(113)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "lost lookup times out after dispatch deadline")
+  assertEqual(h.controller:getState().reason, "Remembered password lookup timed out", "lost lookup timeout reason")
+
+  h.controller:logout()
+  assertEqual(h.controller:getState().status, "authentication_required", "logout accepted after lost lookup")
+  assertEqual(#eraseCalls, 1, "timed-out lost lookup releases queue for logout erase")
+  assertEqual(eraseCalls[1].scope, A, "logout erase targets configured scope")
+  loadCalls[1].callback({ ok = true, secret = "lost-callback-stale-secret" })
+  assertEqual(#h.loginCalls, 0, "late lost lookup result cannot submit stale password")
+  assertEqual(h.controller:getState().status, "authentication_required", "late lost lookup result cannot override logout")
+  eraseCalls[1].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "authentication_required", "logout remains signed out after erase completes")
+  assertEqual(final.storage_warning, nil, "successful late erase has no warning")
+  assertSecretsAbsent(h.emits, { "lost-callback-stale-secret" }, "lost lookup logout emits")
+end
+
+-- 21l. A timed-out remembered lookup whose callback never arrives releases the scope queue for a rotation save.
+do
+  local A = "http://a.example:20128"
+  local loadCalls = {}
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "lost lookup started before rotation")
+  h.setNow(113)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "lost lookup timed out before rotation")
+
+  assertTrue(h.controller:login("lost-callback-rotated-secret"), "rotation login starts after lookup timeout")
+  assertEqual(#h.loginCalls, 1, "rotation submits login")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=lost-callback-rotated-cookie" })
+  assertEqual(#storeCalls, 1, "timed-out lost lookup releases queue for rotation save")
+  assertEqual(storeCalls[1].secret, "lost-callback-rotated-secret", "rotation save uses new password")
+  loadCalls[1].callback({ ok = true, secret = "lost-callback-stale-secret" })
+  assertEqual(h.controller:getState().status, "connected", "late lost lookup cannot override rotation session")
+  assertEqual(#h.loginCalls, 1, "late lost lookup does not start another login")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "rotation save settles")
+  assertSecretsAbsent(h.emits, {
+    "lost-callback-stale-secret", "lost-callback-rotated-secret", "auth_token=lost-callback-rotated-cookie",
+  }, "lost lookup rotation emits")
+end
+
+-- 21m. Stale queued lookups behind a blocked scope do not block a different server switch.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+  local stored = { [A] = "blocked-a-old-secret", [B] = "blocked-b-secret" }
+  local settings = config({ remember_password = true, base_url = A })
+  local loadCalls = {}
+  local eraseCalls = {}
+  local h = newHarness({
+    config = settings,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=blocked-a-cookie" })
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "blocked switch setup has delayed erase")
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  assertEqual(#loadCalls, 1, "same-scope reloads stay queued behind blocked erase")
+
+  settings.base_url = B
+  h.controller:onConfigChanged()
+  local bLoad = nil
+  for _, call in ipairs(loadCalls) do
+    if call.scope == B then bLoad = call end
+  end
+  assertTrue(bLoad ~= nil, "server switch dispatches new-scope lookup while old scope blocked")
+  assertEqual(#h.loginCalls, 2, "new-scope lookup starts login without waiting for old erase")
+  assertEqual(h.loginCalls[2].base_url, B, "new-scope login targets switched server")
+  assertEqual(h.loginCalls[2].password, "blocked-b-secret", "new-scope login uses new-scope secret")
+  assertEqual(h.controller:getState().status, "connecting", "new-scope login reports connecting")
+  assertSecretsAbsent(h.emits, { "blocked-a-old-secret", "blocked-b-secret", "auth_token=blocked-a-cookie" }, "blocked scope switch emits")
+end
+
+-- 21n. Stale queued lookups behind a blocked scope do not block a manual password update.
+do
+  local A = "http://a.example:20128"
+  local stored = { [A] = "blocked-manual-old-secret" }
+  local loadCalls = {}
+  local eraseCalls = {}
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=blocked-manual-old-cookie" })
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "blocked manual setup has delayed erase")
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  assertEqual(#loadCalls, 1, "same-scope reloads stay queued behind blocked erase")
+
+  assertTrue(h.controller:login("blocked-manual-new-secret"), "manual update accepted while old scope blocked")
+  assertEqual(#h.loginCalls, 2, "manual update starts without waiting for stale queued lookups")
+  assertEqual(h.loginCalls[2].password, "blocked-manual-new-secret", "manual update uses replacement password")
+  assertEqual(h.controller:getState().status, "connecting", "manual update reports connecting")
+  assertEqual(h.controller:getState().reason, "Signing in", "manual update is not waiting on auth slots")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=blocked-manual-new-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "manual update connects before old erase completes")
+  assertEqual(h.controller:getState().storage_status, "pending", "manual replacement save waits for erase order")
+  assertEqual(#storeCalls, 0, "replacement save waits behind old-scope erase")
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#storeCalls, 1, "replacement save starts after old-scope erase completes")
+  assertEqual(storeCalls[1].secret, "blocked-manual-new-secret", "replacement save uses new password")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "replacement save settles")
+  assertSecretsAbsent(h.emits, {
+    "blocked-manual-old-secret", "blocked-manual-new-secret",
+    "auth_token=blocked-manual-old-cookie", "auth_token=blocked-manual-new-cookie",
+  }, "blocked manual update emits")
+end
+
+-- 21o. Failed erasure guards the scope across reloads/generation changes until erase succeeds or explicit replacement.
+do
+  local A = "http://a.example:20128"
+  local function guardHarness(options)
+    options = options or {}
+    local stored = { [A] = options.stored or "guard-old-secret" }
+    local loadCalls = {}
+    local eraseCalls = {}
+    local storeCalls = {}
+    local eraseShouldFail = options.eraseShouldFail ~= false
+    local delayedErase = options.delayedErase == true
+    local h
+    h = newHarness({
+      config = config({ remember_password = true, base_url = A }),
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      eraseHandler = function(scope, callback)
+        eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+        if delayedErase then return true end
+        if eraseShouldFail then
+          callback({ ok = false, error = "raw-guard-erase-detail" })
+        else
+          stored[scope] = nil
+          callback({ ok = true })
+        end
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        stored[scope] = secret
+        callback({ ok = true })
+        return true
+      end,
+    })
+    h.stored = stored
+    h.loadCalls = loadCalls
+    h.eraseCalls = eraseCalls
+    h.storeCalls = storeCalls
+    h.setEraseShouldFail = function(value) eraseShouldFail = value end
+    return h
+  end
+
+  local h = guardHarness()
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=guard-old-cookie" })
+  h.controller:logout()
+  local signedOut = h.controller:getState()
+  assertEqual(signedOut.status, "authentication_required", "failed erase logout state")
+  assertEqual(signedOut.storage_status, "failed", "failed erase logout classification")
+  assertTrue(signedOut.storage_warning ~= nil and signedOut.storage_warning ~= "", "failed erase logout warning")
+
+  h.controller:onConfigChanged()
+  assertEqual(#h.loadCalls, 1, "failed erase guard blocks reload auto-load of old saved password")
+  assertEqual(#h.loginCalls, 1, "failed erase guard blocks reload auto-login")
+  local reloaded = h.controller:getState()
+  assertEqual(reloaded.status, "unconfigured", "guarded reload asks for explicit password")
+  assertEqual(reloaded.storage_status, "failed", "guarded reload preserves failed storage status")
+  assertTrue(reloaded.storage_warning ~= nil and reloaded.storage_warning ~= "", "guarded reload surfaces warning")
+  assertTrue(not contains(reloaded.storage_warning, "raw-guard-erase-detail"), "guarded reload warning is generic")
+
+  assertTrue(h.controller:login("guard-replacement-secret"), "explicit replacement starts while guarded")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=guard-replacement-cookie" })
+  assertEqual(#h.storeCalls, 1, "explicit replacement saves new credential")
+  assertEqual(h.controller:getState().storage_status, "saved", "explicit replacement clears guard state")
+  assertEqual(h.controller:getState().storage_warning, nil, "explicit replacement clears guard warning")
+  h.controller:onConfigChanged()
+  assertEqual(#h.loadCalls, 2, "reload after explicit replacement loads saved credential")
+  assertEqual(h.loginCalls[3].password, "guard-replacement-secret", "reload uses replacement, not old password")
+
+  -- Rejection erase failure also guards the scope, and a later successful erase clears it.
+  local rejected = guardHarness({ stored = "guard-reject-old-secret" })
+  rejected.controller:start()
+  rejected.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=guard-reject-old-cookie" })
+  assertTrue(rejected.controller:login("guard-reject-wrong-secret"), "rejected guard setup login starts")
+  rejected.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+  rejected.controller:onConfigChanged()
+  assertEqual(#rejected.loadCalls, 1, "rejected erase guard blocks reload auto-load")
+  assertEqual(#rejected.loginCalls, 2, "rejected erase guard blocks stale auto-login")
+  local rejectedReload = rejected.controller:getState()
+  assertEqual(rejectedReload.status, "unconfigured", "rejected guard reload asks for explicit password")
+  assertTrue(rejectedReload.storage_warning ~= nil and rejectedReload.storage_warning ~= "", "rejected guard reload shows warning")
+  rejected.setEraseShouldFail(false)
+  rejected.controller:logout()
+  rejected.controller:onConfigChanged()
+  assertEqual(#rejected.loadCalls, 2, "successful erase clears guard and permits reload lookup")
+  assertEqual(rejected.controller:getState().status, "unconfigured", "lookup after successful erase finds no credential")
+  assertEqual(rejected.controller:getState().storage_warning, nil, "successful erase clears guard warning")
+
+  -- A failed erase completing after a generation change still guards the queued same-scope lookup.
+  local delayed = guardHarness({ delayedErase = true })
+  delayed.controller:start()
+  delayed.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=guard-delayed-cookie" })
+  delayed.controller:logout()
+  delayed.controller:onConfigChanged()
+  assertEqual(#delayed.loadCalls, 1, "delayed erase keeps reload lookup queued")
+  delayed.eraseCalls[1].callback({ ok = false, error = "raw-delayed-guard-detail" })
+  assertEqual(#delayed.loadCalls, 1, "failed delayed erase prevents queued lookup dispatch")
+  assertEqual(#delayed.loginCalls, 1, "failed delayed erase prevents stale password submission")
+  local delayedState = delayed.controller:getState()
+  assertEqual(delayedState.status, "unconfigured", "failed delayed erase stops guarded lookup")
+  assertTrue(delayedState.storage_warning ~= nil and delayedState.storage_warning ~= "", "failed delayed erase surfaces warning")
+  assertTrue(not contains(delayedState.storage_warning, "raw-delayed-guard-detail"), "failed delayed erase detail not shown")
+  assertSecretsAbsent(delayed.emits, {
+    "guard-old-secret", "auth_token=guard-delayed-cookie", "raw-delayed-guard-detail",
+  }, "delayed guard emits")
+end
+
+-- 21p. Lost lookup callbacks keep bounded physical auth operations and release only when a late callback arrives.
+do
+  local A = "http://a.example:20128"
+  local loadCalls = {}
+  local activePhysicalLoads = 0
+  local maxPhysicalLoads = 0
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope }
+      local call = loadCalls[#loadCalls]
+      activePhysicalLoads = activePhysicalLoads + 1
+      if activePhysicalLoads > maxPhysicalLoads then maxPhysicalLoads = activePhysicalLoads end
+      local done = false
+      call.respond = function(result)
+        if done then return end
+        done = true
+        activePhysicalLoads = activePhysicalLoads - 1
+        callback(result)
+      end
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "first physical lookup started")
+  h.setNow(113)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "first lost lookup timed out")
+  assertEqual(activePhysicalLoads, 1, "first lost lookup is still physically unconfirmed")
+  h.setNow(116)
+  h.controller:tick()
+  assertEqual(#loadCalls, 2, "retry starts second lookup within physical cap")
+  assertEqual(activePhysicalLoads, 2, "second lookup occupies second physical slot")
+  h.setNow(130)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "second lost lookup timed out")
+  h.setNow(133)
+  h.controller:tick()
+  assertEqual(#loadCalls, 2, "physical cap prevents third lookup after lost callbacks")
+  assertEqual(h.controller:getState().status, "connecting", "retry waits for physical auth capacity")
+  for _ = 1, 4 do
+    h.setNow(h.controller:getState().updated_at + 50)
+    h.controller:tick()
+    h.controller:refresh()
+  end
+  assertEqual(#loadCalls, 2, "repeated retries cannot exceed physical operation cap")
+  assertTrue(maxPhysicalLoads <= 2, "physical lookup concurrency stays bounded at 2")
+  assertTrue(h.controller:login("physical-cap-manual-secret"), "manual login is queued while physical cap is full")
+  assertEqual(#h.loginCalls, 0, "manual login cannot exceed physical auth cap before callback")
+  assertEqual(h.controller:getState().status, "connecting", "manual login waits for physical slot")
+
+  loadCalls[1].respond({ ok = true, secret = "physical-late-stale-secret" })
+  assertEqual(activePhysicalLoads, 1, "late callback releases one physical slot")
+  assertEqual(#h.loginCalls, 1, "manual login starts once physical slot is confirmed free")
+  assertEqual(h.loginCalls[1].password, "physical-cap-manual-secret", "manual login uses entered password")
+  assertEqual(h.controller:getState().status, "connecting", "manual login reports connecting after slot release")
+  assertEqual(h.controller:getState().reason, "Signing in", "manual login started rather than waiting")
+  assertEqual(#loadCalls, 2, "late stale lookup does not start another lookup")
+  assertSecretsAbsent(h.emits, { "physical-late-stale-secret", "physical-cap-manual-secret" }, "physical cap emits")
+end
+
+-- 21q. Pending stores behind a blocked mutation coalesce to the newest credential only.
+do
+  local A = "http://a.example:20128"
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadResult = { ok = true, secret = nil },
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.controller:login("coalesce-store-1")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=coalesce-store-1-cookie" })
+  assertEqual(#storeCalls, 1, "first store is active and pending")
+  for index = 2, 5 do
+    local secret = "coalesce-store-" .. tostring(index)
+    assertTrue(h.controller:login(secret), "rotation starts " .. tostring(index))
+    h.loginCalls[index].callback({ outcome = "success", cookie = "auth_token=coalesce-store-" .. tostring(index) .. "-cookie" })
+    assertEqual(#storeCalls, 1, "blocked scope does not launch queued store " .. tostring(index))
+  end
+  assertEqual(h.controller:getState().storage_status, "pending", "latest replacement remains pending")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(#storeCalls, 2, "only newest queued store runs after active store completes")
+  assertEqual(storeCalls[2].secret, "coalesce-store-5", "newest replacement password is stored")
+  storeCalls[2].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "connected", "coalesced store keeps session connected")
+  assertEqual(final.storage_status, "saved", "coalesced store settles saved")
+  assertEqual(final.storage_warning, nil, "dropped obsolete stores do not warn")
+  assertSecretsAbsent(h.emits, {
+    "coalesce-store-1", "coalesce-store-2", "coalesce-store-3", "coalesce-store-4", "coalesce-store-5",
+    "auth_token=coalesce-store-1-cookie", "auth_token=coalesce-store-5-cookie",
+  }, "coalesced stores emit")
+end
+
+-- 21r. Pending erase followed by stores coalesces to one erase plus newest store in safe final order.
+do
+  local A = "http://a.example:20128"
+  local eraseCalls = {}
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadResult = { ok = true, secret = "coalesce-order-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=coalesce-order-old-cookie" })
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "active logout erase pending")
+  local nextLogin = 2
+  local function loginSuccess(secret)
+    assertTrue(h.controller:login(secret), "login starts " .. secret)
+    h.loginCalls[nextLogin].callback({ outcome = "success", cookie = "auth_token=" .. secret .. "-cookie" })
+    nextLogin = nextLogin + 1
+  end
+  loginSuccess("coalesce-order-1")
+  loginSuccess("coalesce-order-2")
+  assertEqual(#storeCalls, 0, "pending stores wait behind active erase")
+  h.controller:logout()
+  loginSuccess("coalesce-order-3")
+  loginSuccess("coalesce-order-4")
+  assertEqual(#storeCalls, 0, "coalesced stores stay behind pending erase")
+  assertEqual(#eraseCalls, 1, "pending erase is coalesced behind active erase")
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#eraseCalls, 2, "one coalesced erase runs after active erase")
+  assertEqual(#storeCalls, 0, "final store waits for coalesced erase ordering")
+  eraseCalls[2].callback({ ok = true })
+  assertEqual(#storeCalls, 1, "only newest store runs after erase completes")
+  assertEqual(storeCalls[1].secret, "coalesce-order-4", "final store uses newest password")
+  storeCalls[1].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "connected", "coalesced order keeps latest session connected")
+  assertEqual(final.storage_status, "saved", "coalesced order store saved")
+  assertEqual(final.storage_warning, nil, "coalesced order has no warning")
+  assertSecretsAbsent(h.emits, {
+    "coalesce-order-old-secret", "coalesce-order-1", "coalesce-order-2", "coalesce-order-3", "coalesce-order-4",
+    "auth_token=coalesce-order-old-cookie", "auth_token=coalesce-order-4-cookie",
+  }, "coalesced order emits")
+end
+
+-- 21s. Erase tombstones persist across controller recreation and clear on success/replacement.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local dataDir = "/data/observer-tombstone-test"
+  local stored = { [A] = "tombstone-old-secret" }
+  local function persistentHarness(options)
+    options = options or {}
+    local loadCalls = {}
+    local eraseCalls = {}
+    local storeCalls = {}
+    local writeCalls = {}
+    local defaultWrite = function(path, content)
+      files[path] = content
+      return true
+    end
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = A }),
+      files = files,
+      dataDir = dataDir,
+      writeFile = options.writeFile or defaultWrite,
+      removeFile = options.removeFile,
+      readFile = options.readFile,
+      fileExists = options.fileExists,
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      eraseHandler = function(scope, callback)
+        eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+        if options.eraseImmediate then
+          stored[scope] = nil
+          callback({ ok = true })
+        end
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        stored[scope] = secret
+        callback({ ok = true })
+        return true
+      end,
+    })
+    h.loadCalls = loadCalls
+    h.eraseCalls = eraseCalls
+    h.storeCalls = storeCalls
+    h.writeCalls = writeCalls
+    return h
+  end
+  local function tombstonePaths()
+    local paths = {}
+    for path, content in pairs(files) do
+      if path:find(".erase-pending-", 1, true) then
+        paths[#paths + 1] = { path = path, content = content }
+      end
+    end
+    return paths
+  end
+
+  local first = persistentHarness()
+  first.controller:start()
+  first.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-old-cookie" })
+  first.controller:logout()
+  assertEqual(#first.eraseCalls, 1, "first logout erase pending")
+  local paths = tombstonePaths()
+  assertEqual(#paths, 1, "non-secret tombstone written before erase completion")
+  assertEqual(paths[1].content, "1", "tombstone contains only non-secret marker")
+  assertTrue(not paths[1].path:find("tombstone-old-secret", 1, true), "tombstone path contains no secret")
+  assertTrue(not paths[1].path:find(A, 1, true), "tombstone path hashes server scope")
+
+  local restarted = persistentHarness()
+  restarted.controller:start()
+  assertEqual(#restarted.loadCalls, 0, "restart sees tombstone and blocks old credential load")
+  assertEqual(#restarted.loginCalls, 0, "restart does not auto-login with stale credential")
+  local blocked = restarted.controller:getState()
+  assertEqual(blocked.status, "unconfigured", "tombstone restart requires explicit password")
+  assertEqual(blocked.storage_status, "failed", "tombstone restart reports failed storage")
+  assertTrue(blocked.storage_warning ~= nil and blocked.storage_warning ~= "", "tombstone restart surfaces warning")
+  assertSecretsAbsent(restarted.emits, { "tombstone-old-secret", "auth_token=tombstone-old-cookie" }, "tombstone restart emits")
+
+  assertTrue(restarted.controller:login("tombstone-new-secret"), "explicit replacement starts from tombstone state")
+  restarted.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-new-cookie" })
+  assertEqual(#restarted.storeCalls, 1, "replacement store runs")
+  assertEqual(restarted.controller:getState().storage_status, "saved", "replacement clears tombstone guard")
+  assertEqual(#tombstonePaths(), 0, "successful replacement removes tombstone")
+  local afterReplacement = persistentHarness()
+  afterReplacement.controller:start()
+  assertEqual(#afterReplacement.loadCalls, 1, "restart after replacement loads saved credential")
+  assertEqual(afterReplacement.loginCalls[1].password, "tombstone-new-secret", "restart uses replacement credential")
+
+  local erased = persistentHarness({ eraseImmediate = true })
+  erased.controller:start()
+  erased.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-erased-cookie" })
+  erased.controller:logout()
+  assertEqual(#tombstonePaths(), 0, "successful erase removes tombstone")
+  assertEqual(erased.controller:getState().storage_warning, nil, "successful erase has no warning")
+  local afterErase = persistentHarness()
+  afterErase.controller:start()
+  assertEqual(#afterErase.loadCalls, 1, "restart after erase attempts normal lookup")
+  assertEqual(afterErase.controller:getState().status, "unconfigured", "normal lookup finds erased credential")
+  assertEqual(afterErase.controller:getState().storage_warning, nil, "normal lookup after erase has no warning")
+
+  -- Persistence failure is handled without crashing: current-run guard remains fail-closed.
+  stored[A] = "tombstone-write-old-secret"
+  local attemptedWrites = {}
+  local failedWrite = persistentHarness({
+    writeFile = function(path, content)
+      attemptedWrites[#attemptedWrites + 1] = { path = path, content = content }
+      return false
+    end,
+  })
+  failedWrite.controller:start()
+  assertEqual(#failedWrite.loginCalls, 1, "failed tombstone write setup loads old credential")
+  failedWrite.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-write-fail-cookie" })
+  failedWrite.controller:logout()
+  assertEqual(#attemptedWrites, 1, "tombstone write attempted before erase")
+  assertTrue(not attemptedWrites[1].path:find("tombstone-write-old-secret", 1, true), "failed tombstone write path contains no secret")
+  assertEqual(attemptedWrites[1].content, "1", "failed tombstone write contains no secret")
+  assertEqual(#tombstonePaths(), 0, "failed tombstone write leaves no persisted marker")
+  failedWrite.eraseCalls[1].callback({ ok = false, error = "raw-tombstone-write-fail" })
+  assertEqual(failedWrite.controller:getState().storage_status, "failed", "failed persistence still keeps in-memory guard")
+  failedWrite.controller:onConfigChanged()
+  assertEqual(#failedWrite.loadCalls, 1, "in-memory guard still blocks reload after persistence failure")
+  assertTrue(failedWrite.controller:getState().storage_warning ~= nil, "in-memory guard still surfaces warning after persistence failure")
+  assertSecretsAbsent(failedWrite.emits, {
+    "tombstone-write-old-secret", "auth_token=tombstone-write-fail-cookie", "raw-tombstone-write-fail",
+  }, "failed tombstone persistence emits")
+
+  -- A failed tombstone removal keeps the barrier fail-closed across recreation.
+  stored[A] = "tombstone-remove-fail-old-secret"
+  local removeFail = persistentHarness({
+    eraseImmediate = true,
+    removeFile = function(path) return false end,
+  })
+  removeFail.controller:start()
+  removeFail.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-remove-fail-cookie" })
+  removeFail.controller:logout()
+  assertEqual(#tombstonePaths(), 1, "failed tombstone removal leaves marker in place")
+  assertTrue(removeFail.controller:getState().storage_warning ~= nil, "failed tombstone removal keeps warning visible")
+  local afterRemoveFail = persistentHarness()
+  afterRemoveFail.controller:start()
+  assertEqual(#afterRemoveFail.loadCalls, 0, "remaining tombstone remains fail-closed after recreation")
+  assertEqual(afterRemoveFail.controller:getState().status, "unconfigured", "remaining tombstone requires explicit password")
+end
+
+-- 21t. Failed replacement save preserves/combines the outstanding erase warning until a success.
+do
+  local A = "http://a.example:20128"
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadResult = { ok = true, secret = "combined-old-secret" },
+    eraseResult = { ok = false, error = "raw-combined-erase-detail" },
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=combined-old-cookie" })
+  h.controller:logout()
+  local eraseWarning = h.controller:getState().storage_warning
+  assertTrue(eraseWarning ~= nil and eraseWarning ~= "", "failed erase warning present")
+
+  assertTrue(h.controller:login("combined-replacement-secret"), "replacement starts with failed erase guard")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=combined-replacement-cookie" })
+  assertEqual(h.controller:getState().storage_warning, eraseWarning, "pending replacement preserves erase warning")
+  assertEqual(#storeCalls, 1, "replacement save pending")
+  storeCalls[1].callback({ ok = false, error = "raw-combined-save-detail" })
+  local combined = h.controller:getState()
+  assertEqual(combined.storage_status, "failed", "failed replacement save remains failed")
+  assertTrue(contains(combined.storage_warning, "remove the remembered password"), "failed save preserves erase warning")
+  assertTrue(contains(combined.storage_warning, "save password"), "failed save includes save warning")
+  assertTrue(not contains(combined.storage_warning, "raw-combined"), "combined warning has no adapter detail")
+
+  local loadsBefore = #h.secretStoreCalls.load
+  h.controller:onConfigChanged()
+  local reloaded = h.controller:getState()
+  assertEqual(#h.secretStoreCalls.load, loadsBefore, "combined guard blocks reload auto-load")
+  assertEqual(reloaded.status, "unconfigured", "combined guard reload asks for explicit password")
+  assertTrue(contains(reloaded.storage_warning, "remove the remembered password"), "reload preserves erase warning")
+  assertTrue(contains(reloaded.storage_warning, "save password"), "reload preserves save warning")
+
+  assertTrue(h.controller:login("combined-replacement-retry"), "replacement retry starts")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=combined-retry-cookie" })
+  assertEqual(#storeCalls, 2, "retry save runs")
+  storeCalls[2].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "connected", "retry replacement connects")
+  assertEqual(final.storage_status, "saved", "successful replacement save settles")
+  assertEqual(final.storage_warning, nil, "successful replacement clears combined warning")
+  assertSecretsAbsent(h.emits, {
+    "combined-old-secret", "combined-replacement-secret",
+    "auth_token=combined-old-cookie", "auth_token=combined-replacement-cookie", "auth_token=combined-retry-cookie",
+    "raw-combined-erase-detail", "raw-combined-save-detail",
+  }, "combined warning emits")
+end
+
+-- 21u. Tombstone checks distinguish confirmed absence from unreadable/unavailable and fail closed.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local dataDir = "/data/observer-unreadable-tombstone-test"
+  local seed = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = files,
+    dataDir = dataDir,
+    loadResult = { ok = true, secret = "unreadable-old-secret" },
+    eraseHandler = function(scope, callback) return true end,
+  })
+  seed.controller:start()
+  seed.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=unreadable-seed-cookie" })
+  seed.controller:logout()
+  local tombstonePath = nil
+  for path in pairs(files) do
+    if path:find(".erase-pending-", 1, true) then tombstonePath = path end
+  end
+  assertTrue(tombstonePath ~= nil, "seed tombstone exists")
+
+  local unreadable = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = files,
+    dataDir = dataDir,
+    readFile = function(path)
+      if path == tombstonePath then return nil, "permission denied" end
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    loadResult = { ok = true, secret = "unreadable-old-secret" },
+  })
+  unreadable.controller:start()
+  assertEqual(#unreadable.secretStoreCalls.load, 0, "existing-but-unreadable tombstone fails closed")
+  assertEqual(#unreadable.loginCalls, 0, "unreadable tombstone blocks stale auto-login")
+  assertEqual(unreadable.controller:getState().status, "unconfigured", "unreadable tombstone requires explicit password")
+  assertTrue(unreadable.controller:getState().storage_warning ~= nil, "unreadable tombstone surfaces warning")
+
+  local readErrorFiles = {}
+  local readError = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = readErrorFiles,
+    dataDir = dataDir,
+    readFile = function(path) error("raw-read-error-detail") end,
+    fileExists = function(path) return false end,
+    loadResult = { ok = true, secret = "read-error-old-secret" },
+  })
+  readError.controller:start()
+  assertEqual(#readError.secretStoreCalls.load, 0, "tombstone read error fails closed")
+  assertEqual(readError.controller:getState().status, "unconfigured", "tombstone read error requires explicit password")
+  assertTrue(readError.controller:getState().storage_warning ~= nil, "tombstone read error surfaces warning")
+  assertTrue(not contains(readError.controller:getState().storage_warning, "raw-read-error-detail"), "read error detail not shown")
+
+  local unavailableFiles = {}
+  local unavailable = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = unavailableFiles,
+    dataDir = dataDir,
+    fileExists = function(path) return nil end,
+    loadResult = { ok = true, secret = "unavailable-old-secret" },
+  })
+  unavailable.controller:start()
+  assertEqual(#unavailable.secretStoreCalls.load, 0, "unavailable tombstone stat fails closed")
+  assertEqual(unavailable.controller:getState().status, "unconfigured", "unavailable tombstone stat requires explicit password")
+  assertTrue(unavailable.controller:getState().storage_warning ~= nil, "unavailable tombstone stat surfaces warning")
+
+  local confirmedFiles = {}
+  local confirmedAbsent = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = confirmedFiles,
+    dataDir = dataDir,
+    fileExists = function(path) return false end,
+    loadResult = { ok = true, secret = "confirmed-absent-secret" },
+  })
+  confirmedAbsent.controller:start()
+  assertEqual(#confirmedAbsent.secretStoreCalls.load, 1, "confirmed absent tombstone permits normal lookup")
+  assertEqual(#confirmedAbsent.loginCalls, 1, "confirmed absent tombstone permits remembered login")
+  assertEqual(confirmedAbsent.loginCalls[1].password, "confirmed-absent-secret", "confirmed absence uses stored credential")
+
+  -- clearFailedErase must not clear when unreadable tombstone cannot be confirmed removed.
+  local clearFiles = {}
+  local clearPath = nil
+  do
+    local seed2 = newHarness({
+      config = config({ remember_password = true, base_url = A }),
+      files = clearFiles,
+      dataDir = dataDir,
+      loadResult = { ok = true, secret = "clear-unreadable-old-secret" },
+      eraseHandler = function(scope, callback) return true end,
+    })
+    seed2.controller:start()
+    seed2.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=clear-unreadable-seed-cookie" })
+    seed2.controller:logout()
+    for path in pairs(clearFiles) do
+      if path:find(".erase-pending-", 1, true) then clearPath = path end
+    end
+  end
+  assertTrue(clearPath ~= nil, "clear guard setup tombstone exists")
+  local clearUnreadable = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = clearFiles,
+    dataDir = dataDir,
+    readFile = function(path)
+      if path == clearPath then return nil, "permission denied" end
+      if clearFiles[path] == nil then return nil, "not found" end
+      return clearFiles[path]
+    end,
+    fileExists = function(path)
+      if path == clearPath then return true end
+      return clearFiles[path] ~= nil
+    end,
+    removeFile = function(path)
+      if path == clearPath then return true end
+      clearFiles[path] = nil
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      callback({ ok = true })
+      return true
+    end,
+  })
+  clearUnreadable.controller:start()
+  assertEqual(#clearUnreadable.secretStoreCalls.load, 0, "unreadable tombstone blocks start before replacement")
+  assertTrue(clearUnreadable.controller:login("clear-unreadable-new-secret"), "replacement starts from guarded state")
+  clearUnreadable.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=clear-unreadable-new-cookie" })
+  assertEqual(clearUnreadable.controller:getState().storage_status, "failed", "unconfirmed tombstone removal keeps failed guard")
+  assertTrue(clearUnreadable.controller:getState().storage_warning ~= nil, "unconfirmed tombstone removal keeps warning")
+  clearUnreadable.controller:onConfigChanged()
+  assertEqual(#clearUnreadable.secretStoreCalls.load, 0, "unconfirmed tombstone removal still blocks reload lookup")
+  assertEqual(clearUnreadable.controller:getState().status, "unconfigured", "unconfirmed removal requires explicit password")
+end
+
+-- 21v. Ordinary failed save does not claim an erase warning; guarded failed save still combines.
+do
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = nil },
+    storeHandler = function(scope, secret, callback)
+      callback({ ok = false, error = "raw-ordinary-save-detail" })
+      return true
+    end,
+  })
+  h.controller:start()
+  assertTrue(h.controller:login("ordinary-save-secret"), "ordinary save login starts")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=ordinary-save-cookie" })
+  local state = h.controller:getState()
+  assertEqual(state.storage_status, "failed", "ordinary save failure classified")
+  assertTrue(contains(state.storage_warning, "save password"), "ordinary save warning shown")
+  assertTrue(not contains(state.storage_warning, "remove the remembered password"),
+    "ordinary save failure does not claim erase warning")
+  assertTrue(not contains(state.storage_warning, "raw-ordinary-save-detail"), "ordinary save detail not shown")
+  assertSecretsAbsent(h.emits, { "ordinary-save-secret", "auth_token=ordinary-save-cookie", "raw-ordinary-save-detail" }, "ordinary save warning emits")
+end
+
+-- 21w. Guarded erase warning survives replacement login transport failure until success.
+do
+  local A = "http://a.example:20128"
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadResult = { ok = true, secret = "guarded-transport-old-secret" },
+    eraseResult = { ok = false, error = "raw-guarded-transport-erase" },
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=guarded-transport-old-cookie" })
+  h.controller:logout()
+  local guardedWarning = h.controller:getState().storage_warning
+  assertTrue(guardedWarning ~= nil and guardedWarning ~= "", "guarded warning exists after failed erase")
+  assertTrue(contains(guardedWarning, "remove the remembered password"), "guarded warning is erase warning")
+
+  assertTrue(h.controller:login("guarded-transport-new-secret"), "guarded replacement login starts")
+  assertEqual(h.controller:getState().storage_warning, guardedWarning, "replacement login keeps guarded warning while connecting")
+  h.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  local failed = h.controller:getState()
+  assertEqual(failed.status, "connection_error", "replacement transport failure state")
+  assertTrue(failed.storage_warning ~= nil and failed.storage_warning ~= "", "transport failure keeps guarded warning visible")
+  assertTrue(contains(failed.storage_warning, "remove the remembered password"), "transport failure keeps erase warning")
+  assertTrue(not contains(failed.storage_warning, "raw-guarded-transport-erase"), "transport failure warning has no detail")
+
+  h.setNow(103)
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 3, "guarded replacement retries after backoff")
+  assertEqual(h.loginCalls[3].password, "guarded-transport-new-secret", "retry keeps replacement password")
+  assertTrue(h.controller:getState().storage_warning ~= nil, "guarded warning remains during retry")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=guarded-transport-new-cookie" })
+  assertEqual(#storeCalls, 1, "successful guarded replacement saves credential")
+  assertEqual(storeCalls[1].secret, "guarded-transport-new-secret", "guarded replacement saves new password")
+  assertTrue(contains(h.controller:getState().storage_warning, "remove the remembered password"),
+    "guarded warning stays until replacement store succeeds")
+  storeCalls[1].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "connected", "guarded replacement connects")
+  assertEqual(final.storage_status, "saved", "guarded replacement store settles")
+  assertEqual(final.storage_warning, nil, "successful replacement store clears guarded warning")
+  assertSecretsAbsent(h.emits, {
+    "guarded-transport-old-secret", "guarded-transport-new-secret",
+    "auth_token=guarded-transport-old-cookie", "auth_token=guarded-transport-new-cookie",
+    "raw-guarded-transport-erase",
+  }, "guarded transport replacement emits")
 end
 
 -- 22. Server changes retry when unreachable, stop on rejection, and never follow redirects.
