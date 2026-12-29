@@ -373,11 +373,19 @@ function M.new(adapters)
         if callbackDelivered then return end
         callbackDelivered = true
         cleanup()
+        local classified = classify(result, now())
         if not stillValid() then
-          finish({ outcome = "connection_error", reason = "Login cancelled" })
+          if classified.rate_limited == true then
+            -- Preserve only the generic classified rate-limit metadata so
+            -- the controller can record a late 429 from this dispatched curl
+            -- before a pending login resumes. Never expose response details.
+            finish(classified)
+          else
+            finish({ outcome = "connection_error", reason = "Login cancelled" })
+          end
           return
         end
-        finish(classify(result, now()))
+        finish(classified)
       end
       local ok, accepted = pcall(run, argv, onResult, LOGIN_TIMEOUT_MS)
       if not ok or accepted ~= true then

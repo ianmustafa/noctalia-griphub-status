@@ -3729,4 +3729,216 @@ do
   assertEqual(offState.remembered, false, "remember-off invalidation keeps remembered false")
 end
 
+-- 38. Guard recheck/retention across reloads, rate-limit recording before a
+-- pending login, and saving replacement credentials despite erase warnings.
+do
+  local A = "http://a.example:20128"
+
+  -- Pending stale erase + CLI mode switch/back must not clear a superseded
+  -- guard or let a queued load submit the old stored password.
+  local files = {}
+  local stored = { [A] = "guard-reload-old-secret" }
+  local loadCalls, eraseCalls = {}, {}
+  local settings = config({ remember_password = true, base_url = A, refresh_seconds = 5 })
+  local h = newHarness({
+    config = settings,
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-guard-reload-test",
+    writeFile = function(path, content) files[path] = content; return true end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope }
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      stored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "guard reload initial lookup started")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=guard-reload-old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "guard reload baseline connected")
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "guard reload logout erase pending")
+  assertTrue(h.controller:login("guard-reload-replacement-secret"), "guard reload replacement accepted")
+  assertEqual(#h.loginCalls, 2, "guard reload replacement login dispatched")
+  local markerCount = 0
+  for path in pairs(files) do
+    if path:find(".superseded-", 1, true) then markerCount = markerCount + 1 end
+  end
+  assertEqual(markerCount, 1, "durable superseded marker written before reload")
+  settings.auth_mode = "cli_token"
+  h.controller:onConfigChanged()
+  settings.auth_mode = "password"
+  h.controller:onConfigChanged()
+  assertEqual(#loadCalls, 1, "reload lookup waits behind pending erase")
+  eraseCalls[1].callback({ ok = false, error = "raw-stale-guard-erase-failure" })
+  assertEqual(#loadCalls, 1, "stale erase failure cannot dispatch guarded lookup")
+  assertEqual(#h.loginCalls, 2, "guarded reload never submits old stored password")
+  assertEqual(h.loginCalls[2].password, "guard-reload-replacement-secret",
+    "only the accepted replacement login remains")
+  local guardedState = h.controller:getState()
+  assertEqual(guardedState.status, "unconfigured", "guarded reload asks for explicit password")
+  assertEqual(guardedState.storage_status, "failed", "guarded reload preserves failed storage state")
+  assertTrue(contains(guardedState.storage_warning or "", "save password"),
+    "guarded reload surfaces save warning")
+  assertSecretsAbsent(h.emits, {
+    "guard-reload-old-secret", "guard-reload-replacement-secret",
+    "auth_token=guard-reload-old-cookie", "raw-stale-guard-erase-failure",
+  }, "guard reload emits")
+
+  -- A durable marker appearing after a lookup was enqueued is rechecked at
+  -- actual load dispatch instead of submitting the old stored password.
+  local markerFiles = {}
+  local markerDataDir = "/data/observer-marker-dispatch-test"
+  local markerLoadCalls = {}
+  local markerH = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 150,
+    files = markerFiles,
+    dataDir = markerDataDir,
+    writeFile = function(path, content) markerFiles[path] = content; return true end,
+    readFile = function(path)
+      if markerFiles[path] == nil then return nil, "not found" end
+      return markerFiles[path]
+    end,
+    fileExists = function(path) return markerFiles[path] ~= nil end,
+    removeFile = function(path) markerFiles[path] = nil; return true end,
+    loadHandler = function(scope, callback)
+      markerLoadCalls[#markerLoadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  markerH.controller:start()
+  assertEqual(#markerLoadCalls, 1, "first lookup active before marker appears")
+  markerH.settings.refresh_seconds = 30
+  markerH.controller:onConfigChanged()
+  assertEqual(#markerLoadCalls, 1, "second lookup queues behind active lookup")
+  local sha256 = require("./sha256.luau")
+  markerFiles[markerDataDir .. "/.superseded-" .. sha256.hex(A)] = "1"
+  markerLoadCalls[1].callback({ ok = true, secret = "marker-dispatch-old-secret" })
+  assertEqual(#markerLoadCalls, 1, "queued lookup skips when durable marker appears before dispatch")
+  assertEqual(#markerH.loginCalls, 0, "old stored password not submitted after marker dispatch check")
+  local markerState = markerH.controller:getState()
+  assertEqual(markerState.status, "unconfigured", "marker dispatch guard asks for explicit password")
+  assertTrue(contains(markerState.storage_warning or "", "save password"),
+    "marker dispatch guard surfaces save warning")
+  assertSecretsAbsent(markerH.emits, { "marker-dispatch-old-secret" }, "marker dispatch emits")
+
+  -- A late 429 from an expired dispatched login is recorded before a pending
+  -- login can be resumed or launched.
+  local pendingRate = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    loadResult = { ok = true, secret = "pending-rate-secret" },
+  })
+  pendingRate.controller:start()
+  assertEqual(#pendingRate.loginCalls, 1, "initial remembered login dispatched")
+  pendingRate.setNow(136)
+  pendingRate.controller:tick()
+  assertEqual(pendingRate.controller:getState().status, "connection_error",
+    "first login timeout reports connection error")
+  pendingRate.setNow(138)
+  pendingRate.controller:tick()
+  assertEqual(#pendingRate.loginCalls, 2, "second remembered login retries after backoff")
+  pendingRate.setNow(174)
+  pendingRate.controller:tick()
+  assertEqual(#pendingRate.loginCalls, 2, "second login timeout does not launch a third")
+  assertTrue(pendingRate.controller:retry(), "retry enters pending auth wait")
+  assertEqual(#pendingRate.loginCalls, 2, "pending auth waits for a free auth slot")
+  pendingRate.loginCalls[1].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 30,
+  })
+  assertEqual(#pendingRate.loginCalls, 2, "late 429 is recorded before pending login launches")
+  local rateState = pendingRate.controller:getState()
+  assertEqual(rateState.status, "connection_error", "late 429 blocks pending login")
+  assertTrue(contains(rateState.reason or "", "Too many"), "late 429 surfaces safe rate-limit reason")
+  pendingRate.setNow(200)
+  pendingRate.controller:tick()
+  assertEqual(#pendingRate.loginCalls, 2, "late 429 cooldown holds pending login")
+  pendingRate.setNow(204)
+  pendingRate.controller:tick()
+  assertEqual(#pendingRate.loginCalls, 3, "pending login starts after late 429 cooldown")
+  assertSecretsAbsent(pendingRate.emits, { "pending-rate-secret" }, "pending rate emits")
+
+  -- A same-server reload with an existing erase warning still attempts saving a
+  -- successful replacement login.
+  local saveFiles = {}
+  local saveStored = { [A] = "save-attempt-old-secret" }
+  local storeCalls = {}
+  local saveH = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 200,
+    files = saveFiles,
+    dataDir = "/data/observer-save-attempt-test",
+    writeFile = function(path, content) saveFiles[path] = content; return true end,
+    readFile = function(path)
+      if saveFiles[path] == nil then return nil, "not found" end
+      return saveFiles[path]
+    end,
+    fileExists = function(path) return saveFiles[path] ~= nil end,
+    removeFile = function(path) saveFiles[path] = nil; return true end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = saveStored[scope] })
+      return true
+    end,
+    eraseHandler = function(_, callback)
+      callback({ ok = false, error = "raw-save-attempt-erase-failure" })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret }
+      saveStored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+  })
+  saveH.controller:start()
+  saveH.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=save-attempt-old-cookie" })
+  saveH.controller:logout()
+  assertEqual(saveH.controller:getState().storage_status, "failed",
+    "failed logout erase establishes erase warning")
+  assertTrue(saveH.controller:login("save-attempt-replacement-secret"),
+    "replacement login accepted while erase warning exists")
+  assertEqual(#saveH.loginCalls, 2, "replacement login dispatched before reload")
+  saveH.settings.refresh_seconds = 30
+  saveH.controller:onConfigChanged()
+  assertEqual(#saveH.loginCalls, 3, "same-server reload resumes replacement login")
+  saveH.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=save-attempt-new-cookie" })
+  assertEqual(#storeCalls, 1, "successful replacement login still attempts save after reload")
+  assertEqual(storeCalls[1].secret, "save-attempt-replacement-secret", "save uses replacement password")
+  local savedState = saveH.controller:getState()
+  assertEqual(savedState.storage_status, "saved", "replacement save clears erase warning state")
+  assertEqual(savedState.remembered, true, "replacement save records remembered")
+  assertEqual(savedState.storage_warning, nil, "replacement save clears storage warning")
+  local remainingMarkers = 0
+  for path in pairs(saveFiles) do
+    if path:find(".superseded-", 1, true) or path:find(".erase-pending-", 1, true) then
+      remainingMarkers = remainingMarkers + 1
+    end
+  end
+  assertEqual(remainingMarkers, 0, "replacement save removes guards and tombstones")
+  assertSecretsAbsent(saveH.emits, {
+    "save-attempt-old-secret", "save-attempt-replacement-secret",
+    "auth_token=save-attempt-old-cookie", "auth_token=save-attempt-new-cookie",
+    "raw-save-attempt-erase-failure",
+  }, "save attempt emits")
+end
+
 print("observer controller setup and auth state tests passed")

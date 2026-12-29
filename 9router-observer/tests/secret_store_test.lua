@@ -175,12 +175,13 @@ do
   assertEqual(#writeCalls3, 1, "write was attempted")
 end
 
--- 5. Erase clears only the Observer server-scoped entry and reports unavailability safely.
+-- 5. Erase clears only the Observer server-scoped entry and confirms absence
+-- through metadata-only Secret Service SearchItems (including locked matches).
 do
   local store, runCalls = newHarness()
   local captured = {}
   store:erase("https://vps.example:20128", function(result) captured[#captured + 1] = result end)
-  assertEqual(#runCalls, 1, "erase runs once")
+  assertEqual(#runCalls, 1, "erase starts with secret-tool clear")
   local argv = runCalls[1].argv
   assertEqual(argv[1], "secret-tool", "uses secret-tool")
   assertEqual(argv[2], "clear", "uses clear")
@@ -194,20 +195,47 @@ do
     "erase argv carries only scope, no credential"
   )
   runCalls[1].callback({ exitCode = 0, stdout = "", stderr = "", timedOut = false })
-  assertEqual(captured[1].ok, true, "erase success")
+  assertEqual(#runCalls, 2, "clear exit 0 still confirms locked-filtered absence")
+  local queryArgv = runCalls[2].argv
+  assertEqual(queryArgv[1], "gdbus", "confirmation uses metadata-only D-Bus tool")
+  assertEqual(queryArgv[2], "call", "confirmation invokes D-Bus method")
+  assertTrue(argvContains(queryArgv, "org.freedesktop.Secret.Service.SearchItems"),
+    "confirmation calls Secret.Service.SearchItems")
+  assertTrue(argvContains(queryArgv, "/org/freedesktop/secrets"), "confirmation uses Secret Service object path")
+  assertTrue(argvContains(queryArgv, "9router-observer"), "confirmation scopes service")
+  assertTrue(argvContains(queryArgv, "https://vps.example:20128"), "confirmation scopes server")
+  assertTrue(not argvContains(queryArgv, "secret-tool"), "confirmation does not use secret-tool")
+  assertTrue(not argvContains(queryArgv, "--all"), "confirmation never requests secret values")
+  runCalls[2].callback({
+    exitCode = 0, timedOut = false, stdout = "(@ao [], @ao [])\n", stderr = "",
+  })
+  assertEqual(#captured, 1, "erase callback delivered once")
+  assertEqual(captured[1].ok, true, "empty unlocked and locked metadata confirms erase")
+
+  local lockedStore, lockedRuns = newHarness()
+  local lockedResult = nil
+  lockedStore:erase("http://localhost:20128", function(result) lockedResult = result end)
+  lockedRuns[1].callback({ exitCode = 0, stdout = "", stderr = "", timedOut = false })
+  assertEqual(#lockedRuns, 2, "clear exit 0 with locked match issues metadata query")
+  lockedRuns[2].callback({
+    exitCode = 0, timedOut = false,
+    stdout = "(@ao [], @ao [objectpath '/org/freedesktop/secrets/collection/login/7'])\n", stderr = "",
+  })
+  assertEqual(lockedResult.ok, false, "clear exit 0 does not clear a locked matching item")
 
   local store2, runCalls2 = newHarness()
   local captured2
   store2:erase("http://localhost:20128", function(result) captured2 = result end)
   runCalls2[1].callback({ exitCode = 2, stdout = "", stderr = "locked-secret-detail", timedOut = false })
-  assertEqual(captured2.ok, false, "nonzero erase fails")
+  assertEqual(captured2.ok, false, "nonzero clear fails")
   assertTrue(not contains(captured2.error, "locked-secret-detail"), "erase error is not raw stderr")
 
   local store3, runCalls3 = newHarness()
   local captured3
   store3:erase("http://localhost:20128", function(result) captured3 = result end)
   runCalls3[1].callback({ exitCode = 0, stdout = "", stderr = "", timedOut = true })
-  assertEqual(captured3.ok, false, "timed-out erase fails")
+  assertEqual(captured3.ok, false, "timed-out clear fails")
+  assertEqual(#runCalls3, 1, "timed-out clear does not launch confirmation")
 
   local store4 = newHarness({ runReturns = false })
   local captured4
@@ -215,45 +243,69 @@ do
   assertEqual(captured4.ok, false, "unlaunched erase fails")
 end
 
--- 6. Clear exit 1 is ambiguous, so absence is confirmed only by a reliable
--- Search query; uncertain or present results stay fail-safe.
+-- 6. Absence confirmation is metadata-only, fail-closed, bounded, and never
+-- uses secret-tool search --all or exposes secret material.
 do
-  local function eraseNumbered()
+  local function eraseNumbered(clearExit)
     local store, runCalls = newHarness()
     local captured = nil
     store:erase("https://vps.example:20128", function(result) captured = result end)
-    runCalls[1].callback({ exitCode = 1, timedOut = false, stdout = "", stderr = "" })
+    runCalls[1].callback({ exitCode = clearExit, timedOut = false, stdout = "", stderr = "" })
     return store, runCalls, function() return captured end
   end
 
-  local confirmedStore, confirmedRuns, confirmedResult = eraseNumbered()
-  assertEqual(#confirmedRuns, 2, "ambiguous clear exit 1 issues confirmation query")
-  local searchArgv = confirmedRuns[2].argv
-  assertEqual(searchArgv[1], "secret-tool", "confirmation uses secret-tool")
-  assertEqual(searchArgv[2], "search", "confirmation uses search query")
-  assertEqual(searchArgv[3], "--all", "confirmation queries all matching items")
-  assertEqual(searchArgv[4], "service", "confirmation scoped by service")
-  assertEqual(searchArgv[5], "9router-observer", "confirmation uses Observer service")
-  assertEqual(searchArgv[6], "server", "confirmation scoped by server")
-  assertEqual(searchArgv[7], "https://vps.example:20128", "confirmation uses server scope")
-  confirmedRuns[2].callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
-  assertEqual(confirmedResult().ok, true, "empty successful search confirms absence")
+  local absentStore, absentRuns, absentResult = eraseNumbered(1)
+  assertEqual(#absentRuns, 2, "ambiguous clear exit 1 confirms through SearchItems")
+  local queryArgv = absentRuns[2].argv
+  assertEqual(queryArgv[1], "gdbus", "confirmation uses gdbus")
+  assertTrue(argvContains(queryArgv, "org.freedesktop.Secret.Service.SearchItems"),
+    "confirmation method is metadata-only SearchItems")
+  assertTrue(not argvContains(queryArgv, "secret-tool"), "confirmation does not use secret-tool")
+  assertTrue(not argvContains(queryArgv, "search"), "confirmation never uses secret-tool search")
+  assertTrue(not argvContains(queryArgv, "--all"), "confirmation never requests all secret fields")
+  assertTrue(not argvContains(queryArgv, "present-secret-value"), "confirmation argv contains no secret")
+  assertTrue(absentRuns[2].timeout_ms ~= nil and absentRuns[2].timeout_ms <= 5000,
+    "confirmation query has bounded timeout")
+  absentRuns[2].callback({
+    exitCode = 0, timedOut = false, stdout = "(@ao [], @ao [])\n", stderr = "",
+  })
+  assertEqual(absentResult().ok, true, "empty unlocked and locked SearchItems confirms absence")
 
-  local presentStore, presentRuns, presentResult = eraseNumbered()
+  local presentStore, presentRuns, presentResult = eraseNumbered(0)
   presentRuns[2].callback({
     exitCode = 0, timedOut = false,
-    stdout = "label = pw\nattribute.service = 9router-observer\n", stderr = "",
+    stdout = "([objectpath '/org/freedesktop/secrets/collection/login/1'], @ao [])\n",
+    stderr = "",
   })
-  assertEqual(presentResult().ok, false, "query reporting a matching item fails erase")
+  assertEqual(presentResult().ok, false, "present unlocked match fails erase")
 
-  local failedStore, failedRuns, failedResult = eraseNumbered()
+  local lockedStore, lockedRuns, lockedResult = eraseNumbered(0)
+  lockedRuns[2].callback({
+    exitCode = 0, timedOut = false,
+    stdout = "(@ao [], @ao [objectpath '/org/freedesktop/secrets/collection/login/2'])\n",
+    stderr = "",
+  })
+  assertEqual(lockedResult().ok, false, "present locked match fails erase")
+
+  local failedStore, failedRuns, failedResult = eraseNumbered(1)
   failedRuns[2].callback({
-    exitCode = 1, timedOut = false, stdout = "", stderr = "secret-tool: locked detail\n",
+    exitCode = 1, timedOut = false, stdout = "", stderr = "secret-service-raw-detail",
   })
   assertEqual(failedResult().ok, false, "failed confirmation query stays fail-safe")
-  assertTrue(not contains(failedResult().error or "", "locked detail"), "confirmation stderr not exposed")
+  assertTrue(not contains(failedResult().error or "", "secret-service-raw-detail"),
+    "confirmation stderr is not exposed")
+  assertTrue(not contains(failedResult().error or "", "present-secret-value"),
+    "confirmation error never contains secret material")
 
-  local timeoutStore, timeoutRuns, timeoutResult = eraseNumbered()
+  local weirdStore, weirdRuns, weirdResult = eraseNumbered(1)
+  weirdRuns[2].callback({
+    exitCode = 0, timedOut = false, stdout = "unexpected-output-present-secret-value\n", stderr = "",
+  })
+  assertEqual(weirdResult().ok, false, "unexpected confirmation output fails closed")
+  assertTrue(not contains(weirdResult().error or "", "present-secret-value"),
+    "unexpected query output is not exposed")
+
+  local timeoutStore, timeoutRuns, timeoutResult = eraseNumbered(1)
   timeoutRuns[2].callback({ exitCode = 0, timedOut = true, stdout = "", stderr = "" })
   assertEqual(timeoutResult().ok, false, "timed-out confirmation query stays fail-safe")
 

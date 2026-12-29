@@ -696,4 +696,49 @@ do
   assertEqual(midOutcome ~= nil and midOutcome.outcome, "connection_error", "mid-launch invalidation reports cancellation")
 end
 
+-- 11. Cancellation after curl dispatch still preserves late rate-limit metadata
+-- without exposing response details or credentials.
+do
+  local valid = true
+  local outcome = nil
+  local client, runCalls = newHarness({ now = 5000 })
+  client:login("http://127.0.0.1:20128", "cancelled-login-secret", function(result)
+    outcome = result
+  end, function() return valid end)
+  assertEqual(#runCalls, 1, "curl dispatch starts while login is valid")
+  valid = false
+  currentCallback(runCalls)({
+    exitCode = 0,
+    timedOut = false,
+    stdout = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\n\r\n"
+      .. "{\"error\":\"body-secret-token\"}",
+    stderr = "",
+  })
+  assertTrue(outcome ~= nil, "cancelled dispatched curl still reports outcome")
+  assertEqual(outcome.outcome, "connection_error", "late 429 stays connection error")
+  assertEqual(outcome.rate_limited, true, "late 429 preserves rate_limited metadata")
+  assertEqual(outcome.retry_after, 45, "late 429 preserves Retry-After metadata")
+  assertTrue(contains(outcome.reason or "", "Too many"), "late 429 keeps safe rate-limit reason")
+  assertTrue(not contains(outcome.reason or "", "cancelled-login-secret"), "late 429 never exposes password")
+  assertTrue(not contains(outcome.reason or "", "body-secret-token"), "late 429 never exposes response body")
+  assertTrue(not contains(tostring(outcome.cookie or ""), "body-secret-token"), "late 429 never exposes body as cookie")
+
+  local nonLimitedValid = true
+  local cancelledOutcome = nil
+  local client2, runCalls2 = newHarness({ now = 6000 })
+  client2:login("http://127.0.0.1:20128", "non-rate-cancel-secret", function(result)
+    cancelledOutcome = result
+  end, function() return nonLimitedValid end)
+  nonLimitedValid = false
+  currentCallback(runCalls2)({
+    exitCode = 0,
+    timedOut = false,
+    stdout = "HTTP/1.1 500 Server Error\r\n\r\n{\"error\":\"raw-body-detail\"}",
+    stderr = "",
+  })
+  assertEqual(cancelledOutcome.outcome, "connection_error", "non-429 cancellation remains connection error")
+  assertEqual(cancelledOutcome.reason, "Login cancelled", "non-429 cancellation stays generic cancellation")
+  assertTrue(cancelledOutcome.rate_limited == nil, "non-429 cancellation has no rate-limit metadata")
+end
+
 print("auth client tests passed")

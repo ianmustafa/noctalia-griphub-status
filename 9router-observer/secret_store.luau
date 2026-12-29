@@ -15,6 +15,15 @@ local function trimTrailingNewline(value)
   return result
 end
 
+local function gvariantString(value)
+  local escaped = tostring(value or "")
+  escaped = escaped:gsub("\\", "\\\\")
+  escaped = escaped:gsub("'", "\\'")
+  escaped = escaped:gsub("\r", "\\r")
+  escaped = escaped:gsub("\n", "\\n")
+  return "'" .. escaped .. "'"
+end
+
 function M.new(adapters)
   adapters = adapters or {}
   local run = adapters.run
@@ -159,31 +168,45 @@ function M.new(adapters)
       delivered = true
       finish(result)
     end
-    local function confirmAbsentWithSearch()
-      local searchArgv = { "secret-tool", "search", "--all", "service", SERVICE_NAME, "server", scope }
+    local function confirmAbsent()
+      -- secret-tool clear can exit 0 while leaving locked matches, and exit 1
+      -- is ambiguous. Query only item metadata through Secret Service
+      -- SearchItems so neither secret values nor secret-tool search --all
+      -- output are involved. Require a bounded, successful, exactly-empty
+      -- unlocked+locked result; anything else stays fail-closed.
+      local attributes = "{'service':" .. gvariantString(SERVICE_NAME)
+        .. ",'server':" .. gvariantString(scope) .. "}"
+      local queryArgv = {
+        "gdbus", "call", "--session",
+        "--dest", "org.freedesktop.secrets",
+        "--object-path", "/org/freedesktop/secrets",
+        "--method", "org.freedesktop.Secret.Service.SearchItems",
+        attributes,
+      }
       local settled = false
       local function settle(result)
         if settled then return end
         settled = true
         deliver(result)
       end
-      local searchOk, searchAccepted = pcall(run, searchArgv, function(searchResult)
-        if type(searchResult) ~= "table" or searchResult.timedOut == true then
+      local queryOk, queryAccepted = pcall(run, queryArgv, function(queryResult)
+        if type(queryResult) ~= "table" or queryResult.timedOut == true then
           settle({ ok = false, error = "unavailable" })
           return
         end
-        if tonumber(searchResult.exitCode) ~= 0 then
+        if tonumber(queryResult.exitCode) ~= 0 then
           settle({ ok = false, error = "unavailable" })
           return
         end
-        local stdout = type(searchResult.stdout) == "string" and searchResult.stdout or ""
-        if stdout:match("^%s*$") then
+        local stdout = type(queryResult.stdout) == "string" and queryResult.stdout or ""
+        local trimmed = stdout:match("^%s*(.-)%s*$")
+        if trimmed == "(@ao [], @ao [])" then
           settle({ ok = true })
         else
           settle({ ok = false, error = "unavailable" })
         end
       end, LOOKUP_TIMEOUT_MS)
-      if (not searchOk or searchAccepted == false) and not settled then
+      if (not queryOk or queryAccepted == false) and not settled then
         settle({ ok = false, error = "unavailable" })
       end
     end
@@ -194,14 +217,8 @@ function M.new(adapters)
         return
       end
       local exitCode = tonumber(result.exitCode)
-      if exitCode == 0 then
-        deliver({ ok = true })
-      elseif exitCode == 1 then
-        -- secret-tool clear exits 1 for both an already-absent item and
-        -- locked/unavailable Secret Service. Confirm true absence with a
-        -- read-only query; if that cannot reliably confirm empty output, stay
-        -- fail-safe and do not infer absence from clear alone.
-        confirmAbsentWithSearch()
+      if exitCode == 0 or exitCode == 1 then
+        confirmAbsent()
       else
         deliver({ ok = false, error = "unavailable" })
       end
