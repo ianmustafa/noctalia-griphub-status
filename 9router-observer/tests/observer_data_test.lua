@@ -227,6 +227,12 @@ do
   assertEqual(afterToday.last_fetch_at, 100, "successful usage records fetch time")
 
   respondNextStats("24h")
+  assertNil(afterToday.period_totals["24h"], "earlier snapshot keeps its own period totals map")
+  assertNil(afterToday.models_usage["24h"], "earlier snapshot keeps its own models map")
+  assertEqual(afterToday.period_totals.today.requests, 3, "earlier snapshot totals remain readable")
+  afterToday.period_totals.injected = { requests = 999 }
+  local untouched = h.data:snapshot()
+  assertNil(untouched.period_totals.injected, "snapshot map edits do not leak into live state")
   local after24 = h.data:snapshot()
   assertEqual(after24.period_totals["24h"].requests, 0, "fetched zero is a real zero")
   assertEqual(#after24.models_usage["24h"], 0, "fetched empty model list is available")

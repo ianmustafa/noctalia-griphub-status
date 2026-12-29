@@ -465,4 +465,20 @@ do
   assertSecretsAbsent(h.emits, { "unsupported-quota-password", "unsupported-quota-cookie" }, "unsupported quota emits")
 end
 
+-- 7. Each emit builds one data snapshot instead of snapshotting twice.
+do
+  local h = newHarness()
+  h.controller:start()
+  local original = h.data.snapshot
+  local snapshots = 0
+  h.data.snapshot = function(self)
+    snapshots = snapshots + 1
+    return original(self)
+  end
+  local emittedBefore = #h.emits
+  h.controller:emit()
+  assertEqual(snapshots, 1, "emit builds one data snapshot")
+  assertEqual(#h.emits, emittedBefore + 1, "emit publishes one state")
+end
+
 print("observer controller data integration tests passed")

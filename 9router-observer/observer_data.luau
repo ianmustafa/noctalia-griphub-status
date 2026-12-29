@@ -51,6 +51,16 @@ local function deepCopy(value)
   return result
 end
 
+-- Snapshots own their top-level containers so later key additions or
+-- replacements cannot leak into an already published snapshot. Entry tables
+-- stored inside those containers are treated as immutable once created.
+local function shallowCopyTable(value)
+  if type(value) ~= "table" then return value end
+  local result = {}
+  for key, entry in pairs(value) do result[key] = entry end
+  return result
+end
+
 local function freshState()
   return {
     base_url = "",
@@ -670,21 +680,21 @@ function M.new(adapters)
       last_provider = state.last_provider,
       last_timestamp = state.last_timestamp,
       last_fetch_at = state.last_fetch_at,
-      active_requests = deepCopy(state.active_requests),
-      recent_requests = deepCopy(state.recent_requests),
-      active_providers = deepCopy(state.active_providers),
+      active_requests = shallowCopyTable(state.active_requests),
+      recent_requests = shallowCopyTable(state.recent_requests),
+      active_providers = shallowCopyTable(state.active_providers),
       activity_available = state.activity_available,
       activity_freshness = state.activity_freshness,
       activity_updated_at = state.activity_updated_at,
       activity_reason = state.activity_reason,
-      period_totals = deepCopy(state.period_totals),
-      models_usage = deepCopy(state.models_usage),
-      period_freshness = deepCopy(state.period_freshness),
-      period_updated_at = deepCopy(state.period_updated_at),
+      period_totals = shallowCopyTable(state.period_totals),
+      models_usage = shallowCopyTable(state.models_usage),
+      period_freshness = shallowCopyTable(state.period_freshness),
+      period_updated_at = shallowCopyTable(state.period_updated_at),
       usage_freshness = state.usage_freshness,
       usage_updated_at = state.usage_updated_at,
       usage_reason = state.usage_reason,
-      quotas = deepCopy(state.quotas),
+      quotas = shallowCopyTable(state.quotas),
       quotas_available = state.quotas_available,
       quotas_freshness = state.quotas_freshness,
       quota_fetched_at = state.quota_fetched_at,
