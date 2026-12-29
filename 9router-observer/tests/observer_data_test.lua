@@ -1000,6 +1000,19 @@ do
   assertEqual(race.last_model, "stream-newer", "newer stream recent state is not overwritten by older REST")
   assertEqual(race.busy, true, "newer stream active state remains busy")
   assertEqual(race.period_totals.today.requests, 99, "newer REST totals still apply independently")
+
+  -- The next period request is dispatched after the newer stream snapshot, so
+  -- its REST snapshot is newer than the stream frame and may reconcile it.
+  local nextRest = findPendingStats(h, "24h")
+  assertTrue(nextRest ~= nil, "next sequential REST request is dispatched individually")
+  nextRest.done = true
+  nextRest.callback({ ok = true, status = 200, body = statsSnapshot(100, nil, "dispatch-rest", "2026-12-28T10:03:00Z") })
+  local perDispatch = h.data:snapshot()
+  assertEqual(#perDispatch.active_requests, 0, "REST dispatched after stream snapshot reconciles activity")
+  assertEqual(perDispatch.last_model, "dispatch-rest", "individually dispatched REST snapshot updates live model")
+  h.setNow(1073)
+  h.data:update()
+  assertEqual(h.data:snapshot().busy, false, "REST completion busy state expires after the hold window")
 end
 
 print("observer data tests passed")

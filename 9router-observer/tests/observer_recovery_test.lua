@@ -393,6 +393,8 @@ do
   h.setNow(1002)
   h.data:update()
   assertEqual(#h.streamCalls, 2, "replacement stream starts after backoff")
+  respondStatsCycle(h, restFallback)
+  respondEmptyQuotas(h)
   local replacement = h.streamCalls[2]
   replacement.onLine(": ping")
   replacement.onLine("")
@@ -957,6 +959,7 @@ do
   assertEqual(partial.period_freshness["24h"], "stale", "failed period marked stale")
   assertEqual(partial.period_freshness.today, "fresh", "successful period marked fresh")
   assertEqual(partial.usage_freshness, "stale", "partial usage cycle is stale overall")
+  assertEqual(partial.usage_updated_at, 5024, "partial usage failure does not advance aggregate success time")
   assertTrue(partial.usage_reason ~= nil and partial.usage_reason ~= "", "partial usage reason recorded")
   assertEqual(partial.quotas_freshness, "fresh", "partial usage failure does not affect quotas")
   assertEqual(partial.activity_freshness, "fresh", "partial usage failure does not affect stream activity")
@@ -968,6 +971,7 @@ do
   respondStatsCycle(h, usagePayload(9))
   local recovered = h.data:snapshot()
   assertEqual(recovered.usage_freshness, "fresh", "usage retry recovers freshness")
+  assertEqual(recovered.usage_updated_at, 5038, "fully successful retry advances aggregate success time")
   assertEqual(recovered.period_freshness["24h"], "fresh", "retried period becomes fresh")
   assertEqual(recovered.period_totals["24h"].requests, 9, "retried period updates")
   assertNil(recovered.usage_reason, "recovered usage clears reason")
@@ -1375,6 +1379,46 @@ do
   assertEqual(completed.period_totals.today.requests, 4, "active cycle response applies")
   assertEqual(#statsRequests(h, "today"), 1, "only one usage cycle ran")
   assertEqual(#providerRequests(h), 1, "only one quota cycle ran")
+end
+
+-- 10b. A stream outage during active usage/quota cycles queues one follow-up
+-- per kind and does not lose the due refresh when the active cycle completes.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120 } })
+  h.decoded["stream-recovered"] = { activeRequests = {}, recentRequests = {} }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  assertEqual(#statsRequests(h, "today"), 1, "initial usage cycle active before outage")
+  assertEqual(#providerRequests(h), 1, "initial quota cycle active before outage")
+  local initialStream = h.streamCalls[1]
+  h.setNow(1001)
+  initialStream.onClose({ ok = true, status = 200 })
+  assertEqual(#statsRequests(h, "today"), 1, "outage during active usage does not supersede it")
+  assertEqual(#providerRequests(h), 1, "outage during active quotas does not supersede them")
+
+  for index, period in ipairs(ObserverData.PERIODS) do
+    h.setNow(1001 + index)
+    local call = pendingStats(h, period)
+    assertTrue(call ~= nil, "active usage cycle completes period " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = {
+      totalRequests = 2, totalCost = 0.2, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    } })
+  end
+  h.setNow(1007)
+  local initialProviders = providerRequests(h)[1].call
+  initialProviders.done = true
+  initialProviders.callback({ ok = true, status = 200, body = { connections = {} } })
+  assertEqual(#statsRequests(h, "today"), 1, "usage follow-up waits for next update")
+  assertEqual(#providerRequests(h), 1, "quota follow-up waits for next update")
+
+  h.data:update()
+  assertEqual(#statsRequests(h, "today"), 2, "active usage completion keeps queued outage follow-up")
+  assertEqual(#providerRequests(h), 2, "active quota completion keeps queued outage follow-up")
+  h.data:update()
+  assertEqual(#statsRequests(h, "today"), 2, "only one follow-up per kind is queued")
+  assertEqual(#providerRequests(h), 2, "quota follow-up is not duplicated")
 end
 
 -- 11. Failed quota refreshes preserve the displayed last successful update time.

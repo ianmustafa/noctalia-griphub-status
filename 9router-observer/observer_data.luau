@@ -509,11 +509,12 @@ function M.new(adapters)
   local lastArrivalAt = nil
   local seenPrimed = false
   local lastSeenKey = ""
-  local streamHasSnapshot = false
   local streamAwaitingSnapshot = false
   local streamSnapshotSince = nil
   local streamSnapshotSeq = 0
   local streamOutageRefreshRequested = false
+  local usageFollowUpPending = false
+  local quotaFollowUpPending = false
   local streamEventName = nil
   local streamDataLines = {}
 
@@ -785,7 +786,11 @@ function M.new(adapters)
     state.usage_reason = nil
     usageRetrying = false
     usageRetryDelay = 0
-    nextUsageAt = (atTime or now()) + pollSeconds()
+    if usageFollowUpPending then
+      nextUsageAt = atTime or now()
+    else
+      nextUsageAt = (atTime or now()) + pollSeconds()
+    end
     refreshReconnecting()
   end
 
@@ -811,7 +816,11 @@ function M.new(adapters)
     state.quotas_reason = nil
     quotasRetrying = false
     quotaRetryDelay = 0
-    nextQuotaAt = (atTime or now()) + pollSeconds()
+    if quotaFollowUpPending then
+      nextQuotaAt = atTime or now()
+    else
+      nextQuotaAt = (atTime or now()) + pollSeconds()
+    end
     refreshReconnecting()
   end
 
@@ -921,6 +930,8 @@ function M.new(adapters)
       streamReconnecting = false
       usageRetrying = false
       quotasRetrying = false
+      usageFollowUpPending = false
+      quotaFollowUpPending = false
       session = nil
       markActivityStale(reason or "Session expired")
       nextStreamAt = 0
@@ -1004,6 +1015,7 @@ function M.new(adapters)
     quotaGeneration = quotaGeneration + 1
     local qgen = quotaGeneration
     quotaCycleActive = true
+    quotaFollowUpPending = false
     quotaRequestStartedAt = nil
     if type(http) ~= "function" then
       quotaCycleActive = false
@@ -1230,6 +1242,7 @@ function M.new(adapters)
     statsGeneration = statsGeneration + 1
     local sgen = statsGeneration
     usageCycleActive = true
+    usageFollowUpPending = false
     usageRequestStartedAt = nil
     if type(http) ~= "function" then
       usageCycleActive = false
@@ -1241,7 +1254,6 @@ function M.new(adapters)
     local stopped = false
     local failedPeriod = false
     local failureReason = nil
-    local cycleActivitySeq = streamSnapshotSeq
 
     local function finishCycle(aborted)
       if gen ~= generation or sgen ~= statsGeneration then return end
@@ -1250,7 +1262,9 @@ function M.new(adapters)
       if failedPeriod then
         scheduleUsageFailure(failureReason or "Usage update incomplete", aborted, now())
       else
-        scheduleUsageSuccess(now())
+        local completedAt = now()
+        state.usage_updated_at = completedAt
+        scheduleUsageSuccess(completedAt)
       end
       changed()
     end
@@ -1263,6 +1277,7 @@ function M.new(adapters)
       end
       local period = PERIODS[index]
       index = index + 1
+      local activitySeqAtDispatch = streamSnapshotSeq
       local request = {
         url = state.base_url .. "/api/usage/stats?period=" .. period,
         method = "GET",
@@ -1308,12 +1323,11 @@ function M.new(adapters)
         state.models_usage[period] = normModels(decoded.byModel)
         state.period_freshness[period] = "fresh"
         state.period_updated_at[period] = current
-        state.usage_updated_at = current
         state.last_fetch_at = current
         -- Reconcile activity from REST snapshots even after the stream has
         -- reported a snapshot, but never let a REST request dispatched before
         -- a newer stream snapshot overwrite that stream state.
-        if type(decoded) == "table" and cycleActivitySeq == streamSnapshotSeq then
+        if type(decoded) == "table" and activitySeqAtDispatch == streamSnapshotSeq then
           applyActivitySnapshot(decoded, false)
         end
         changed()
@@ -1338,8 +1352,16 @@ function M.new(adapters)
     streamOutageRefreshRequested = true
     if session == nil then return end
     local current = now()
-    if nextUsageAt == nil or nextUsageAt > current then nextUsageAt = current end
-    if nextQuotaAt == nil or nextQuotaAt > current then nextQuotaAt = current end
+    if usageCycleActive then
+      usageFollowUpPending = true
+    elseif nextUsageAt == nil or nextUsageAt > current then
+      nextUsageAt = current
+    end
+    if quotaCycleActive then
+      quotaFollowUpPending = true
+    elseif nextQuotaAt == nil or nextQuotaAt > current then
+      nextQuotaAt = current
+    end
   end
 
   local function scheduleStreamReconnect(reason, resetBackoff)
@@ -1413,7 +1435,6 @@ function M.new(adapters)
           streamRetryDelay = 0
           streamAwaitingSnapshot = false
           streamSnapshotSince = nil
-          streamHasSnapshot = true
           streamOutageRefreshRequested = false
           state.last_fetch_at = now()
           refreshReconnecting()
@@ -1504,12 +1525,13 @@ function M.new(adapters)
     state.active_requests = {}
     state.active_providers = {}
     session = { base_url = base_url, headers = headersProvider }
-    streamHasSnapshot = false
     lastArrivalAt = nil
     seenPrimed = false
     lastSeenKey = ""
     streamReconnecting = false
     streamOutageRefreshRequested = false
+    usageFollowUpPending = false
+    quotaFollowUpPending = false
     streamRetryDelay = 0
     usageRetrying = false
     quotasRetrying = false
@@ -1537,6 +1559,8 @@ function M.new(adapters)
     streamReconnecting = false
     usageRetrying = false
     quotasRetrying = false
+    usageFollowUpPending = false
+    quotaFollowUpPending = false
     usageCycleActive = false
     usageRequestStartedAt = nil
     quotaCycleActive = false
@@ -1554,6 +1578,8 @@ function M.new(adapters)
     invalidateHttpWork()
     streamReconnecting = false
     streamOutageRefreshRequested = false
+    usageFollowUpPending = false
+    quotaFollowUpPending = false
     streamRetryDelay = 0
     usageRetrying = false
     quotasRetrying = false
@@ -1581,6 +1607,8 @@ function M.new(adapters)
     stopStreamHandle()
     streamReconnecting = false
     streamOutageRefreshRequested = false
+    usageFollowUpPending = false
+    quotaFollowUpPending = false
     streamRetryDelay = 0
     usageRetrying = false
     quotasRetrying = false
