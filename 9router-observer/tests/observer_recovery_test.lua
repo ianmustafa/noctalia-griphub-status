@@ -615,6 +615,8 @@ do
   local recovered = h.data:snapshot()
   assertEqual(recovered.activity_freshness, "fresh", "valid snapshot restores freshness")
   assertEqual(recovered.reconnecting, false, "valid snapshot clears reconnecting")
+  respondStatsCycle(h, usagePayload(1))
+  respondEmptyQuotas(h)
 
   -- Malformed activeRequests object after a healthy stream behaves the same.
   h.setNow(2058)
@@ -1187,6 +1189,246 @@ do
   h.setNow(9002)
   h.data:update()
   assertEqual(h.data:snapshot().reconnecting, true, "fallback retry remains bounded and reported")
+end
+
+-- 9. A detected stream outage forces usage and quota refreshes despite a long
+-- polling interval; all three kinds recover with nonzero latency and real
+-- provider quota fixtures inside the one-minute target.
+do
+  local providersBody = {
+    connections = {
+      { id = "c1", provider = "openai", name = "OpenAI", isActive = true },
+      { id = "c2", provider = "antigravity", name = "Antigravity", isActive = true },
+    },
+  }
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120 } })
+  h.decoded["stats-a"] = usagePayload(5)
+  h.decoded["stats-b"] = usagePayload(8)
+  h.decoded["providers"] = providersBody
+  h.decoded["quota-c1-a"] = {
+    plan = "Pro",
+    quotas = { codex = { displayName = "Codex", used = 10, total = 100 } },
+  }
+  h.decoded["quota-c1-b"] = {
+    plan = "Pro",
+    quotas = { codex = { displayName = "Codex", used = 25, total = 100 } },
+  }
+  h.decoded["quota-c2-a"] = {
+    plan = "Free",
+    quotas = { gemini_session = { displayName = "Gemini", used = 5, total = 100 } },
+  }
+  h.decoded["quota-c2-b"] = {
+    plan = "Free",
+    quotas = { gemini_session = { displayName = "Gemini", used = 15, total = 100 } },
+  }
+  h.decoded["stream-a"] = {
+    activeRequests = { { model = "model-a", provider = "openai", count = 1 } },
+    recentRequests = {
+      { model = "model-a", provider = "openai", timestamp = "2026-12-28T10:00:00Z" },
+    },
+  }
+  h.decoded["stream-b"] = {
+    activeRequests = { { model = "model-b", provider = "openai", count = 1 } },
+    recentRequests = {
+      { model = "model-b", provider = "openai", timestamp = "2026-12-28T10:01:00Z" },
+    },
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local initialStream = h.streamCalls[1]
+  sendStreamFrame(initialStream, "stream-a")
+  for index, period in ipairs(ObserverData.PERIODS) do
+    h.setNow(1000 + index)
+    local call = pendingStats(h, period)
+    assertTrue(call ~= nil, "initial stats request for " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = "stats-a" })
+  end
+  h.setNow(1006)
+  local providers = providerRequests(h)[1].call
+  providers.done = true
+  providers.callback({ ok = true, status = 200, body = "providers" })
+  h.setNow(1007)
+  local c1 = pendingQuota(h, "c1")
+  c1.done = true
+  c1.callback({ ok = true, status = 200, body = "quota-c1-a" })
+  h.setNow(1008)
+  local c2 = pendingQuota(h, "c2")
+  c2.done = true
+  c2.callback({ ok = true, status = 200, body = "quota-c2-a" })
+  local baseline = h.data:snapshot()
+  assertEqual(baseline.activity_freshness, "fresh", "baseline activity fresh")
+  assertEqual(baseline.usage_freshness, "fresh", "baseline usage fresh")
+  assertEqual(baseline.quotas_freshness, "fresh", "baseline quotas fresh")
+  assertEqual(baseline.usage_updated_at, 1005, "baseline usage success time")
+  assertEqual(baseline.quota_fetched_at, 1008, "baseline quota success time")
+
+  h.setNow(1010)
+  initialStream.onClose({ ok = true, status = 200 })
+  local stale = h.data:snapshot()
+  assertEqual(stale.activity_freshness, "stale", "outage marks activity stale")
+  assertEqual(stale.reconnecting, true, "outage reports reconnecting")
+
+  -- The scheduled poll interval is 720 s at refresh_seconds=120, yet the next
+  -- update tick must force fresh usage and quota work.
+  h.setNow(1011)
+  h.data:update()
+  local forcedToday = pendingStats(h, "today")
+  assertTrue(forcedToday ~= nil, "stream outage forces usage refresh despite long poll interval")
+  local forcedProviders = providerRequests(h)[2] and providerRequests(h)[2].call
+  assertTrue(forcedProviders ~= nil and not forcedProviders.done,
+    "stream outage forces quota refresh despite long poll interval")
+
+  h.setNow(1012)
+  h.data:update()
+  assertEqual(#h.streamCalls, 2, "replacement stream starts after outage backoff")
+  local replacement = h.streamCalls[2]
+  h.setNow(1013)
+  sendStreamFrame(replacement, "stream-b")
+  assertEqual(h.data:snapshot().activity_freshness, "fresh", "replacement activity fresh at t=1013")
+
+  h.setNow(1014)
+  forcedProviders.done = true
+  forcedProviders.callback({ ok = true, status = 200, body = "providers" })
+  h.setNow(1015)
+  local retryC1 = pendingQuota(h, "c1")
+  assertTrue(retryC1 ~= nil, "forced quota refresh requests first account")
+  retryC1.done = true
+  retryC1.callback({ ok = true, status = 200, body = "quota-c1-b" })
+  h.setNow(1016)
+  local retryC2 = pendingQuota(h, "c2")
+  assertTrue(retryC2 ~= nil, "forced quota refresh requests second account")
+  retryC2.done = true
+  retryC2.callback({ ok = true, status = 200, body = "quota-c2-b" })
+
+  for index, period in ipairs(ObserverData.PERIODS) do
+    h.setNow(1016 + index)
+    local call = pendingStats(h, period)
+    assertTrue(call ~= nil, "forced stats request for " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = "stats-b" })
+  end
+
+  local recovered = h.data:snapshot()
+  assertEqual(recovered.activity_freshness, "fresh", "activity fresh after outage recovery")
+  assertEqual(recovered.usage_freshness, "fresh", "usage fresh after outage recovery")
+  assertEqual(recovered.quotas_freshness, "fresh", "quotas fresh after outage recovery")
+  assertEqual(recovered.reconnecting, false, "outage recovery clears reconnecting")
+  assertTrue(recovered.activity_updated_at >= 1013 and recovered.activity_updated_at <= 1021,
+    "activity success time records nonzero-latency recovery")
+  assertEqual(recovered.usage_updated_at, 1021, "usage success time records nonzero-latency refresh")
+  assertEqual(recovered.quota_fetched_at, 1016, "quota success time records nonzero-latency refresh")
+  assertEqual(recovered.period_totals.today.requests, 8, "forced usage refresh updates totals")
+  assertEqual(recovered.quotas[1].quotas[1].used, 25, "forced quota refresh updates first quota account")
+  assertEqual(recovered.quotas[2].quotas[1].used, 15, "forced quota refresh updates second quota account")
+  for _, label in ipairs({ "activity", "usage", "quotas" }) do
+    local at = label == "activity" and recovered.activity_updated_at
+      or (label == "usage" and recovered.usage_updated_at or recovered.quota_fetched_at)
+    assertTrue(at - 1010 <= 60, label .. " fresh within one minute of outage, got " .. tostring(at))
+  end
+end
+
+-- 10. A scheduled poll due while a usage or quota cycle is still in flight does
+-- not supersede the active cycle.
+do
+  local h = newHarness({ now = 2000, config = { refresh_seconds = 2 } })
+  h.decoded["stream-active"] = {
+    activeRequests = { { model = "cycle-model", provider = "openai", count = 1 } },
+    recentRequests = {
+      { model = "cycle-model", provider = "openai", timestamp = "2026-12-28T10:00:00Z" },
+    },
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  assertEqual(#statsRequests(h, "today"), 1, "initial usage cycle is active")
+  assertEqual(#providerRequests(h), 1, "initial quota cycle is active")
+  local initialToday = statsRequests(h, "today")[1].call
+  local initialProviders = providerRequests(h)[1].call
+
+  h.streamCalls[1].onClose({ ok = true, status = 200 })
+  h.setNow(2012)
+  h.data:update()
+  assertEqual(#statsRequests(h, "today"), 1, "scheduled usage poll does not supersede active cycle")
+  assertEqual(#providerRequests(h), 1, "scheduled quota poll does not supersede active cycle")
+  assertEqual(initialToday.done, false, "active usage request remains current")
+  assertEqual(initialProviders.done, false, "active provider request remains current")
+  assertEqual(#h.streamCalls, 2, "replacement stream still opens")
+
+  for index, period in ipairs(ObserverData.PERIODS) do
+    h.setNow(2012 + index)
+    local call = pendingStats(h, period)
+    assertTrue(call ~= nil, "active cycle continues with " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = {
+      totalRequests = 4, totalCost = 0.4, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    } })
+  end
+  h.setNow(2018)
+  initialProviders.done = true
+  initialProviders.callback({ ok = true, status = 200, body = { connections = {} } })
+  h.setNow(2019)
+  sendStreamFrame(h.streamCalls[2], "stream-active")
+  local completed = h.data:snapshot()
+  assertEqual(completed.usage_freshness, "fresh", "non-superseded usage cycle completes fresh")
+  assertEqual(completed.quotas_freshness, "fresh", "non-superseded quota cycle completes fresh")
+  assertEqual(completed.activity_freshness, "fresh", "replacement activity completes fresh")
+  assertEqual(completed.period_totals.today.requests, 4, "active cycle response applies")
+  assertEqual(#statsRequests(h, "today"), 1, "only one usage cycle ran")
+  assertEqual(#providerRequests(h), 1, "only one quota cycle ran")
+end
+
+-- 11. Failed quota refreshes preserve the displayed last successful update time.
+do
+  local providersBody = {
+    connections = {
+      { id = "c1", provider = "openai", name = "OpenAI", isActive = true },
+    },
+  }
+  local h = newHarness({ now = 3000, config = { refresh_seconds = 120 } })
+  h.decoded["providers"] = providersBody
+  h.decoded["quota-ok"] = {
+    plan = "Pro",
+    quotas = { codex = { displayName = "Codex", used = 10, total = 100 } },
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local providers = providerRequests(h)[1].call
+  providers.done = true
+  providers.callback({ ok = true, status = 200, body = "providers" })
+  local quota = pendingQuota(h, "c1")
+  quota.done = true
+  quota.callback({ ok = true, status = 200, body = "quota-ok" })
+  assertEqual(h.data:snapshot().quota_fetched_at, 3000, "baseline quota success time recorded")
+
+  h.setNow(3100)
+  assertTrue(h.data:refreshQuotas(), "quota refresh accepted")
+  local providersAgain = providerRequests(h)[2].call
+  h.setNow(3101)
+  providersAgain.done = true
+  providersAgain.callback({ ok = true, status = 200, body = "providers" })
+  local failingQuota = pendingQuota(h, "c1")
+  assertTrue(failingQuota ~= nil, "quota refresh requests account")
+  h.setNow(3102)
+  failingQuota.done = true
+  failingQuota.callback({ ok = false, status = 500, body = "" })
+  local failed = h.data:snapshot()
+  assertEqual(failed.quotas_freshness, "stale", "failed account refresh marks quotas stale")
+  assertEqual(failed.quota_fetched_at, 3000, "failed quota refresh keeps prior successful time")
+  assertEqual(failed.quotas_updated_at, 3000, "displayed quota success time does not advance on failure")
+  assertEqual(failed.quotas[1].quotas[1].used, 10, "failed refresh keeps last-known quota value")
+
+  local never = newHarness({ now = 4000, config = { refresh_seconds = 120 } })
+  never.decoded["providers"] = providersBody
+  never.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local firstProviders = providerRequests(never)[1].call
+  firstProviders.done = true
+  firstProviders.callback({ ok = true, status = 200, body = "providers" })
+  local firstQuota = pendingQuota(never, "c1")
+  firstQuota.done = true
+  firstQuota.callback({ ok = false, status = 500, body = "" })
+  local unavailable = never.data:snapshot()
+  assertEqual(unavailable.quota_fetched_at, nil, "never-successful quota refresh keeps no success time")
+  assertEqual(unavailable.quotas_updated_at, nil, "never-successful displayed quota time stays nil")
+  assertEqual(unavailable.quotas_freshness, "unavailable", "never-successful quota refresh stays unavailable")
 end
 
 print("observer recovery tests passed")

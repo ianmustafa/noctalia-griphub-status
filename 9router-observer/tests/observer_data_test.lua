@@ -503,7 +503,7 @@ do
   quotaB.callback({ ok = false, status = 0, body = "" })
   local state = h.data:snapshot()
   assertEqual(state.quotas_available, true, "quota snapshot is available")
-  assertEqual(state.quota_fetched_at, 300, "quota fetch time recorded")
+  assertEqual(state.quota_fetched_at, nil, "partial failed quota refresh does not record a successful snapshot time")
   assertEqual(#state.quotas, 3, "active connections retained in provider order")
   assertEqual(state.quotas[1].id, "conn-a", "first provider keeps first connection")
   assertEqual(state.quotas[2].id, "conn-d", "first provider keeps second connection")
@@ -702,19 +702,46 @@ do
   local providersCalls = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)
   assertEqual(#providersCalls, 2, "manual refresh starts fresh quota requests")
   h.decoded["stale"] = { totalRequests = 99, totalCost = 1, totalPromptTokens = 1, totalCompletionTokens = 1, totalCachedTokens = 0 }
+  h.decoded["live"] = { activeRequests = {}, recentRequests = {} }
   oldStats.callback({ ok = true, status = 200, body = "stale" })
   oldProviders.callback({ ok = true, status = 200, body = "stale" })
   assertNil(h.data:snapshot().period_totals.today, "superseded stats callback is ignored")
   assertEqual(h.data:snapshot().quotas_available, false, "superseded quota callback is ignored")
 
   -- Periodic poll interval is max(6, refresh_seconds * 6): 30s for the default 5s.
+  -- The scheduled poll does not supersede the active refresh cycle.
   local beforePollStats = #findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end)
-  h.setNow(129)
-  h.data:update()
-  assertEqual(#findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end), beforePollStats, "poll not due before interval")
   h.setNow(130)
   h.data:update()
-  assertEqual(#findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end), beforePollStats + 1, "poll runs at interval")
+  assertEqual(#findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end), beforePollStats,
+    "active refresh cycle is not superseded by a scheduled poll")
+
+  -- Complete the refresh cycle so the next poll deadline is scheduled normally.
+  for _, period in ipairs(ObserverData.PERIODS) do
+    local requests = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+    end)
+    local call = requests[#requests] and requests[#requests].call
+    assertTrue(call ~= nil, "refresh placed stats request for " .. period)
+    call.callback({ ok = true, status = 200, body = "stale" })
+  end
+  local providerCalls = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)
+  providerCalls[#providerCalls].call.callback({ ok = true, status = 200, body = { connections = {} } })
+
+  h.setNow(150)
+  local liveStream = h.streamCalls[2]
+  liveStream.onLine("data: live")
+  liveStream.onLine("")
+  liveStream.onLine(": ping")
+  liveStream.onLine("")
+  h.setNow(159)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end), beforePollStats,
+    "poll not due before interval")
+  h.setNow(160)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end), beforePollStats + 1,
+    "poll runs at interval after active cycle completes")
   h.data:stop()
   assertEqual(h.data:refresh(), false, "stopped data controller does not refresh")
   local stoppedStream = h.streamCalls[#h.streamCalls]
@@ -730,6 +757,20 @@ end
 do
   local h = newHarness({ now = 50, config = { refresh_seconds = 2, busy_hold_seconds = 3 } })
   h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  for _, period in ipairs(ObserverData.PERIODS) do
+    local requests = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+    end)
+    local call = requests[#requests] and requests[#requests].call
+    assertTrue(call ~= nil, "initial stats request for " .. period)
+    call.callback({ ok = true, status = 200, body = {
+      totalRequests = 1, totalCost = 0, totalPromptTokens = 1,
+      totalCompletionTokens = 1, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    } })
+  end
+  local initialProviders = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+  initialProviders.callback({ ok = true, status = 200, body = { connections = {} } })
   h.setNow(61)
   h.data:update()
   assertEqual(#findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end), 1, "short refresh interval waits at least six seconds")
@@ -845,6 +886,120 @@ do
   assertEqual(beforeUpdate.active_requests[1].model, "active-1", "earlier snapshot keeps its active request")
   assertEqual(beforeUpdate.recent_requests[1].model, "recent-1", "earlier snapshot keeps its recent request")
   assertEqual(snap2.active_requests[1].model, "active-1", "other snapshot remains isolated from live updates")
+end
+
+-- 12. REST snapshots reconcile a dropped stream completion event without
+-- letting an older REST response overwrite a newer stream snapshot.
+do
+  local function activitySnapshot(activeModel, recentModel, timestamp)
+    local active = {}
+    if activeModel ~= nil then
+      active[1] = { model = activeModel, provider = "openai", count = 1 }
+    end
+    local recent = {}
+    if recentModel ~= nil then
+      recent[1] = { model = recentModel, provider = "openai", timestamp = timestamp }
+    end
+    return { activeRequests = active, recentRequests = recent }
+  end
+  local function statsSnapshot(requests, activeModel, recentModel, timestamp)
+    local active = {}
+    if activeModel ~= nil then
+      active[1] = { model = activeModel, provider = "openai", count = 1 }
+    end
+    local recent = {}
+    if recentModel ~= nil then
+      recent[1] = { model = recentModel, provider = "openai", timestamp = timestamp }
+    end
+    return {
+      totalRequests = requests,
+      totalCost = 0.5,
+      totalPromptTokens = 10,
+      totalCompletionTokens = 5,
+      totalCachedTokens = 0,
+      activeRequests = active,
+      recentRequests = recent,
+      byModel = {},
+    }
+  end
+
+  local function findPendingStats(h, period)
+    local list = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+    end)
+    for _, item in ipairs(list) do
+      if not item.call.done then return item.call end
+    end
+    return nil
+  end
+  local function respondStatsCycle(h, payload)
+    for _, period in ipairs(ObserverData.PERIODS) do
+      local call = findPendingStats(h, period)
+      assertTrue(call ~= nil, "pending stats request for " .. period)
+      call.done = true
+      call.callback({ ok = true, status = 200, body = payload })
+    end
+  end
+  local function respondEmptyQuotas(h)
+    local providers = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/providers"
+    end)
+    local call = providers[#providers] and providers[#providers].call
+    assertTrue(call ~= nil and not call.done, "pending provider request")
+    call.done = true
+    call.callback({ ok = true, status = 200, body = { connections = {} } })
+  end
+  local function sendStreamFrame(stream, dataKey)
+    stream.onLine("data: " .. dataKey)
+    stream.onLine("")
+  end
+
+  local h = newHarness({
+    now = 1000,
+    decodeTable = {
+      ["stream-running"] = activitySnapshot("stream-active", "stream-active", "2026-12-28T10:00:00Z"),
+      ["stream-newer"] = activitySnapshot("stream-newer", "stream-newer", "2026-12-28T10:02:00Z"),
+    },
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  respondStatsCycle(h, statsSnapshot(1, nil, nil, nil))
+  respondEmptyQuotas(h)
+  local stream = h.streamCalls[1]
+  sendStreamFrame(stream, "stream-running")
+  local running = h.data:snapshot()
+  assertEqual(running.active_requests[1].model, "stream-active", "stream active request is live")
+  assertEqual(running.busy, true, "stream active request is busy")
+
+  -- A dropped completion event leaves the old active request in place until
+  -- the next REST snapshot reconciles it.
+  h.setNow(1030)
+  h.data:update()
+  respondEmptyQuotas(h)
+  respondStatsCycle(h, statsSnapshot(2, nil, "rest-completed", "2026-12-28T10:01:00Z"))
+  local reconciled = h.data:snapshot()
+  assertEqual(#reconciled.active_requests, 0, "REST latest clears dropped stream completion")
+  assertEqual(reconciled.busy, false, "REST completion clears busy state")
+  assertEqual(reconciled.last_model, "rest-completed", "REST completion advances last model")
+  assertEqual(reconciled.recent_requests[1].model, "rest-completed", "REST completion updates recent request")
+  assertEqual(reconciled.activity_freshness, "fresh", "reconciled activity remains fresh")
+
+  -- If a stream snapshot arrives after REST dispatch, the older REST response
+  -- cannot overwrite the newer stream state.
+  h.setNow(1050)
+  stream.onLine(": ping")
+  stream.onLine("")
+  h.setNow(1060)
+  h.data:update()
+  local olderRest = findPendingStats(h, "today")
+  assertTrue(olderRest ~= nil, "poll stat request started before newer stream snapshot")
+  sendStreamFrame(stream, "stream-newer")
+  olderRest.done = true
+  olderRest.callback({ ok = true, status = 200, body = statsSnapshot(99, "stale-rest", "stale-rest", "2026-12-28T09:59:00Z") })
+  local race = h.data:snapshot()
+  assertEqual(race.active_requests[1].model, "stream-newer", "newer stream snapshot is not overwritten by older REST")
+  assertEqual(race.last_model, "stream-newer", "newer stream recent state is not overwritten by older REST")
+  assertEqual(race.busy, true, "newer stream active state remains busy")
+  assertEqual(race.period_totals.today.requests, 99, "newer REST totals still apply independently")
 end
 
 print("observer data tests passed")

@@ -429,17 +429,24 @@ do
   stream2.onLine("data: stream-recovery-2")
   stream2.onLine("")
   assertEqual(h.controller:getState().activity_freshness, "fresh", "reconnected stream fresh")
+  -- The stream outage forces usage and quota refresh even with a long poll interval.
+  h.setNow(515)
+  respondProvidersEmpty()
+  respondStats(3)
+  assertEqual(h.controller:getState().usage_freshness, "fresh", "forced refresh restores usage")
 
   -- Advance to the next usage poll with heartbeat evidence, then let the
   -- request stall past its watchdog.
-  h.setNow(1220)
+  h.setNow(1235)
   stream2.onLine(": ping")
   stream2.onLine("")
   h.controller:update()
   respondProvidersEmpty()
   local stalled = pendingStats("today")
   assertTrue(stalled ~= nil, "periodic usage poll starts")
-  h.setNow(1258)
+  stream2.onLine(": ping")
+  stream2.onLine("")
+  h.setNow(1273)
   h.controller:update()
   local stalledState = h.controller:getState()
   assertEqual(stalledState.usage_freshness, "stale", "watchdog stale usage published")
