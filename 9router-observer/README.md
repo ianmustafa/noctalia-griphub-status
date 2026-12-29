@@ -172,7 +172,11 @@ shorter current `429` never shortens an already longer recorded cooldown. A
 late `429` from a curl that was already dispatched before logout or a newer
 generation keeps its generic rate-limit metadata (never response bodies,
 cookies or credentials), and the controller records that cooldown before
-resuming any pending login. A manual replacement accepted during the deadline still replaces the in-memory
+resuming any pending login. The scope deadline is rechecked after asynchronous
+temporary-file allocation and again immediately before curl dispatch; if a
+cooldown arrived during allocation, the login is deferred without sending and
+its temporary payload is released. An overlapping successful login preserves
+any still-unexpired cooldown rather than clearing it. A manual replacement accepted during the deadline still replaces the in-memory
 credential and guard but waits to be submitted until the deadline, rather than
 being lost. A same-server configuration reload reuses the current in-memory
 credential when no saved credential can safely be reloaded, including an
@@ -193,9 +197,14 @@ scope settles that scope's guard even after switching to another server,
 without updating the current server's UI; a late store after remember is turned
 off or auth mode changes also settles only the scope guard and never updates
 current UI state. Save attempts are tracked independently from warning/display
-status: a same-server reload with an existing erase warning still attempts to
-save a successful replacement login, while a genuinely pending or failed save
-for the same credential is not duplicated.
+status and scoped to the replacement token: a same-server reload with an
+existing erase warning still attempts to save a successful replacement login,
+a prior credential's failed save is not conflated with a newer replacement, and
+a genuinely pending or failed save for the same credential is not duplicated.
+If the keyring write succeeds but erase/superseded marker removal cannot be
+confirmed, the credential is not reported as stored or remembered and the
+failed warning persists; renewal retries marker cleanup without rewriting the
+password and reports saved only after marker absence is confirmed.
 
 An explicitly rejected password stops automatic submission and leaves the panel
 prompting for correction. Entering a replacement password starts a fresh login
@@ -274,11 +283,14 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   activity sequence/epoch capture occurs when the request actually dispatches
   rather than when it was enqueued behind a saturated pool. A transport
   failure cancels quota requests that are queued but not yet started so their
-  callbacks cannot dispatch later. If a quota account callback is lost and the
-  35 s watchdog fires, completed account results are still finalized, unresolved
-  accounts are marked stale when prior data exists (unavailable otherwise), the
-  partial snapshot retries with normal backoff, and late callbacks are ignored.
-  At most 6 real data HTTP requests may
+  callbacks cannot dispatch later. Quota account requests are expired
+  individually on their own 35 s deadline: an older timed-out request is marked
+  stale when prior data exists (unavailable otherwise) while a newer in-flight
+  healthy account request continues and can still finish fresh; the partial
+  snapshot retries with normal backoff and late expired callbacks are ignored.
+  Expired physical requests remain counted until the host callback releases
+  their slot, preserving the concurrency cap. A provider-list request timeout
+  still fails the cycle. At most 6 real data HTTP requests may
   be outstanding at once across sessions and generations. Superseded callbacks
   are ignored by generation invalidation, and their physical slots stay
   occupied until the host request callback arrives (or dispatch is rejected);
@@ -322,7 +334,11 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   entry (tracked as a multiset across the bounded supported 20-entry server
   feed, separate from the 15 displayed rows), not merely a changed first row,
   so same-millisecond historical row reordering across the display cutoff does
-  not create false busy. A detected stream outage forces usage and quota refreshes even
+  not create false busy. When the 20-row window is saturated, a same-timestamp
+  unseen row can also be a historical window shift between 0.6.5 full-stats
+  and lightweight snapshot orderings; detection is conservative in that
+  ambiguity and only treats strictly newer timestamps (or new rows in an
+  unsaturated feed) as unambiguous completions. A detected stream outage forces usage and quota refreshes even
   with a long
   refresh interval, once per outage episode; if an outage coincides with an
   active usage or quota cycle, one follow-up per kind is queued and its due time
@@ -337,10 +353,12 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   Failed refreshes preserve last-known values marked stale; never-fetched
   values stay unavailable rather than becoming zero, and a failed quota or
   partially failed usage cycle does not advance the displayed aggregate
-  last-successful-update time. Provider-list failures after a first quota
-  cycle in which every account timed out or failed keep quotas unavailable
-  (not stale) when no quota values were ever fetched, even though account rows
-  exist from the provider list. Availability follows actual retained period
+  last-successful-update time. Quota availability is derived from actual values
+  in the currently retained account rows, not from a historical display
+  timestamp: provider-list failures after all-new accounts never fetched keep
+  quotas unavailable (not stale), and a removed account's old
+  `quota_fetched_at` is preserved separately for display without flipping new
+  never-fetched accounts to stale. Availability follows actual retained period
   data, so a partial first usage cycle with at least one valid period is stale
   (not unavailable) while its aggregate success time can remain unset. Stream
   failure or
@@ -721,8 +739,10 @@ silent stream stalls, request watchdogs, late/superseded responses, partial
 usage and quota failures (including watchdog-finalized quota partials, FIFO
 queued work, transport abort of queued quota requests, fresh-dispatch usage
 activity capture, 20-entry recent-feed cutoff reordering, MiniMax nested
-M Plan error rows, and never-fetched quota availability after provider
-failure), paced retry backoff, failed remembered-password
+M Plan error rows, per-request quota request expiry with newer in-flight success,
+saturated equal-timestamp recent-window ambiguity, and removed-account display
+timestamp isolation from never-fetched quota availability), paced retry
+backoff, failed remembered-password
 lookup recovery when secret storage becomes available after cold boot,
 `secret-tool` exit-1 service-error retries and clean missing-entry non-retry,
 lost lookup-callback timeout backoff and reserved manual-login capacity
@@ -731,6 +751,8 @@ wall-clock no-resume wake fallback, wakes, network interruptions and
 capped-backoff recovery across reachability against the one-minute
 fresh-status target including update-tick granularity, repeated refreshes with
 bounded real HTTP/auth concurrency, metadata-only secret absence confirmation,
-late rate-limit preservation/ordering, durable guard rechecks, and save-attempt
+late rate-limit preservation/ordering, dispatch-time cooldown deferral,
+overlapping-success cooldown retention, token-scoped save attempts, marker
+cleanup retry without password rewrite, durable guard rechecks, and save-attempt
 tracking. External commands declared in `plugin.toml` are `curl`,
 `secret-tool`, `gdbus` and `xdg-open`; `secret-tool` is optional at runtime.
