@@ -552,6 +552,7 @@ function M.new(adapters)
   local seenRecentCounts = {}
   local seenRecentFeedSize = 0
   local seenRecentMaxTimestamp = ""
+  local seenRecentSaturated = false
   local streamAwaitingSnapshot = false
   local streamSnapshotSince = nil
   local streamSnapshotSeq = 0
@@ -612,9 +613,11 @@ function M.new(adapters)
   local function updateQuotaWatchdogStart()
     local earliest = nil
     for _, entry in pairs(quotaCycleHandles) do
-      local startedAt = type(entry) == "table" and entry.startedAt or entry
-      if type(startedAt) == "number" and (earliest == nil or startedAt < earliest) then
-        earliest = startedAt
+      local deadlineStart = type(entry) == "table"
+        and (entry.startedAt or entry.queuedAt) or entry
+      if type(deadlineStart) == "number"
+        and (earliest == nil or deadlineStart < earliest) then
+        earliest = deadlineStart
       end
     end
     quotaRequestStartedAt = earliest
@@ -622,7 +625,20 @@ function M.new(adapters)
 
   local function trackQuotaHandle(handle, startedAt, onTimeout)
     if handle ~= nil then
-      quotaCycleHandles[handle] = { startedAt = startedAt, onTimeout = onTimeout }
+      quotaCycleHandles[handle] = {
+        startedAt = startedAt,
+        onTimeout = onTimeout,
+      }
+    end
+    updateQuotaWatchdogStart()
+  end
+
+  local function trackQueuedQuotaHandle(handle, queuedAt, onTimeout)
+    if handle ~= nil then
+      quotaCycleHandles[handle] = {
+        queuedAt = queuedAt,
+        onTimeout = onTimeout,
+      }
     end
     updateQuotaWatchdogStart()
   end
@@ -807,6 +823,7 @@ function M.new(adapters)
     seenRecentCounts = {}
     seenRecentFeedSize = 0
     seenRecentMaxTimestamp = ""
+    seenRecentSaturated = false
     state.active_requests = {}
     state.active_providers = {}
     lastArrivalAt = nil
@@ -1066,25 +1083,28 @@ function M.new(adapters)
         local recentFeed = normRecent(data.recentRequests, MAX_RECENT_FEED)
         local incomingCounts, incomingMaxTimestamp, incomingTimestamps =
           buildRecentFeedStats(recentFeed)
-        local previousWasFull = seenRecentFeedSize >= MAX_RECENT_FEED
+        local historyWindowed = seenRecentSaturated
+          or seenRecentFeedSize >= MAX_RECENT_FEED
+          or #recentFeed >= MAX_RECENT_FEED
         if not seenPrimed then
           seenPrimed = true
           seenRecentCounts = incomingCounts
           seenRecentFeedSize = #recentFeed
           seenRecentMaxTimestamp = incomingMaxTimestamp
+          seenRecentSaturated = #recentFeed >= MAX_RECENT_FEED
           lastArrivalAt = nil
         else
           local hasNewCompletion = false
           for signature, count in pairs(incomingCounts) do
             if count > (seenRecentCounts[signature] or 0) then
-              if not previousWasFull then
+              if not historyWindowed then
                 hasNewCompletion = true
                 break
               end
-              -- In a saturated 20-row window, a same-timestamp unseen row can
-              -- be a historical row shifted in between 0.6.5 full and
-              -- lightweight orderings. Only a strictly newer timestamp is
-              -- unambiguous; ambiguous shifts stay conservatively quiet.
+              -- A saturated (ever-windowed) history can shift unseen
+              -- same-timestamp rows between 0.6.5 full and lightweight
+              -- orderings, even through a short 19-row frame. Only a strictly
+              -- newer timestamp is unambiguous; ambiguous shifts stay quiet.
               local timestamp = incomingTimestamps[signature] or ""
               if timestamp ~= "" and (seenRecentMaxTimestamp == ""
                 or timestamp > seenRecentMaxTimestamp) then
@@ -1095,6 +1115,7 @@ function M.new(adapters)
           end
           seenRecentCounts = incomingCounts
           seenRecentFeedSize = #recentFeed
+          if #recentFeed >= MAX_RECENT_FEED then seenRecentSaturated = true end
           if incomingMaxTimestamp > seenRecentMaxTimestamp then
             seenRecentMaxTimestamp = incomingMaxTimestamp
           end
@@ -1148,9 +1169,27 @@ function M.new(adapters)
 
   local function isUnsupportedQuotaResponse(quotaData, provider)
     return type(quotaData) == "table"
-      and type(quotaData.quotas) ~= "table"
       and quotaData.error == nil
       and isKnownUnsupportedQuotaMessage(quotaData.message, provider)
+  end
+
+  local TRANSIENT_QUOTA_MESSAGE_MARKERS = {
+    "error", "failed", "unable", "timeout", "timed out", "unavailable",
+    "not available", "expired", "invalid", "unexpected", "rejected",
+    "denied", "not json", "missing",
+  }
+
+  local function hasTransientQuotaError(quotaData, provider)
+    if type(quotaData) ~= "table" then return false end
+    if quotaData.error ~= nil then return true end
+    if type(quotaData.message) ~= "string" then return false end
+    if isKnownUnsupportedQuotaMessage(quotaData.message, provider) then return false end
+    local text = trim(quotaData.message):lower()
+    if text == "" then return false end
+    for _, marker in ipairs(TRANSIENT_QUOTA_MESSAGE_MARKERS) do
+      if text:find(marker, 1, true) ~= nil then return true end
+    end
+    return false
   end
 
   local function hasNestedQuotaError(quotaData, provider)
@@ -1353,6 +1392,7 @@ function M.new(adapters)
         for _, record in ipairs(launched) do
           if not record.delivered and not record.started and record.handle ~= nil then
             record.delivered = true
+            releaseQuotaHandle(record.handle)
             record.handle.abandon()
             failItem(record.item, reason)
             inFlight = inFlight - 1
@@ -1383,6 +1423,8 @@ function M.new(adapters)
           item = item,
           handle = nil,
           started = false,
+          startedAt = nil,
+          queuedAt = nil,
           delivered = false,
         }
         launched[#launched + 1] = record
@@ -1392,11 +1434,26 @@ function M.new(adapters)
           releaseQuotaHandle(record.handle)
           if gen ~= generation or qgen ~= quotaGeneration or cycleDone then return end
           inFlight = inFlight - 1
+          if record.startedAt ~= nil
+            and now() - record.startedAt > REQUEST_TIMEOUT_SECONDS then
+            failItem(item, "Timed out waiting for quota data")
+            if not aborted then launchMore() end
+            maybeFinish()
+            return
+          end
           local responseStatusValue = responseStatus(quotaResponse)
           local quotaData = responseStatusValue ~= nil and decodeBody(quotaResponse) or nil
-          local succeeded = type(quotaData) == "table" and type(quotaData.quotas) == "table"
-          if succeeded and hasNestedQuotaError(quotaData, item.provider) then
-            succeeded = false
+          local succeeded = false
+          local unsupported = false
+          if type(quotaData) == "table" then
+            unsupported = isUnsupportedQuotaResponse(quotaData, item.provider)
+            if not unsupported and type(quotaData.quotas) == "table" then
+              succeeded = true
+              if hasTransientQuotaError(quotaData, item.provider)
+                or hasNestedQuotaError(quotaData, item.provider) then
+                succeeded = false
+              end
+            end
           end
           if succeeded then
             local entry = baseEntry(item)
@@ -1408,7 +1465,7 @@ function M.new(adapters)
             entry.updated_at = now()
             resolvedItems[item] = true
             results[#results + 1] = entry
-          elseif responseStatusValue ~= nil and isUnsupportedQuotaResponse(quotaData, item.provider) then
+          elseif unsupported then
             -- Known 9Router 0.6.5 unsupported responses stay local and
             -- unavailable without staling or retrying the whole snapshot.
             resolvedItems[item] = true
@@ -1430,21 +1487,34 @@ function M.new(adapters)
           releaseQuotaHandle(record.handle)
           if gen ~= generation or qgen ~= quotaGeneration or cycleDone then return end
           inFlight = inFlight - 1
-          failItem(item, "Timed out waiting for quota data")
-          if not aborted then launchMore() end
+          local reason = "Timed out waiting for quota data"
+          failItem(item, reason)
+          if not record.started then
+            -- A request that never reached dispatch means the queue is
+            -- blocked behind physical slots this cycle cannot free; finalize
+            -- unlaunched/queued work now without touching active slots.
+            abortRemaining(reason)
+          elseif not aborted then
+            launchMore()
+          end
           maybeFinish()
         end
         inFlight = inFlight + 1
+        record.queuedAt = now()
         local handle = submitHttp("quota-account:" .. id, quotaRequest, quotaComplete,
           function()
             return gen == generation and qgen == quotaGeneration and not cycleDone
           end,
           function(startedAt, startedHandle)
             record.started = true
+            record.startedAt = startedAt
             record.handle = startedHandle
             trackQuotaHandle(startedHandle, startedAt, expireRequest)
           end)
         if record.handle == nil then record.handle = handle end
+        if not record.started and record.handle ~= nil then
+          trackQueuedQuotaHandle(record.handle, record.queuedAt, expireRequest)
+        end
       end
 
       launchMore = function()
@@ -1655,6 +1725,21 @@ function M.new(adapters)
           if type(value) ~= "string" then return end
           providers[index] = value
         end
+        local activeSet = {}
+        for _, provider in ipairs(providers) do
+          if provider ~= "" then activeSet[provider:lower()] = true end
+        end
+        local kept = {}
+        for _, request in ipairs(state.active_requests) do
+          local provider = tostring(request.provider or "")
+          local normalized = provider:lower()
+          -- 0.6.5 getActiveProviders() omits falsy/missing providers, so
+          -- unknown/blank rows cannot be proven inactive by this event.
+          if provider == "" or normalized == "unknown" or activeSet[normalized] then
+            kept[#kept + 1] = request
+          end
+        end
+        state.active_requests = kept
         state.active_providers = providers
         changed()
         return
@@ -1767,6 +1852,7 @@ function M.new(adapters)
     seenRecentCounts = {}
     seenRecentFeedSize = 0
     seenRecentMaxTimestamp = ""
+    seenRecentSaturated = false
     streamReconnecting = false
     streamOutageRefreshRequested = false
     usageFollowUpPending = false
@@ -1835,6 +1921,7 @@ function M.new(adapters)
     seenRecentCounts = {}
     seenRecentFeedSize = 0
     seenRecentMaxTimestamp = ""
+    seenRecentSaturated = false
     nextUsageAt = nil
     nextQuotaAt = nil
     nextStreamAt = 0
@@ -1955,8 +2042,10 @@ function M.new(adapters)
     if quotaCycleActive then
       local expired = {}
       for handle, entry in pairs(quotaCycleHandles) do
-        local startedAt = type(entry) == "table" and entry.startedAt or entry
-        if type(startedAt) == "number" and current - startedAt > REQUEST_TIMEOUT_SECONDS then
+        local deadlineStart = type(entry) == "table"
+          and (entry.startedAt or entry.queuedAt) or entry
+        if type(deadlineStart) == "number"
+          and current - deadlineStart > REQUEST_TIMEOUT_SECONDS then
           expired[#expired + 1] = {
             handle = handle,
             onTimeout = type(entry) == "table" and entry.onTimeout or nil,

@@ -2023,6 +2023,7 @@ do
   -- of the same 21 equal-timestamp historical completions.
   h.decoded["window-full-1"] = frame(21, 2, -1)
   h.decoded["window-light"] = frame(1, 20, 1)
+  h.decoded["window-short"] = frame(20, 2, -1)
   h.decoded["window-full-2"] = frame(21, 2, -1)
   local newerFrame = frame(21, 3, -1, { [21] = "2026-12-28T10:00:00.001Z" })
   h.decoded["window-newer"] = newerFrame
@@ -2040,10 +2041,15 @@ do
   assertEqual(afterLight.busy, false, "equal-timestamp lightweight window shift does not create busy")
   assertEqual(afterLight.recent_requests[1].model, "window-model-1",
     "lightweight window still updates displayed recent rows")
+  h.setNow(1008)
+  send("window-short")
+  local afterShort = h.data:snapshot()
+  assertEqual(afterShort.busy, false, "short 19-row window stays quiet")
   h.setNow(1010)
   send("window-full-2")
   local afterFull = h.data:snapshot()
-  assertEqual(afterFull.busy, false, "shifting back to equal-timestamp full window stays quiet")
+  assertEqual(afterFull.busy, false,
+    "20-to-19-to-20 same-history window keeps equal-timestamp guard")
   assertEqual(afterFull.recent_requests[1].model, "window-model-21",
     "full window updates displayed recent rows")
   h.setNow(1015)
@@ -2111,6 +2117,273 @@ do
   assertEqual(afterFailure.quota_fetched_at, 1000,
     "display timestamp remains preserved separately after provider failure")
   assertEqual(afterFailure.quotas[1].available, false, "new account still has no quota values")
+end
+
+-- 30. OpenRouter HTTP 200 quotas:{} with a transient top-level error message
+-- preserves stale rows and retries instead of reporting fresh empty quotas.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.decoded["openrouter-stream"] = { activeRequests = {}, recentRequests = {} }
+  h.streamCalls[1].onLine("data: openrouter-stream")
+  h.streamCalls[1].onLine("")
+  local function pending(url)
+    local list = findHttp(h, function(request) return request.url == url end)
+    for index = #list, 1, -1 do
+      if not list[index].call.done then return list[index].call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    assertTrue(call ~= nil, "expected pending OpenRouter response")
+    call.done = true
+    call.callback(response)
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  local quotaUrl = "http://localhost:20128/api/usage/or-1"
+  local connections = {
+    connections = { { id = "or-1", provider = "openrouter", name = "OpenRouter", isActive = true } },
+  }
+  respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+  respond(pending(quotaUrl), { ok = true, status = 200, body = {
+    plan = "OpenRouter",
+    quotas = { credits = { displayName = "Credits", used = 3, total = 10 } },
+  } })
+  local baseline = h.data:snapshot()
+  assertEqual(baseline.quotas[1].available, true, "OpenRouter baseline available")
+  assertEqual(baseline.quotas[1].quotas[1].used, 3, "OpenRouter baseline row present")
+
+  local expectedUsed = 3
+  for index, message in ipairs({
+    "Unable to fetch OpenRouter usage right now. (connect ECONNREFUSED)",
+    "OpenRouter usage API error (503)",
+  }) do
+    h.setNow(1100 + index * 100)
+    assertTrue(h.data:refreshQuotas(), "OpenRouter transient refresh accepted " .. tostring(index))
+    respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+    respond(pending(quotaUrl), { ok = true, status = 200, body = {
+      plan = "OpenRouter", quotas = {}, message = message,
+    } })
+    local failed = h.data:snapshot()
+    assertEqual(failed.quotas[1].available, true,
+      "OpenRouter transient error preserves last-known account " .. tostring(index))
+    assertEqual(failed.quotas[1].freshness, "stale",
+      "OpenRouter transient error marks account stale " .. tostring(index))
+    assertEqual(failed.quotas[1].quotas[1].used, expectedUsed,
+      "OpenRouter transient error preserves prior rows " .. tostring(index))
+    assertEqual(failed.quotas_freshness, "stale",
+      "OpenRouter transient error makes quota snapshot stale " .. tostring(index))
+    assertTrue(failed.quotas_reason ~= nil, "OpenRouter transient error records reason")
+    assertTrue(not contains(failed.quotas_reason or "", "ECONNREFUSED"),
+      "OpenRouter raw message detail not exposed")
+    assertTrue(not contains(failed.quotas_reason or "", "503"),
+      "OpenRouter status detail not exposed")
+    assertEqual(failed.reconnecting, true, "OpenRouter transient error enters retry state")
+
+    local retryTime = 1100 + index * 100 + 2
+    h.setNow(retryTime)
+    h.streamCalls[1].onLine(": ping")
+    h.streamCalls[1].onLine("")
+    h.data:update()
+    local retryProviders = pending(providersUrl)
+    assertTrue(retryProviders ~= nil, "OpenRouter transient error retries provider list")
+    respond(retryProviders, { ok = true, status = 200, body = connections })
+    respond(pending(quotaUrl), { ok = true, status = 200, body = {
+      plan = "OpenRouter",
+      quotas = { credits = { displayName = "Credits", used = 4 + index, total = 10 } },
+    } })
+    expectedUsed = 4 + index
+  end
+  -- A genuinely empty successful OpenRouter response without an error message
+  -- may still be fresh.
+  h.setNow(1500)
+  assertTrue(h.data:refreshQuotas(), "OpenRouter empty success refresh accepted")
+  respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+  respond(pending(quotaUrl), { ok = true, status = 200, body = { plan = "OpenRouter", quotas = {} } })
+  local emptySuccess = h.data:snapshot()
+  assertEqual(emptySuccess.quotas_freshness, "fresh", "empty success without message stays fresh")
+  assertEqual(emptySuccess.quotas[1].available, true, "empty success account fresh")
+  assertEqual(#emptySuccess.quotas[1].quotas, 0, "empty success has no fabricated rows")
+end
+
+-- 31. Named activity provider lists conservatively clear stale active rows for
+-- providers no longer active per 9Router 0.6.5 semantics.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120, busy_hold_seconds = 12 } })
+  h.decoded["activity-prime"] = {
+    activeRequests = {
+      { model = "live-antigravity", provider = "antigravity", count = 1 },
+      { model = "live-openai", provider = "openai", count = 1 },
+      { model = "live-unknown", provider = "unknown", count = 1 },
+      { model = "live-blank", provider = "", count = 1 },
+    },
+    recentRequests = {},
+  }
+  h.decoded["activity-listed"] = { "antigravity" }
+  h.decoded["activity-empty"] = {}
+  h.decoded["activity-openai-only"] = {
+    activeRequests = {
+      { model = "live-openai-only", provider = "openai", count = 1 },
+    },
+    recentRequests = {},
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function sendFrame(payloadKey, eventName)
+    if eventName ~= nil then stream.onLine("event: " .. eventName) end
+    stream.onLine("data: " .. payloadKey)
+    stream.onLine("")
+  end
+  sendFrame("activity-prime", nil)
+  assertEqual(#h.data:snapshot().active_requests, 4, "initial active snapshot has four rows")
+  assertEqual(h.data:snapshot().busy, true, "active rows mark busy")
+  sendFrame("activity-listed", "activity")
+  local listed = h.data:snapshot()
+  assertEqual(#listed.active_providers, 1, "named activity records listed providers")
+  assertEqual(listed.active_providers[1], "antigravity", "listed provider name kept")
+  local listedModels = {}
+  for _, request in ipairs(listed.active_requests) do listedModels[request.model] = true end
+  assertTrue(listedModels["live-antigravity"] == true, "active listed provider row kept")
+  assertEqual(listedModels["live-openai"], nil, "inactive openai row cleared by named activity")
+  assertTrue(listedModels["live-unknown"] == true, "unknown provider row preserved conservatively")
+  assertTrue(listedModels["live-blank"] == true, "blank provider row preserved conservatively")
+  sendFrame("activity-empty", "activity")
+  local empty = h.data:snapshot()
+  assertEqual(#empty.active_providers, 0, "empty named activity clears provider list")
+  local emptyModels = {}
+  for _, request in ipairs(empty.active_requests) do emptyModels[request.model] = true end
+  assertEqual(emptyModels["live-antigravity"], nil, "empty named activity clears known provider row")
+  assertTrue(emptyModels["live-unknown"] == true, "empty named activity preserves unknown provider row")
+  assertTrue(emptyModels["live-blank"] == true, "empty named activity preserves blank provider row")
+  sendFrame("activity-openai-only", nil)
+  assertEqual(h.data:snapshot().busy, true, "fresh openai active snapshot marks busy")
+  sendFrame("activity-empty", "activity")
+  local cleared = h.data:snapshot()
+  assertEqual(#cleared.active_requests, 0, "empty named activity clears known active rows")
+  assertEqual(cleared.busy, false, "clearing active rows clears busy state")
+end
+
+-- 32. When all physical HTTP slots are blocked, queued quota accounts expire on
+-- their queue deadline and completed partial successes still publish.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 2 } })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.decoded["blocked-stream"] = { activeRequests = {}, recentRequests = {} }
+  h.streamCalls[1].onLine("data: blocked-stream")
+  h.streamCalls[1].onLine("")
+  -- Two refreshes leave four old physical slots stuck, then the current quota
+  -- provider and account requests consume the remaining physical capacity.
+  h.data:refresh()
+  h.data:refresh()
+  local function latestPending(url)
+    for index = #h.httpCalls, 1, -1 do
+      local call = h.httpCalls[index]
+      if call.request.url == url and not call.done then return call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    assertTrue(call ~= nil, "expected pending response")
+    call.done = true
+    call.callback(response)
+  end
+  for _, period in ipairs(ObserverData.PERIODS) do
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    respond(latestPending(url), { ok = true, status = 200, body = {
+      totalRequests = 1, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    } })
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  local connections = {}
+  for index = 1, 6 do
+    connections[index] = {
+      id = "b" .. tostring(index), provider = "openai",
+      name = "B" .. tostring(index), isActive = true,
+    }
+  end
+  respond(latestPending(providersUrl), { ok = true, status = 200, body = { connections = connections } })
+  local function quotaUrl(id) return "http://localhost:20128/api/usage/" .. id end
+  local b1 = latestPending(quotaUrl("b1"))
+  local b2 = latestPending(quotaUrl("b2"))
+  assertTrue(b1 ~= nil and b2 ~= nil, "two quota accounts fit before physical cap")
+  assertEqual(latestPending(quotaUrl("b3")), nil, "third quota account is queued")
+  assertEqual(latestPending(quotaUrl("b4")), nil, "fourth quota account is queued")
+  -- Complete b1 so b3 starts, leaving b2/b3 active and later accounts queued.
+  respond(b1, { ok = true, status = 200, body = {
+    plan = "Pro", quotas = { codex = { displayName = "Codex", used = 1, total = 100 } },
+  } })
+  local b3 = latestPending(quotaUrl("b3"))
+  assertTrue(b3 ~= nil, "third quota account starts after one physical slot frees")
+  assertEqual(latestPending(quotaUrl("b4")), nil, "fourth quota account remains queued")
+  assertEqual(latestPending(quotaUrl("b6")), nil, "sixth quota account stays unlaunched")
+  h.setNow(1036)
+  h.data:update()
+  local partial = h.data:snapshot()
+  assertEqual(#partial.quotas, 6, "all accounts finalized after queue deadline")
+  assertEqual(partial.quotas[1].available, true, "completed quota success published")
+  assertEqual(partial.quotas[1].freshness, "fresh", "completed quota success fresh")
+  assertEqual(partial.quotas[1].quotas[1].used, 1, "completed quota value preserved")
+  assertEqual(partial.quotas[2].available, false, "lost active account unavailable")
+  assertEqual(partial.quotas[3].available, false, "lost active account two unavailable")
+  assertEqual(partial.quotas[4].available, false, "queued expired account unavailable")
+  assertEqual(partial.quotas[5].available, false, "second queued expired account unavailable")
+  assertEqual(partial.quotas[6].available, false, "unlaunched account aborted after queue timeout")
+  assertEqual(partial.quotas_freshness, "stale", "partial timeout snapshot stale")
+  assertEqual(partial.quota_fetched_at, nil, "partial first cycle records no success time")
+  assertEqual(partial.reconnecting, true, "partial timeout reports reconnecting")
+  assertEqual(latestPending(quotaUrl("b4")), nil, "expired queued account never dispatches")
+  -- Late active callbacks are ignored after their individual deadline.
+  respond(b2, { ok = true, status = 200, body = {
+    plan = "Pro", quotas = { codex = { displayName = "Codex", used = 99, total = 100 } },
+  } })
+  assertEqual(h.data:snapshot().quotas[2].available, false, "late expired callback ignored")
+end
+
+-- 33. A quota completion arriving after its own 35 s deadline but before the
+-- next update tick is rejected and releases its physical slot.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.decoded["late-completion-stream"] = { activeRequests = {}, recentRequests = {} }
+  h.streamCalls[1].onLine("data: late-completion-stream")
+  h.streamCalls[1].onLine("")
+  local function latestPending(url)
+    for index = #h.httpCalls, 1, -1 do
+      local call = h.httpCalls[index]
+      if call.request.url == url and not call.done then return call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    assertTrue(call ~= nil, "expected pending response")
+    call.done = true
+    call.callback(response)
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  local quotaUrl = "http://localhost:20128/api/usage/late-1"
+  local connections = {
+    connections = { { id = "late-1", provider = "openai", name = "Late", isActive = true } },
+  }
+  respond(latestPending(providersUrl), { ok = true, status = 200, body = connections })
+  local quota = latestPending(quotaUrl)
+  assertTrue(quota ~= nil, "quota request started before deadline")
+  h.setNow(1040)
+  respond(quota, { ok = true, status = 200, body = {
+    plan = "Pro", quotas = { codex = { displayName = "Codex", used = 88, total = 100 } },
+  } })
+  local rejected = h.data:snapshot()
+  assertEqual(rejected.quotas[1].available, false, "late completion cannot mark account available")
+  assertEqual(rejected.quotas[1].freshness, "unavailable", "late completion remains unavailable")
+  assertEqual(rejected.quotas_freshness, "unavailable", "late completion snapshot unavailable")
+  assertEqual(rejected.quota_fetched_at, nil, "late completion records no success time")
+  assertTrue(rejected.quotas_reason ~= nil, "late completion records timeout reason")
+  assertEqual(rejected.reconnecting, true, "late completion enters retry state")
+  -- The callback path released the physical slot, so a manual quota refresh
+  -- can dispatch its provider request immediately despite six-cap semantics.
+  assertTrue(h.data:refreshQuotas(), "manual quota refresh after late completion accepted")
+  assertTrue(latestPending(providersUrl) ~= nil, "physical slot released for new provider request")
 end
 
 print("observer data tests passed")
