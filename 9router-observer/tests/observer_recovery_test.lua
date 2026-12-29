@@ -997,9 +997,9 @@ do
   assertEqual(h.getActiveHttp(), boundedCalls, "bounded data requests are physically live")
   assertEqual(h.getMaxActiveHttp(), boundedCalls, "physical concurrency reaches but does not exceed cap")
 
-  -- Watchdog timeout must not release slots while host requests are physically
-  -- live; the host callback is what frees a physical request.
-  h.setNow(7036)
+  -- Before the queued-work deadline, the watchdog must not release slots while
+  -- host requests are physically live; the host callback frees a request.
+  h.setNow(7035)
   h.data:update()
   assertEqual(#h.httpCalls, boundedCalls, "watchdog keeps physically live slots occupied")
   assertEqual(h.getActiveHttp(), boundedCalls, "watchdog preserves physical concurrency accounting")

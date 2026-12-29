@@ -860,6 +860,129 @@ do
   assertEqual(heartbeatStream.stopped, true, "heartbeat-only stream stopped at snapshot deadline")
 end
 
+-- 4g. Capped reconnect retry plus silent start deadline and initial retry still
+-- reaches all three fresh kinds within one minute under nonzero 2 s stream/HTTP
+-- response latency (not only instantaneous activity freshness).
+do
+  local h = newHarness({ now = 11500, config = { refresh_seconds = 120 } })
+  h.controller:start()
+  h.processOnline()
+  assertTrue(h.isFresh(), "baseline all-kind fresh before capped latency scenario")
+
+  local failureAt = 11530
+  for _, at in ipairs({ 11500, 11502, 11506, 11514, failureAt }) do
+    h.setNow(at)
+    h.controller:update()
+    -- Simulate offline HTTP during failures.
+    while true do
+      local pending = h.latestPending(function() return true end)
+      if pending == nil then break end
+      pending.respond({ ok = false, status = 0, body = "" })
+    end
+    local stream = h.latestStream()
+    assertTrue(stream ~= nil, "stream active before failure at " .. tostring(at))
+    stream.close({ ok = false, status = 0 })
+  end
+  assertEqual(#h.streamCalls, 5, "escalated failures reached capped retry chain")
+  local retryDueAt = failureAt + 20
+  local reachableAt = failureAt
+  local latency = 2
+  local httpDue = {}
+  local streamDue = {}
+  local silentStream = nil
+  local startedAt = nil
+  local replacementStream = nil
+  local replacementStartedAt = nil
+  local replacementSnapshotAt = nil
+  local lastStatsResponseAt = nil
+  local lastQuotaResponseAt = nil
+  local freshAt = nil
+  local function scheduleHttp(at)
+    for _, call in ipairs(h.httpCalls) do
+      if not call.done and httpDue[call] == nil then httpDue[call] = at + latency end
+    end
+  end
+  local function respondHttpDue(at)
+    local progressed = true
+    while progressed do
+      progressed = false
+      for _, call in ipairs(h.httpCalls) do
+        if not call.done and httpDue[call] ~= nil and httpDue[call] <= at then
+          local url = call.request.url
+          local response
+          if url:find("/api/usage/stats?period=", 1, true) ~= nil then
+            response = { ok = true, status = 200, body = usagePayload(3) }
+            lastStatsResponseAt = at
+          elseif url:find("/api/providers", 1, true) ~= nil then
+            response = { ok = true, status = 200, body = { connections = {} } }
+            lastQuotaResponseAt = at
+          else
+            response = { ok = false, status = 0, body = "" }
+          end
+          call.respond(response)
+          progressed = true
+        end
+      end
+      scheduleHttp(at)
+    end
+  end
+  for at = reachableAt + 1, reachableAt + 60 do
+    h.setNow(at)
+    h.controller:update()
+    local stream = h.latestStream()
+    if silentStream == nil and stream ~= nil then
+      assertEqual(at, retryDueAt, "capped retry starts silent replacement at deadline")
+      silentStream = stream
+      startedAt = at
+    elseif stream ~= nil and stream ~= silentStream and stream ~= replacementStream then
+      replacementStream = stream
+      replacementStartedAt = at
+    end
+    if replacementStream ~= nil and replacementStream == stream and not stream.snapshot_sent
+      and streamDue[stream] == nil then
+      streamDue[stream] = at + latency
+    end
+    scheduleHttp(at)
+    respondHttpDue(at)
+    for dueStream, due in pairs(streamDue) do
+      if due <= at and not dueStream.stopped and not dueStream.closed
+        and not dueStream.snapshot_sent then
+        h.sendSnapshot(dueStream)
+        if dueStream == replacementStream then replacementSnapshotAt = at end
+      end
+    end
+    local state = h.controller:getState()
+    if h.isFresh()
+      and (state.activity_updated_at or 0) >= reachableAt
+      and (state.usage_updated_at or 0) >= reachableAt
+      and (state.quota_fetched_at or 0) >= reachableAt then
+      freshAt = at
+      break
+    end
+  end
+  assertTrue(silentStream ~= nil, "capped retry silent stream started")
+  assertTrue(replacementStream ~= nil, "silent stream replaced within deadline")
+  assertEqual(silentStream.stopped, true, "silent stream stopped before replacement")
+  assertTrue(freshAt ~= nil, "all three fresh kinds recover with nonzero latency")
+  assertTrue(freshAt - reachableAt <= 60,
+    "capped retry + silent start + retry + 2s latency fits one minute, recovered at "
+      .. tostring(freshAt and freshAt - reachableAt))
+  local final = h.controller:getState()
+  assertEqual(final.activity_freshness, "fresh", "nonzero-latency challenge: activity fresh")
+  assertEqual(final.usage_freshness, "fresh", "nonzero-latency challenge: usage fresh")
+  assertEqual(final.quotas_freshness, "fresh", "nonzero-latency challenge: quotas fresh")
+  assertTrue(replacementStartedAt ~= nil and replacementSnapshotAt ~= nil,
+    "replacement snapshot latency was scheduled")
+  assertTrue(replacementSnapshotAt >= replacementStartedAt + latency,
+    "replacement snapshot observed after nonzero response latency")
+  assertTrue(lastStatsResponseAt ~= nil and final.usage_updated_at >= lastStatsResponseAt,
+    "usage success time reflects nonzero response latency")
+  assertTrue(lastQuotaResponseAt ~= nil and final.quota_fetched_at >= lastQuotaResponseAt,
+    "quota success time reflects nonzero response latency")
+  assertEqual(final.activity_updated_at, replacementSnapshotAt,
+    "activity success time reflects delayed replacement snapshot")
+end
+
 -- 5. Repeated manual refreshes bound real authentication operations, not just
 -- ignored callbacks; late completions release slots for the pending restart.
 do
@@ -967,7 +1090,9 @@ do
   -- host operations are still physically live, and recovery must wait for real
   -- host completions instead of overrunning the physical concurrency cap.
   local beforeWatchdog = #h.httpCalls
-  h.setNow(8045)
+  -- Advance past the watchdog for the oldest live requests, but stay inside
+  -- the 35 s queue deadline of the latest generation's queued provider list.
+  h.setNow(8036)
   h.controller:update()
   assertEqual(#h.httpCalls, beforeWatchdog,
     "request watchdog does not launch work while physical slots remain occupied")

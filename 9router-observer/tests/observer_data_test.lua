@@ -2386,4 +2386,247 @@ do
   assertTrue(latestPending(providersUrl) ~= nil, "physical slot released for new provider request")
 end
 
+-- 34. A queued quota account whose queue deadline passed is rejected before
+-- dispatch when a physical slot opens, even before the next update tick.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 2 } })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.decoded["dispatch-expiry-stream"] = { activeRequests = {}, recentRequests = {} }
+  h.streamCalls[1].onLine("data: dispatch-expiry-stream")
+  h.streamCalls[1].onLine("")
+  h.data:refresh()
+  h.data:refresh()
+  local function latestPending(url)
+    for index = #h.httpCalls, 1, -1 do
+      local call = h.httpCalls[index]
+      if call.request.url == url and not call.done then return call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    assertTrue(call ~= nil, "expected pending response")
+    call.done = true
+    call.callback(response)
+  end
+  for _, period in ipairs(ObserverData.PERIODS) do
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    respond(latestPending(url), { ok = true, status = 200, body = {
+      totalRequests = 1, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    } })
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  local connections = {}
+  for index = 1, 4 do
+    connections[index] = {
+      id = "d" .. tostring(index), provider = "openai",
+      name = "D" .. tostring(index), isActive = true,
+    }
+  end
+  respond(latestPending(providersUrl), { ok = true, status = 200, body = { connections = connections } })
+  local function quotaUrl(id) return "http://localhost:20128/api/usage/" .. id end
+  assertTrue(latestPending(quotaUrl("d1")) ~= nil, "d1 active")
+  assertTrue(latestPending(quotaUrl("d2")) ~= nil, "d2 active")
+  assertEqual(latestPending(quotaUrl("d3")), nil, "d3 queued behind physical cap")
+  assertEqual(#findHttp(h, function(request) return request.url == quotaUrl("d3") end), 0,
+    "queued d3 never dispatched yet")
+  h.setNow(1036)
+  -- Free one old stuck slot without update; dispatch must reject expired queue item.
+  h.httpCalls[1].callback({ ok = true, status = 200, body = {} })
+  assertEqual(#findHttp(h, function(request) return request.url == quotaUrl("d3") end), 0,
+    "expired queued quota is not dispatched when slot opens")
+  assertEqual(#findHttp(h, function(request) return request.url == quotaUrl("d4") end), 0,
+    "queued d4 canceled with expired queue batch")
+  h.data:update()
+  local state = h.data:snapshot()
+  assertEqual(#state.quotas, 4, "queue-expired accounts finalized after update")
+  assertEqual(state.quotas[1].available, false, "active lost account unavailable")
+  assertEqual(state.quotas[3].available, false, "queue-expired account unavailable")
+  assertEqual(state.quotas_freshness, "unavailable", "never-fetched quota snapshot unavailable")
+  assertEqual(state.reconnecting, true, "timeout reports reconnecting")
+end
+
+-- 35. Provider-list queue wait is bounded, a late provider completion past its
+-- own deadline is rejected, and queued dispatch respects the deadline.
+do
+  local providersUrl = "http://localhost:20128/api/providers"
+  local function stuckHarness()
+    local h = newHarness({ now = 1000, config = { refresh_seconds = 2 } })
+    h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+    h.decoded["provider-bound-stream"] = { activeRequests = {}, recentRequests = {} }
+    h.data:refresh()
+    h.data:refresh()
+    local latestStream = h.streamCalls[#h.streamCalls]
+    latestStream.onLine("data: provider-bound-stream")
+    latestStream.onLine("")
+    -- Saturate all six physical slots with stuck requests.
+    assertEqual(#h.httpCalls, 6, "six physical slots occupied")
+    return h
+  end
+  local queued = stuckHarness()
+  local queueCallsBefore = #queued.httpCalls
+  assertTrue(queued.data:refreshQuotas(), "queued provider refresh accepted")
+  assertEqual(#queued.httpCalls, queueCallsBefore,
+    "provider list request waits in full HTTP queue")
+  queued.setNow(1036)
+  queued.data:update()
+  local expiredQueue = queued.data:snapshot()
+  assertEqual(expiredQueue.quotas_freshness, "unavailable", "queued provider expiry stays unavailable")
+  assertTrue(expiredQueue.quotas_reason ~= nil, "queued provider expiry records reason")
+  assertEqual(expiredQueue.reconnecting, true, "queued provider expiry reports reconnecting")
+  assertEqual(#queued.httpCalls, queueCallsBefore,
+    "expired queued provider never dispatches")
+
+  -- Freeing a slot before update must also reject the expired queued provider.
+  local dispatchQueued = stuckHarness()
+  local dispatchCallsBefore = #dispatchQueued.httpCalls
+  assertTrue(dispatchQueued.data:refreshQuotas(), "dispatch queued provider refresh accepted")
+  dispatchQueued.setNow(1036)
+  dispatchQueued.httpCalls[1].callback({ ok = true, status = 200, body = {} })
+  assertEqual(#dispatchQueued.httpCalls, dispatchCallsBefore,
+    "expired queued provider blocked before slot dispatch")
+  assertEqual(dispatchQueued.data:snapshot().reconnecting, true,
+    "dispatch-expired provider reports reconnecting")
+
+  -- A provider completion after its own deadline but before update is rejected.
+  local late = newHarness({ now = 2000 })
+  late.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  late.decoded["late-provider-stream"] = { activeRequests = {}, recentRequests = {} }
+  late.streamCalls[1].onLine("data: late-provider-stream")
+  late.streamCalls[1].onLine("")
+  local lateProviders = findHttp(late, function(request) return request.url == providersUrl end)[1].call
+  late.setNow(2040)
+  lateProviders.done = true
+  lateProviders.callback({ ok = true, status = 200, body = {
+    connections = { { id = "late-acct", provider = "openai", name = "Late", isActive = true } },
+  } })
+  local lateState = late.data:snapshot()
+  assertEqual(lateState.quotas_freshness, "unavailable", "late provider completion rejected as timeout")
+  assertTrue(lateState.quotas_reason ~= nil, "late provider timeout records reason")
+  assertEqual(lateState.reconnecting, true, "late provider timeout reports reconnecting")
+  assertEqual(#findHttp(late, function(request)
+    return request.url == "http://localhost:20128/api/usage/late-acct"
+  end), 0, "late provider response launches no account requests")
+end
+
+-- 36. Exact Antigravity/AntiGravity 403 quota message classifies as transient
+-- failure and preserves stale quota rows instead of reporting fresh empty rows.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.decoded["antigravity-stream"] = { activeRequests = {}, recentRequests = {} }
+  h.streamCalls[1].onLine("data: antigravity-stream")
+  h.streamCalls[1].onLine("")
+  local function pending(url)
+    local list = findHttp(h, function(request) return request.url == url end)
+    for index = #list, 1, -1 do
+      if not list[index].call.done then return list[index].call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    assertTrue(call ~= nil, "expected pending response")
+    call.done = true
+    call.callback(response)
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  local quotaUrl = "http://localhost:20128/api/usage/ag-1"
+  local connections = {
+    connections = { { id = "ag-1", provider = "antigravity", name = "Antigravity", isActive = true } },
+  }
+  respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+  respond(pending(quotaUrl), { ok = true, status = 200, body = {
+    plan = "Pro",
+    quotas = { gemini_session = { displayName = "Gemini (5h)", used = 20, total = 100 } },
+  } })
+  local baseline = h.data:snapshot()
+  assertEqual(baseline.quotas[1].available, true, "Antigravity baseline available")
+  assertEqual(baseline.quotas[1].quotas[1].used, 20, "Antigravity baseline row present")
+  h.setNow(1100)
+  assertTrue(h.data:refreshQuotas(), "Antigravity refresh accepted")
+  respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+  respond(pending(quotaUrl), { ok = true, status = 200, body = {
+    message = "Antigravity quota API access forbidden. Chat may still work.",
+    quotas = {},
+  } })
+  local failed = h.data:snapshot()
+  assertEqual(failed.quotas[1].available, true, "Antigravity forbidden preserves last-known account")
+  assertEqual(failed.quotas[1].freshness, "stale", "Antigravity forbidden marks account stale")
+  assertEqual(failed.quotas[1].quotas[1].used, 20, "Antigravity forbidden preserves prior rows")
+  assertEqual(failed.quotas_freshness, "stale", "Antigravity forbidden marks snapshot stale")
+  assertTrue(not contains(failed.quotas_reason or "", "forbidden"),
+    "Antigravity raw message detail not exposed")
+  assertEqual(failed.reconnecting, true, "Antigravity forbidden enters retry state")
+end
+
+-- 37. Unsaturated recent history rejects strictly older historical timestamps
+-- while still accepting same-millisecond new completions.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120, busy_hold_seconds = 12 } })
+  h.decoded["unsat-prime"] = {
+    activeRequests = {},
+    recentRequests = {
+      { model = "newer-model", provider = "openai", timestamp = "2026-12-28T10:05:00.000Z" },
+    },
+  }
+  h.decoded["unsat-old"] = {
+    activeRequests = {},
+    recentRequests = {
+      { model = "newer-model", provider = "openai", timestamp = "2026-12-28T10:05:00.000Z" },
+      { model = "older-model", provider = "openai", timestamp = "2026-12-28T10:01:00.000Z" },
+    },
+  }
+  h.decoded["unsat-same-ms"] = {
+    activeRequests = {},
+    recentRequests = {
+      { model = "same-ms-new", provider = "openai", timestamp = "2026-12-28T10:05:00.000Z" },
+      { model = "newer-model", provider = "openai", timestamp = "2026-12-28T10:05:00.000Z" },
+    },
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function send(key)
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  send("unsat-prime")
+  h.setNow(1005)
+  send("unsat-old")
+  assertEqual(h.data:snapshot().busy, false,
+    "strictly older unseen row in unsaturated history is rejected")
+  h.setNow(1010)
+  send("unsat-same-ms")
+  assertEqual(h.data:snapshot().busy, true,
+    "same-millisecond new completion still creates busy in unsaturated history")
+end
+
+-- 38. Named activity frames increment the stream activity sequence so an older
+-- REST response cannot restore stale busy rows while totals still update.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept=" .. accept } end)
+  h.decoded["activity-seq-empty"] = {}
+  local todayStats = findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end)[1].call
+  local stream = h.streamCalls[1]
+  stream.onLine("event: activity")
+  stream.onLine("data: activity-seq-empty")
+  stream.onLine("")
+  todayStats.done = true
+  todayStats.callback({ ok = true, status = 200, body = {
+    totalRequests = 7, totalCost = 0.7, totalPromptTokens = 70,
+    totalCompletionTokens = 35, totalCachedTokens = 0,
+    activeRequests = { { model = "stale-rest-model", provider = "openai", count = 1 } },
+    recentRequests = { { model = "stale-rest-recent", provider = "openai", timestamp = "2026-12-28T10:00:00Z" } },
+    byModel = {},
+  } })
+  local state = h.data:snapshot()
+  assertEqual(state.period_totals.today.requests, 7, "REST totals still update after named activity")
+  assertEqual(#state.active_requests, 0, "old REST response cannot restore active rows after named activity")
+  assertEqual(state.busy, false, "old REST response cannot restore busy after named activity")
+  assertEqual(#state.recent_requests, 0, "old REST response cannot restore recent rows after named activity")
+end
+
 print("observer data tests passed")

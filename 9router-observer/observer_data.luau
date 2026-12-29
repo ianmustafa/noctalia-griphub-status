@@ -674,6 +674,16 @@ function M.new(adapters)
 
   dispatchHttpItem = function(item)
     if item.finished then return end
+    if item.queueExpiresAt ~= nil and now() > item.queueExpiresAt then
+      item.finished = true
+      item.settled = true
+      item.cancelled = true
+      item.callback = nil
+      local onExpired = item.onQueueExpired
+      item.onQueueExpired = nil
+      if type(onExpired) == "function" then pcall(onExpired) end
+      return
+    end
     if type(item.isCurrent) == "function" then
       local ok, current = pcall(item.isCurrent)
       if not ok or not current then
@@ -719,7 +729,7 @@ function M.new(adapters)
     end
   end
 
-  local function submitHttp(kind, request, callback, isCurrent, onStart)
+  local function submitHttp(kind, request, callback, isCurrent, onStart, options)
     for index = #httpQueue, 1, -1 do
       local queued = httpQueue[index]
       if queued.kind == kind then
@@ -742,6 +752,8 @@ function M.new(adapters)
       active = false,
       finished = false,
       startedAt = nil,
+      queueExpiresAt = options and options.queueExpiresAt or nil,
+      onQueueExpired = options and options.onQueueExpired or nil,
     }
     local handle = {}
     function handle.cancel()
@@ -1097,17 +1109,20 @@ function M.new(adapters)
           local hasNewCompletion = false
           for signature, count in pairs(incomingCounts) do
             if count > (seenRecentCounts[signature] or 0) then
-              if not historyWindowed then
+              local timestamp = incomingTimestamps[signature] or ""
+              if timestamp ~= "" and seenRecentMaxTimestamp ~= ""
+                and timestamp < seenRecentMaxTimestamp then
+                -- An unseen strictly older row is historical reordering, not a
+                -- new completion, even in an unsaturated feed.
+              elseif not historyWindowed then
                 hasNewCompletion = true
                 break
-              end
-              -- A saturated (ever-windowed) history can shift unseen
-              -- same-timestamp rows between 0.6.5 full and lightweight
-              -- orderings, even through a short 19-row frame. Only a strictly
-              -- newer timestamp is unambiguous; ambiguous shifts stay quiet.
-              local timestamp = incomingTimestamps[signature] or ""
-              if timestamp ~= "" and (seenRecentMaxTimestamp == ""
+              elseif timestamp ~= "" and (seenRecentMaxTimestamp == ""
                 or timestamp > seenRecentMaxTimestamp) then
+                -- A saturated (ever-windowed) history can shift unseen
+                -- same-timestamp rows between 0.6.5 full and lightweight
+                -- orderings, even through a short 19-row frame. Only a strictly
+                -- newer timestamp is unambiguous; ambiguous shifts stay quiet.
                 hasNewCompletion = true
                 break
               end
@@ -1176,7 +1191,7 @@ function M.new(adapters)
   local TRANSIENT_QUOTA_MESSAGE_MARKERS = {
     "error", "failed", "unable", "timeout", "timed out", "unavailable",
     "not available", "expired", "invalid", "unexpected", "rejected",
-    "denied", "not json", "missing",
+    "denied", "forbidden", "not json", "missing",
   }
 
   local function hasTransientQuotaError(quotaData, provider)
@@ -1231,6 +1246,7 @@ function M.new(adapters)
     }
     local finished = false
     local providerHandle = nil
+    local providerStartedAt = nil
     local function providerTimeout()
       if finished then return end
       finished = true
@@ -1246,6 +1262,14 @@ function M.new(adapters)
       releaseQuotaHandle(providerHandle)
       quotaActiveHandle = nil
       if gen ~= generation or qgen ~= quotaGeneration then
+        return
+      end
+      if providerStartedAt ~= nil
+        and now() - providerStartedAt > REQUEST_TIMEOUT_SECONDS then
+        quotaCycleActive = false
+        clearQuotaHandles()
+        scheduleQuotasFailure("Timed out waiting for quota data", now())
+        changed()
         return
       end
       local code = responseCode(response)
@@ -1510,7 +1534,11 @@ function M.new(adapters)
             record.startedAt = startedAt
             record.handle = startedHandle
             trackQuotaHandle(startedHandle, startedAt, expireRequest)
-          end)
+          end,
+          {
+            queueExpiresAt = record.queuedAt + REQUEST_TIMEOUT_SECONDS,
+            onQueueExpired = expireRequest,
+          })
         if record.handle == nil then record.handle = handle end
         if not record.started and record.handle ~= nil then
           trackQueuedQuotaHandle(record.handle, record.queuedAt, expireRequest)
@@ -1528,6 +1556,7 @@ function M.new(adapters)
 
       launchMore()
     end
+    local providerQueuedAt = now()
     providerHandle = submitHttp("quota-providers", request, complete,
       function()
         return gen == generation and qgen == quotaGeneration and not finished
@@ -1535,8 +1564,16 @@ function M.new(adapters)
       function(startedAt, handle)
         providerHandle = handle
         quotaActiveHandle = handle
+        providerStartedAt = startedAt
         trackQuotaHandle(handle, startedAt, providerTimeout)
-      end)
+      end,
+      {
+        queueExpiresAt = providerQueuedAt + REQUEST_TIMEOUT_SECONDS,
+        onQueueExpired = providerTimeout,
+      })
+    if providerHandle ~= nil and quotaCycleHandles[providerHandle] == nil then
+      trackQueuedQuotaHandle(providerHandle, providerQueuedAt, providerTimeout)
+    end
   end
 
   local function fetchStats(gen)
@@ -1741,6 +1778,7 @@ function M.new(adapters)
         end
         state.active_requests = kept
         state.active_providers = providers
+        streamSnapshotSeq = streamSnapshotSeq + 1
         changed()
         return
       end
