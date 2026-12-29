@@ -5801,7 +5801,7 @@ do
   local D = "http://d-guarded-restore.example:20128"
   local B = "http://b-guarded-restore.example:20128"
   local sha256 = require("./sha256.luau")
-  local function runOutcome(outcome, label)
+  local function runOutcome(outcome, label, markerPrefix, warningNeedle)
     local files = {}
     local dataDir = "/data/observer-guarded-restore-" .. label
     local stored = { [P] = "p-" .. label .. "-secret", [D] = "d-" .. label .. "-secret" }
@@ -5837,8 +5837,8 @@ do
     assertEqual(#h.loginCalls, 4, label .. ": D->B trial starts")
     -- Prior save completes during D trial, caching a committed identity.
     storeCalls[1].callback({ ok = true })
-    -- Durable superseded guard appears before trial outcome.
-    local markerPath = dataDir .. "/.superseded-" .. sha256.hex(B)
+    -- Durable guard appears before trial outcome.
+    local markerPath = dataDir .. "/" .. markerPrefix .. sha256.hex(B)
     files[markerPath] = "1"
     local loadsBefore = #loadScopes
     local storesBefore = #storeCalls
@@ -5853,8 +5853,8 @@ do
     assertEqual(state.remembered, false,
       label .. ": guarded scope does not restore cached remembered state")
     assertEqual(state.storage_status, "failed", label .. ": guarded scope reports failed storage")
-    assertTrue(contains(state.storage_warning or "", "save password"),
-      label .. ": guarded scope reports truthful save warning")
+    assertTrue(contains(state.storage_warning or "", warningNeedle),
+      label .. ": guarded scope reports truthful guard warning")
     assertEqual(#loadScopes, loadsBefore, label .. ": no keyring load access")
     assertEqual(#storeCalls, storesBefore, label .. ": no keyring store access")
     assertEqual(#h.secretStoreCalls.store, secretStoresBefore, label .. ": no secret store write")
@@ -5862,8 +5862,10 @@ do
     assertEqual(files[markerPath], "1", label .. ": durable marker remains")
     assertEqual(stored[B], "p-" .. label .. "-secret", label .. ": preserved prior keyring value")
   end
-  runOutcome("policy_denied", "policy")
-  runOutcome("rejected", "rejected")
+  runOutcome("policy_denied", "policy", ".superseded-", "save password")
+  runOutcome("rejected", "rejected", ".superseded-", "save password")
+  runOutcome("policy_denied", "policy-erase", ".erase-pending-", "remove the remembered password")
+  runOutcome("rejected", "rejected-erase", ".erase-pending-", "remove the remembered password")
 end
 
 print("observer controller setup and auth state tests passed")
