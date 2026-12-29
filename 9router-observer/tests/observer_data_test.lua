@@ -3611,8 +3611,8 @@ do
   h.setNow(9000)
   h.data:update()
   assertEqual(rejectedStarts, 1, "forced usage start rejected at 9000")
-  assertTrue(contains(h.data:snapshot().usage_reason or "", "Unable to reach 9Router")
-    or h.data:snapshot().usage_reason ~= nil, "rejected start records failure")
+  assertEqual(h.data:snapshot().usage_reason, "Unable to reach 9Router",
+    "rejected start records exact connection failure reason")
   assertEqual(todayCount(), 2, "rejected start plus initial request attempted")
   -- Retry waits initial backoff until 9002, then is accepted.
   h.setNow(9001)
