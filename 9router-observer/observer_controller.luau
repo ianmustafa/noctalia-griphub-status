@@ -136,19 +136,32 @@ function M.new(adapters)
     return ok and result == true
   end
 
-  local function hasEraseTombstone(scope)
+  local function tombstoneState(scope)
     local path = tombstonePath(scope)
-    if path == nil or type(host.readFile) ~= "function" then return false end
-    local ok, content = pcall(host.readFile, path)
-    return ok and content ~= nil
+    if path == nil then return "unavailable" end
+    local hasRead = type(host.readFile) == "function"
+    local hasExists = type(host.fileExists) == "function"
+    if not hasRead and not hasExists then return "unavailable" end
+    if hasRead then
+      local okRead, content = pcall(host.readFile, path)
+      if not okRead then return "unreadable" end
+      if content ~= nil then return "present" end
+    end
+    if not hasExists then return "unavailable" end
+    local okExists, exists = pcall(host.fileExists, path)
+    if not okExists or type(exists) ~= "boolean" then return "unreadable" end
+    if exists then return "present" end
+    if hasRead then return "absent" end
+    return "unavailable"
   end
 
   local function warningContains(warning, part)
     return type(warning) == "string" and warning:find(part, 1, true) ~= nil
   end
 
-  local function withEraseWarning(warning, combinedWithSave)
-    if combinedWithSave then
+  local function withEraseWarning(warning, guardActive, saveFailed)
+    if not guardActive then return warning end
+    if saveFailed then
       return ERASE_FAILURE_WARNING .. " " .. SAVE_FAILURE_WARNING
     end
     if warning == nil or warning == "" then return ERASE_FAILURE_WARNING end
@@ -435,7 +448,7 @@ function M.new(adapters)
     writeEraseTombstone(scope)
     if self.auth_mode == "password" and self.base_url == scope then
       self.storage_status = "failed"
-      self.storage_warning = withEraseWarning(self.storage_warning, failedSaveScopes[scope] == true)
+      self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[scope] == true)
       self:emit()
     end
   end
@@ -443,11 +456,11 @@ function M.new(adapters)
   function self:clearFailedErase(scope, silent)
     if type(scope) ~= "string" or scope == "" then return false end
     removeEraseTombstone(scope)
-    if hasEraseTombstone(scope) then
+    if tombstoneState(scope) ~= "absent" then
       failedEraseScopes[scope] = true
       if self.auth_mode == "password" and self.base_url == scope then
         self.storage_status = "failed"
-        self.storage_warning = withEraseWarning(self.storage_warning, failedSaveScopes[scope] == true)
+        self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[scope] == true)
         if not silent then self:emit() end
       end
       return false
@@ -658,7 +671,7 @@ function M.new(adapters)
           self.remembered = false
           if failedEraseScopes[self.base_url] == true then
             self.storage_status = "failed"
-            self.storage_warning = withEraseWarning(nil, failedSaveScopes[self.base_url] == true)
+            self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
           else
             self.storage_status = "not_requested"
             self.storage_warning = nil
@@ -674,7 +687,7 @@ function M.new(adapters)
           self.storage_status = "pending"
           self.remembered = false
           if failedEraseScopes[self.base_url] == true then
-            self.storage_warning = withEraseWarning(nil, failedSaveScopes[self.base_url] == true)
+            self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
           else
             self.storage_warning = nil
           end
@@ -702,7 +715,7 @@ function M.new(adapters)
                 self.credentialStored = false
                 self.remembered = false
                 self.storage_status = "failed"
-                self.storage_warning = withEraseWarning(SAVE_FAILURE_WARNING, failedEraseScopes[scope] == true)
+                self.storage_warning = withEraseWarning(SAVE_FAILURE_WARNING, failedEraseScopes[scope] == true, failedSaveScopes[scope] == true)
               end
               self:emit()
             end
@@ -712,9 +725,11 @@ function M.new(adapters)
               onStored(storeResult)
             end)
           else
+            local scope = self.base_url
+            failedSaveScopes[scope] = true
             self.remembered = false
             self.storage_status = "failed"
-            self.storage_warning = withEraseWarning(SAVE_FAILURE_WARNING, failedEraseScopes[scope] == true)
+            self.storage_warning = withEraseWarning(SAVE_FAILURE_WARNING, failedEraseScopes[scope] == true, true)
             self:setState("connected", nil)
           end
           return
@@ -909,13 +924,13 @@ function M.new(adapters)
     end
 
     local erasePending = (pendingEraseCounts[self.base_url] or 0) > 0
-    if not erasePending and hasEraseTombstone(self.base_url) then
+    if not erasePending and tombstoneState(self.base_url) ~= "absent" then
       failedEraseScopes[self.base_url] = true
     end
     local scopeGuard = failedEraseScopes[self.base_url] == true
     if scopeGuard then
       self.storage_status = "failed"
-      self.storage_warning = withEraseWarning(nil, failedSaveScopes[self.base_url] == true)
+      self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
     end
 
     -- An explicit server-address change authorizes trying the current
@@ -933,7 +948,7 @@ function M.new(adapters)
     if self.remember_password then
       if scopeGuard then
         self.storage_status = "failed"
-        self.storage_warning = withEraseWarning(self.storage_warning, failedSaveScopes[self.base_url] == true)
+        self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[self.base_url] == true)
         self:setUnconfigured("Enter a password to connect")
         return
       end
@@ -976,7 +991,7 @@ function M.new(adapters)
             self:finishAuthOp(op)
             if loadGeneration == self.generation and failedEraseScopes[self.base_url] == true then
               self.storage_status = "failed"
-              self.storage_warning = withEraseWarning(self.storage_warning, failedSaveScopes[self.base_url] == true)
+              self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[self.base_url] == true)
               self:setUnconfigured("Enter a password to connect")
             else
               self:maybeRunPendingAuthOp()
@@ -1267,7 +1282,7 @@ function M.new(adapters)
       self:markFailedErase(scope)
     elseif not wantsErase and self.auth_mode == "password" and failedEraseScopes[scope] == true then
       self.storage_status = "failed"
-      self.storage_warning = withEraseWarning(nil, failedSaveScopes[scope] == true)
+      self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[scope] == true)
       self:emit()
     end
     if shouldErase then

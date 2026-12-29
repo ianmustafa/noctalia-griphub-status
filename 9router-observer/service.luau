@@ -69,6 +69,10 @@ local controller = Controller.new({
     readFile = function(path) return noctalia.readFile(path) end,
     expandPath = function(path) return noctalia.expandPath(path) end,
     pluginDataDir = function() return dataDir end,
+    fileExists = function(path)
+      if type(noctalia.fileExists) ~= "function" then return nil end
+      return noctalia.fileExists(path)
+    end,
     writeFile = function(path, content) return noctalia.writeFile(path, content) end,
     removeFile = function(path) return noctalia.removeFile(path) end,
   },

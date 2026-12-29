@@ -361,15 +361,25 @@ across reloads, generation changes and switch-back until a later erase succeeds
 or an explicit replacement credential is saved. Before attempting an erase,
 Observer writes a non-secret tombstone (`1`) to an owner-only file in the
 plugin data directory named from the SHA-256 hash of the server scope, using
-Noctalia's `pluginDataDir`/`writeFile`/`removeFile` APIs (reviewed v5.4.0 and
-v5.8.0: owner-only data directory, `writeFile` creates mode `0600`, `readFile`
-returns nil when absent). A restart checks that tombstone and stays fail-closed
-if an erase was interrupted or failed. Successful erase or replacement store
-removes the tombstone; if removal fails the tombstone remains conservatively
-fail-closed. If the host filesystem refuses the tombstone write or the plugin
-data directory is unavailable, Observer still keeps the in-memory guard and
-attempts the erase, but a fail-closed guarantee across recreation is impossible
-without a persisted marker; that limitation is stated rather than hidden.
+Noctalia's `pluginDataDir`/`writeFile`/`readFile`/`fileExists`/`removeFile`
+APIs (reviewed v5.4.0 and v5.8.0: owner-only data directory, `writeFile`
+creates mode `0600`). The host's `readFile` returns nil with the same
+`cannot open file` message for a missing file, an unreadable file, or another
+open error, so it cannot distinguish absence alone; Observer confirms absence
+only when `readFile` opened successfully with a nil result and
+`fileExists(path)` is false, while a present/unreadable result or an unavailable
+or failing `fileExists` is treated as an unreadable barrier and fails closed.
+A restart checks that tombstone and stays fail-closed if an erase was
+interrupted or failed. Successful erase or replacement store removes the
+tombstone and only clears the guard after confirmed absence; if removal fails
+or cannot be verified the tombstone remains conservatively fail-closed. If the
+host filesystem refuses the tombstone write or the plugin data directory is
+unavailable, Observer still keeps the in-memory guard and attempts the erase,
+but a fail-closed guarantee across recreation is impossible without a persisted
+marker; that limitation is stated rather than hidden. The host's `fileExists`
+also collapses stat errors into false, so an unsearchable parent directory that
+makes both `readFile` and `fileExists` look absent remains a host API limitation
+rather than a claimed guarantee.
 A failed replacement save preserves and combines the outstanding erase warning
 with the generic save warning until an erase or replacement store succeeds.
 Queued remembered-password lookups are dropped when a generation change

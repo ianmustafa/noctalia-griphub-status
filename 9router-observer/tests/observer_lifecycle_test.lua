@@ -228,6 +228,7 @@ local function newHarness(options)
       readFile = function(path) return files[path] end,
       expandPath = function(path) return path end,
       pluginDataDir = function() return "/data/observer-lifecycle-test" end,
+      fileExists = function(path) return files[path] ~= nil end,
       writeFile = function(path, content) files[path] = content; return true end,
       removeFile = function(path) files[path] = nil; return true end,
     },

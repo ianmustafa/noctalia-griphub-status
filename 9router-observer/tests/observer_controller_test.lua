@@ -56,6 +56,13 @@ local function newHarness(options)
   local httpCalls = {}
   local secretStoreCalls = { load = {}, store = {}, erase = {} }
   local files = options.files or {}
+  local readFile = options.readFile or function(path)
+    if files[path] == nil then return nil, "not found" end
+    return files[path]
+  end
+  local fileExists = options.fileExists or function(path)
+    return files[path] ~= nil
+  end
   local writeFile = options.writeFile or function(path, content)
     files[path] = content
     return true
@@ -94,10 +101,8 @@ local function newHarness(options)
   controller = Controller.new({
     host = {
       getConfig = function(key) return settings[key] end,
-      readFile = function(path)
-        if files[path] == nil then return nil, "not found" end
-        return files[path]
-      end,
+      readFile = readFile,
+      fileExists = fileExists,
       expandPath = function(path) return path end,
       pluginDataDir = function() return options.dataDir or "/data/observer-controller-test" end,
       writeFile = writeFile,
@@ -1710,6 +1715,8 @@ do
       dataDir = dataDir,
       writeFile = options.writeFile or defaultWrite,
       removeFile = options.removeFile,
+      readFile = options.readFile,
+      fileExists = options.fileExists,
       loadHandler = function(scope, callback)
         loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
         callback({ ok = true, secret = stored[scope] })
@@ -1883,6 +1890,161 @@ do
     "auth_token=combined-old-cookie", "auth_token=combined-replacement-cookie", "auth_token=combined-retry-cookie",
     "raw-combined-erase-detail", "raw-combined-save-detail",
   }, "combined warning emits")
+end
+
+-- 21u. Tombstone checks distinguish confirmed absence from unreadable/unavailable and fail closed.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local dataDir = "/data/observer-unreadable-tombstone-test"
+  local seed = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = files,
+    dataDir = dataDir,
+    loadResult = { ok = true, secret = "unreadable-old-secret" },
+    eraseHandler = function(scope, callback) return true end,
+  })
+  seed.controller:start()
+  seed.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=unreadable-seed-cookie" })
+  seed.controller:logout()
+  local tombstonePath = nil
+  for path in pairs(files) do
+    if path:find(".erase-pending-", 1, true) then tombstonePath = path end
+  end
+  assertTrue(tombstonePath ~= nil, "seed tombstone exists")
+
+  local unreadable = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = files,
+    dataDir = dataDir,
+    readFile = function(path)
+      if path == tombstonePath then return nil, "permission denied" end
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    loadResult = { ok = true, secret = "unreadable-old-secret" },
+  })
+  unreadable.controller:start()
+  assertEqual(#unreadable.secretStoreCalls.load, 0, "existing-but-unreadable tombstone fails closed")
+  assertEqual(#unreadable.loginCalls, 0, "unreadable tombstone blocks stale auto-login")
+  assertEqual(unreadable.controller:getState().status, "unconfigured", "unreadable tombstone requires explicit password")
+  assertTrue(unreadable.controller:getState().storage_warning ~= nil, "unreadable tombstone surfaces warning")
+
+  local readErrorFiles = {}
+  local readError = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = readErrorFiles,
+    dataDir = dataDir,
+    readFile = function(path) error("raw-read-error-detail") end,
+    fileExists = function(path) return false end,
+    loadResult = { ok = true, secret = "read-error-old-secret" },
+  })
+  readError.controller:start()
+  assertEqual(#readError.secretStoreCalls.load, 0, "tombstone read error fails closed")
+  assertEqual(readError.controller:getState().status, "unconfigured", "tombstone read error requires explicit password")
+  assertTrue(readError.controller:getState().storage_warning ~= nil, "tombstone read error surfaces warning")
+  assertTrue(not contains(readError.controller:getState().storage_warning, "raw-read-error-detail"), "read error detail not shown")
+
+  local unavailableFiles = {}
+  local unavailable = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = unavailableFiles,
+    dataDir = dataDir,
+    fileExists = function(path) return nil end,
+    loadResult = { ok = true, secret = "unavailable-old-secret" },
+  })
+  unavailable.controller:start()
+  assertEqual(#unavailable.secretStoreCalls.load, 0, "unavailable tombstone stat fails closed")
+  assertEqual(unavailable.controller:getState().status, "unconfigured", "unavailable tombstone stat requires explicit password")
+  assertTrue(unavailable.controller:getState().storage_warning ~= nil, "unavailable tombstone stat surfaces warning")
+
+  local confirmedFiles = {}
+  local confirmedAbsent = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = confirmedFiles,
+    dataDir = dataDir,
+    fileExists = function(path) return false end,
+    loadResult = { ok = true, secret = "confirmed-absent-secret" },
+  })
+  confirmedAbsent.controller:start()
+  assertEqual(#confirmedAbsent.secretStoreCalls.load, 1, "confirmed absent tombstone permits normal lookup")
+  assertEqual(#confirmedAbsent.loginCalls, 1, "confirmed absent tombstone permits remembered login")
+  assertEqual(confirmedAbsent.loginCalls[1].password, "confirmed-absent-secret", "confirmed absence uses stored credential")
+
+  -- clearFailedErase must not clear when unreadable tombstone cannot be confirmed removed.
+  local clearFiles = {}
+  local clearPath = nil
+  do
+    local seed2 = newHarness({
+      config = config({ remember_password = true, base_url = A }),
+      files = clearFiles,
+      dataDir = dataDir,
+      loadResult = { ok = true, secret = "clear-unreadable-old-secret" },
+      eraseHandler = function(scope, callback) return true end,
+    })
+    seed2.controller:start()
+    seed2.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=clear-unreadable-seed-cookie" })
+    seed2.controller:logout()
+    for path in pairs(clearFiles) do
+      if path:find(".erase-pending-", 1, true) then clearPath = path end
+    end
+  end
+  assertTrue(clearPath ~= nil, "clear guard setup tombstone exists")
+  local clearUnreadable = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    files = clearFiles,
+    dataDir = dataDir,
+    readFile = function(path)
+      if path == clearPath then return nil, "permission denied" end
+      if clearFiles[path] == nil then return nil, "not found" end
+      return clearFiles[path]
+    end,
+    fileExists = function(path)
+      if path == clearPath then return true end
+      return clearFiles[path] ~= nil
+    end,
+    removeFile = function(path)
+      if path == clearPath then return true end
+      clearFiles[path] = nil
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      callback({ ok = true })
+      return true
+    end,
+  })
+  clearUnreadable.controller:start()
+  assertEqual(#clearUnreadable.secretStoreCalls.load, 0, "unreadable tombstone blocks start before replacement")
+  assertTrue(clearUnreadable.controller:login("clear-unreadable-new-secret"), "replacement starts from guarded state")
+  clearUnreadable.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=clear-unreadable-new-cookie" })
+  assertEqual(clearUnreadable.controller:getState().storage_status, "failed", "unconfirmed tombstone removal keeps failed guard")
+  assertTrue(clearUnreadable.controller:getState().storage_warning ~= nil, "unconfirmed tombstone removal keeps warning")
+  clearUnreadable.controller:onConfigChanged()
+  assertEqual(#clearUnreadable.secretStoreCalls.load, 0, "unconfirmed tombstone removal still blocks reload lookup")
+  assertEqual(clearUnreadable.controller:getState().status, "unconfigured", "unconfirmed removal requires explicit password")
+end
+
+-- 21v. Ordinary failed save does not claim an erase warning; guarded failed save still combines.
+do
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = nil },
+    storeHandler = function(scope, secret, callback)
+      callback({ ok = false, error = "raw-ordinary-save-detail" })
+      return true
+    end,
+  })
+  h.controller:start()
+  assertTrue(h.controller:login("ordinary-save-secret"), "ordinary save login starts")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=ordinary-save-cookie" })
+  local state = h.controller:getState()
+  assertEqual(state.storage_status, "failed", "ordinary save failure classified")
+  assertTrue(contains(state.storage_warning, "save password"), "ordinary save warning shown")
+  assertTrue(not contains(state.storage_warning, "remove the remembered password"),
+    "ordinary save failure does not claim erase warning")
+  assertTrue(not contains(state.storage_warning, "raw-ordinary-save-detail"), "ordinary save detail not shown")
+  assertSecretsAbsent(h.emits, { "ordinary-save-secret", "auth_token=ordinary-save-cookie", "raw-ordinary-save-detail" }, "ordinary save warning emits")
 end
 
 -- 22. Server changes retry when unreachable, stop on rejection, and never follow redirects.
