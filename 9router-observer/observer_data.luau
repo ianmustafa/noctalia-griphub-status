@@ -537,6 +537,8 @@ function M.new(adapters)
   local nextQuotaAt = nil
   local usageCycleActive = false
   local usageRequestStartedAt = nil
+  local usageQueueExpiresAt = nil
+  local usageQueuedExpire = nil
   local usageRetryDelay = 0
   local quotaCycleActive = false
   local quotaRequestStartedAt = nil
@@ -557,8 +559,9 @@ function M.new(adapters)
   local streamSnapshotSince = nil
   local streamSnapshotSeq = 0
   local providerEventSeq = 0
-  local providerRemovedAt = {}
+  local providerPresentSince = {}
   local activityReconcileNotBefore = nil
+  local activityReconcilePending = false
   local activityEpoch = 0
   local streamOutageRefreshRequested = false
   local usageFollowUpPending = false
@@ -918,14 +921,15 @@ function M.new(adapters)
   local function requestUsageReconciliation()
     if session == nil then return end
     local current = now()
-    -- Ambiguous provider/REST ordering schedules at most one reconciliation
-    -- per polling interval so a burst of named events cannot force a fresh
-    -- five-period stats cycle on every update tick.
+    -- Coalesce ambiguity into one pending reconciliation and pace from the
+    -- actual forced-cycle dispatch rather than from scheduling time so delayed
+    -- dispatches cannot cause back-to-back forced five-period cycles.
+    if activityReconcilePending then return end
     if activityReconcileNotBefore ~= nil
       and current < activityReconcileNotBefore then
       return
     end
-    activityReconcileNotBefore = current + pollSeconds()
+    activityReconcilePending = true
     if usageCycleActive then
       usageFollowUpPending = true
     elseif nextUsageAt == nil or nextUsageAt > current then
@@ -1111,15 +1115,21 @@ function M.new(adapters)
           local row = items[index]
           local provider = tostring(row.provider or "")
           local normalized = provider:lower()
-          -- A provider removed and re-added after this REST request
-          -- dispatched is ambiguous: its older REST model row could belong to
-          -- a finished request from before the removal. Wait for fresh
-          -- reconciliation instead of resurrecting that old model.
-          local removedSinceDispatch = providerSeqAtDispatch ~= nil
-            and providerRemovedAt[normalized] ~= nil
-            and providerRemovedAt[normalized] > providerSeqAtDispatch
+          -- A known provider's REST model detail is only valid after named
+          -- provider events if that provider appeared in every named snapshot
+          -- since dispatch. This excludes a provider removed and re-added
+          -- (including one previously unknown to observer state) so an old
+          -- finished model cannot return from the ambiguous REST response.
+          local presentEverySnapshot = true
+          if providerSeqAtDispatch ~= nil
+            and provider ~= "" and normalized ~= "unknown" then
+            local presentSince = providerPresentSince[normalized]
+            presentEverySnapshot = activeSet[normalized] == true
+              and presentSince ~= nil
+              and presentSince <= providerSeqAtDispatch + 1
+          end
           if (provider == "" or normalized == "unknown" or activeSet[normalized])
-            and not removedSinceDispatch then
+            and presentEverySnapshot then
             rows[#rows + 1] = row
           end
         end
@@ -1662,9 +1672,15 @@ function M.new(adapters)
   local function fetchStats(gen)
     statsGeneration = statsGeneration + 1
     local sgen = statsGeneration
+    if activityReconcilePending then
+      activityReconcilePending = false
+      activityReconcileNotBefore = now() + pollSeconds()
+    end
     usageCycleActive = true
     usageFollowUpPending = false
     usageRequestStartedAt = nil
+    usageQueueExpiresAt = nil
+    usageQueuedExpire = nil
     if type(http) ~= "function" then
       usageCycleActive = false
       scheduleUsageFailure("Unable to start usage request", true)
@@ -1680,6 +1696,8 @@ function M.new(adapters)
       if gen ~= generation or sgen ~= statsGeneration then return end
       usageCycleActive = false
       usageRequestStartedAt = nil
+      usageQueueExpiresAt = nil
+      usageQueuedExpire = nil
       if failedPeriod then
         scheduleUsageFailure(failureReason or "Usage update incomplete", aborted, now())
       else
@@ -1712,6 +1730,8 @@ function M.new(adapters)
         if finished then return end
         finished = true
         if gen ~= generation or sgen ~= statsGeneration then return end
+        usageQueueExpiresAt = nil
+        usageQueuedExpire = nil
         if requestStartedAt ~= nil
           and now() - requestStartedAt > REQUEST_TIMEOUT_SECONDS then
           -- A callback arriving after its own 35 s deadline but before the
@@ -1785,19 +1805,54 @@ function M.new(adapters)
         changed()
         requestNext()
       end
+      local function expireQueuedUsage()
+        if finished then return end
+        finished = true
+        usageQueueExpiresAt = nil
+        usageQueuedExpire = nil
+        if gen ~= generation or sgen ~= statsGeneration then return end
+        statsGeneration = statsGeneration + 1
+        usageCycleActive = false
+        usageRequestStartedAt = nil
+        if usageActiveHandle ~= nil then usageActiveHandle:abandon() end
+        usageActiveHandle = nil
+        usageRetryDelay = 0
+        scheduleUsageFailure("Timed out waiting for usage data", true, now())
+        changed()
+      end
+      local queuedAt = now()
       usageRequestStartedAt = nil
-      usageActiveHandle = submitHttp("usage", request, complete,
+      usageQueueExpiresAt = nil
+      usageQueuedExpire = nil
+      local handle = submitHttp("usage", request, complete,
         function()
           return gen == generation and sgen == statsGeneration and not stopped
         end,
-        function(startedAt, handle)
+        function(startedAt, activeHandle)
           requestStartedAt = startedAt
           usageRequestStartedAt = startedAt
-          usageActiveHandle = handle
+          usageQueueExpiresAt = nil
+          usageQueuedExpire = nil
+          usageActiveHandle = activeHandle
           activitySeqAtDispatch = streamSnapshotSeq
           providerSeqAtDispatch = providerEventSeq
           activityEpochAtDispatch = activityEpoch
-        end)
+        end,
+        {
+          queueExpiresAt = queuedAt + REQUEST_TIMEOUT_SECONDS,
+          onQueueExpired = expireQueuedUsage,
+        })
+      if finished then
+        if handle ~= nil then handle:abandon() end
+      elseif requestStartedAt == nil then
+        if gen ~= generation or sgen ~= statsGeneration or stopped then
+          if handle ~= nil then handle:abandon() end
+        elseif handle ~= nil then
+          usageActiveHandle = handle
+          usageQueueExpiresAt = queuedAt + REQUEST_TIMEOUT_SECONDS
+          usageQueuedExpire = expireQueuedUsage
+        end
+      end
     end
 
     requestNext()
@@ -1830,6 +1885,17 @@ function M.new(adapters)
     nextStreamAt = now() + streamRetryDelay
     requestStreamOutageDataRefresh()
     refreshReconnecting()
+  end
+
+  local function streamDeadlineState(current)
+    local anchor = streamLastLineAt or streamStartedAt
+    local silentStart = streamLastLineAt == nil
+    local timeout = streamLastLineAt ~= nil and STREAM_LINE_TIMEOUT_SECONDS
+      or STREAM_START_TIMEOUT_SECONDS
+    local lineStalled = anchor ~= nil and current - anchor > timeout
+    local snapshotStalled = streamAwaitingSnapshot and streamSnapshotSince ~= nil
+      and current - streamSnapshotSince > STREAM_SNAPSHOT_TIMEOUT_SECONDS
+    return lineStalled, snapshotStalled, silentStart
   end
 
   local function startStream(gen)
@@ -1888,22 +1954,15 @@ function M.new(adapters)
             kept[#kept + 1] = request
           end
         end
-        local previousKnown = {}
-        for _, provider in ipairs(state.active_providers) do
-          if type(provider) == "string" and provider ~= "" then
-            previousKnown[provider:lower()] = true
-          end
-        end
-        for _, request in ipairs(state.active_requests) do
-          local provider = tostring(request.provider or ""):lower()
-          if provider ~= "" and provider ~= "unknown" then
-            previousKnown[provider] = true
-          end
-        end
         providerEventSeq = providerEventSeq + 1
-        for normalized in pairs(previousKnown) do
+        for normalized in pairs(providerPresentSince) do
           if not activeSet[normalized] then
-            providerRemovedAt[normalized] = providerEventSeq
+            providerPresentSince[normalized] = nil
+          end
+        end
+        for normalized in pairs(activeSet) do
+          if providerPresentSince[normalized] == nil then
+            providerPresentSince[normalized] = providerEventSeq
           end
         end
         state.active_requests = kept
@@ -1943,7 +2002,20 @@ function M.new(adapters)
     local onLine = function(line)
       if ended or gen ~= generation or attempt ~= streamAttempt then return end
       if type(line) ~= "string" then return end
-      streamLastLineAt = now()
+      local current = now()
+      local lineStalled, snapshotStalled, silentStart = streamDeadlineState(current)
+      if lineStalled or snapshotStalled then
+        -- A callback after the deadline is stale even before the update tick
+        -- runs: never let a late line revive a stalled stream.
+        ended = true
+        stopStreamHandle()
+        local reason = snapshotStalled and "Activity stream snapshot stalled"
+          or "Activity stream stalled"
+        scheduleStreamReconnect(reason, silentStart)
+        changed()
+        return
+      end
+      streamLastLineAt = current
       streamRetryDelay = 0
       -- Avoid pattern matching on stream lines: Luau invokes its interrupt hook
       -- for every scanned character, so a long stats frame can exceed the host
@@ -1968,6 +2040,19 @@ function M.new(adapters)
 
     local onClose = function(result)
       if ended or gen ~= generation or attempt ~= streamAttempt then return end
+      local current = now()
+      local lineStalled, snapshotStalled, silentStart = streamDeadlineState(current)
+      if lineStalled or snapshotStalled then
+        -- A late close (including a stale 401) is a deadline failure, not an
+        -- authentication decision from an expired stream attempt.
+        ended = true
+        stopStreamHandle()
+        local reason = snapshotStalled and "Activity stream snapshot stalled"
+          or "Activity stream stalled"
+        scheduleStreamReconnect(reason, silentStart)
+        changed()
+        return
+      end
       ended = true
       streamAttempt = streamAttempt + 1
       streamHandle = nil
@@ -2025,6 +2110,7 @@ function M.new(adapters)
     usageFollowUpPending = false
     quotaFollowUpPending = false
     activityReconcileNotBefore = nil
+    activityReconcilePending = false
     streamRetryDelay = 0
     usageRetrying = false
     quotasRetrying = false
@@ -2032,6 +2118,8 @@ function M.new(adapters)
     quotaRetryDelay = 0
     usageCycleActive = false
     usageRequestStartedAt = nil
+    usageQueueExpiresAt = nil
+    usageQueuedExpire = nil
     quotaCycleActive = false
     quotaRequestStartedAt = nil
     refreshReconnecting()
@@ -2055,8 +2143,11 @@ function M.new(adapters)
     usageFollowUpPending = false
     quotaFollowUpPending = false
     activityReconcileNotBefore = nil
+    activityReconcilePending = false
     usageCycleActive = false
     usageRequestStartedAt = nil
+    usageQueueExpiresAt = nil
+    usageQueuedExpire = nil
     quotaCycleActive = false
     quotaRequestStartedAt = nil
     session = nil
@@ -2075,6 +2166,7 @@ function M.new(adapters)
     usageFollowUpPending = false
     quotaFollowUpPending = false
     activityReconcileNotBefore = nil
+    activityReconcilePending = false
     streamRetryDelay = 0
     usageRetrying = false
     quotasRetrying = false
@@ -2082,6 +2174,8 @@ function M.new(adapters)
     quotaRetryDelay = 0
     usageCycleActive = false
     usageRequestStartedAt = nil
+    usageQueueExpiresAt = nil
+    usageQueuedExpire = nil
     quotaCycleActive = false
     quotaRequestStartedAt = nil
     session = nil
@@ -2108,6 +2202,7 @@ function M.new(adapters)
     usageFollowUpPending = false
     quotaFollowUpPending = false
     activityReconcileNotBefore = nil
+    activityReconcilePending = false
     streamRetryDelay = 0
     usageRetrying = false
     quotasRetrying = false
@@ -2115,6 +2210,8 @@ function M.new(adapters)
     quotaRetryDelay = 0
     usageCycleActive = false
     usageRequestStartedAt = nil
+    usageQueueExpiresAt = nil
+    usageQueuedExpire = nil
     quotaCycleActive = false
     quotaRequestStartedAt = nil
     markActivityStale("Refreshing activity")
@@ -2185,13 +2282,7 @@ function M.new(adapters)
       changed()
     end
     if streamActive then
-      local anchor = streamLastLineAt or streamStartedAt
-      local silentStart = streamLastLineAt == nil
-      local timeout = streamLastLineAt ~= nil and STREAM_LINE_TIMEOUT_SECONDS
-        or STREAM_START_TIMEOUT_SECONDS
-      local lineStalled = anchor ~= nil and current - anchor > timeout
-      local snapshotStalled = streamAwaitingSnapshot and streamSnapshotSince ~= nil
-        and current - streamSnapshotSince > STREAM_SNAPSHOT_TIMEOUT_SECONDS
+      local lineStalled, snapshotStalled, silentStart = streamDeadlineState(current)
       if lineStalled or snapshotStalled then
         stopStreamHandle()
         local reason = snapshotStalled and "Activity stream snapshot stalled"
@@ -2200,18 +2291,37 @@ function M.new(adapters)
         changed()
       end
     end
-    if usageCycleActive and usageRequestStartedAt ~= nil
-      and current - usageRequestStartedAt > REQUEST_TIMEOUT_SECONDS then
-      statsGeneration = statsGeneration + 1
-      usageCycleActive = false
-      usageRequestStartedAt = nil
-      if usageActiveHandle ~= nil then usageActiveHandle.abandon() end
-      usageActiveHandle = nil
-      -- The request watchdog already waited 35 s; retry with the initial
-      -- short delay so timeout recovery does not add a capped backoff on top.
-      usageRetryDelay = 0
-      scheduleUsageFailure("Timed out waiting for usage data", true, current)
-      changed()
+    if usageCycleActive then
+      if usageRequestStartedAt ~= nil
+        and current - usageRequestStartedAt > REQUEST_TIMEOUT_SECONDS then
+        statsGeneration = statsGeneration + 1
+        usageCycleActive = false
+        usageRequestStartedAt = nil
+        usageQueueExpiresAt = nil
+        usageQueuedExpire = nil
+        if usageActiveHandle ~= nil then usageActiveHandle:abandon() end
+        usageActiveHandle = nil
+        -- The request watchdog already waited 35 s; retry with the initial
+        -- short delay so timeout recovery does not add a capped backoff on top.
+        usageRetryDelay = 0
+        scheduleUsageFailure("Timed out waiting for usage data", true, current)
+        changed()
+      elseif usageRequestStartedAt == nil and usageQueueExpiresAt ~= nil
+        and current > usageQueueExpiresAt then
+        if type(usageQueuedExpire) == "function" then
+          pcall(usageQueuedExpire)
+        else
+          if usageActiveHandle ~= nil then usageActiveHandle:abandon() end
+          usageActiveHandle = nil
+          usageQueueExpiresAt = nil
+          usageQueuedExpire = nil
+          statsGeneration = statsGeneration + 1
+          usageCycleActive = false
+          usageRetryDelay = 0
+          scheduleUsageFailure("Timed out waiting for usage data", true, current)
+          changed()
+        end
+      end
     end
     if quotaCycleActive then
       local expired = {}

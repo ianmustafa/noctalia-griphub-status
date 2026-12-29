@@ -716,6 +716,13 @@ do
   assertEqual(#findHttp(h, function(request) return contains(request.url, "/api/usage/stats?period=today") end), beforePollStats,
     "active refresh cycle is not superseded by a scheduled poll")
 
+  -- Keep the refreshed stream healthy with an in-deadline snapshot before
+  -- testing the normal poll interval later; late callbacks are rejected.
+  local liveStream = h.streamCalls[2]
+  h.decoded["live"] = { activeRequests = {}, recentRequests = {} }
+  liveStream.onLine("data: live")
+  liveStream.onLine("")
+
   -- Complete the refresh cycle so the next poll deadline is scheduled normally.
   for _, period in ipairs(ObserverData.PERIODS) do
     local requests = findHttp(h, function(request)
@@ -729,7 +736,6 @@ do
   providerCalls[#providerCalls].call.callback({ ok = true, status = 200, body = { connections = {} } })
 
   h.setNow(150)
-  local liveStream = h.streamCalls[2]
   liveStream.onLine("data: live")
   liveStream.onLine("")
   liveStream.onLine(": ping")
@@ -984,7 +990,11 @@ do
   assertEqual(reconciled.activity_freshness, "fresh", "reconciled activity remains fresh")
 
   -- If a stream snapshot arrives after REST dispatch, the older REST response
-  -- cannot overwrite the newer stream state.
+  -- cannot overwrite the newer stream state. Keep line liveness within the
+  -- 35 s deadline before the race clock advances.
+  h.setNow(1025)
+  stream.onLine(": ping")
+  stream.onLine("")
   h.setNow(1050)
   stream.onLine(": ping")
   stream.onLine("")
@@ -1232,6 +1242,12 @@ do
     assertEqual(baseline.quotas[1].available, true, provider .. " baseline available")
     assertEqual(baseline.quota_fetched_at, 1000, provider .. " baseline success time")
 
+    -- Keep the confirmed stream line-live through the quota-only time jump.
+    for _, at in ipairs({ 1030, 1060, 1090 }) do
+      h.setNow(at)
+      h.streamCalls[1].onLine(": ping")
+      h.streamCalls[1].onLine("")
+    end
     h.setNow(1100)
     assertTrue(h.data:refreshQuotas(), provider .. " refresh accepted")
     providers = pending(providersUrl)
@@ -1531,6 +1547,11 @@ do
   assertEqual(baseline.quotas[1].available, true, "MiniMax baseline available")
   assertEqual(#baseline.quotas[1].quotas, 2, "MiniMax baseline rows normalized")
 
+  for _, at in ipairs({ 1030, 1060, 1090 }) do
+    h.setNow(at)
+    h.streamCalls[1].onLine(": ping")
+    h.streamCalls[1].onLine("")
+  end
   h.setNow(1100)
   assertTrue(h.data:refreshQuotas(), "MiniMax nested error refresh accepted")
   respond(pending(providersUrl), { ok = true, status = 200, body = connections })
@@ -3016,6 +3037,232 @@ do
   assertEqual(boundaryState.period_totals.today.requests, 3, "callback at exact 35 s deadline is accepted")
   assertEqual(boundaryState.period_freshness.today, "fresh", "deadline-boundary today period becomes fresh")
   assertNil(boundaryState.usage_reason, "deadline-boundary callback is not classified as timeout")
+end
+
+-- 44. A provider previously unknown to removal tracking must still be present
+-- in every named snapshot since REST dispatch; [] then [openai] must exclude a
+-- stale REST model row for openai.
+do
+  local h = newHarness({ now = 1500, config = { refresh_seconds = 2, busy_hold_seconds = 12 } })
+  local staleRow = { model = "stale-unknown-provider-model", provider = "openai", count = 1 }
+  h.decoded["unknown-provider-empty"] = {}
+  h.decoded["unknown-provider-readd"] = { "openai" }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function body(total, active)
+    return {
+      totalRequests = total, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = active or {}, recentRequests = {}, byModel = {},
+    }
+  end
+  local function pending(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      if not calls[index].call.done then return calls[index].call end
+    end
+    return nil
+  end
+  for _, period in ipairs(ObserverData.PERIODS) do
+    local call = pending(period)
+    assertTrue(call ~= nil, "initial stats period " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = body(1, {}) })
+  end
+  h.setNow(1512)
+  h.data:update()
+  local today = pending("today")
+  assertTrue(today ~= nil, "next today REST request in flight")
+  stream.onLine("event: activity")
+  stream.onLine("data: unknown-provider-empty")
+  stream.onLine("")
+  stream.onLine("event: activity")
+  stream.onLine("data: unknown-provider-readd")
+  stream.onLine("")
+  today.done = true
+  today.callback({ ok = true, status = 200, body = body(7, { staleRow }) })
+  local state = h.data:snapshot()
+  assertEqual(state.period_totals.today.requests, 7, "totals still update for unknown-provider ambiguity")
+  assertEqual(#state.active_requests, 0,
+    "provider must be present in every named snapshot since dispatch")
+  assertEqual(state.busy, false, "stale model row does not restore busy")
+end
+
+-- 45. Reconciliation cooldown is set when the forced cycle actually dispatches,
+-- preventing back-to-back forced cycles after a delayed dispatch.
+do
+  local h = newHarness({ now = 4000, config = { refresh_seconds = 2 } })
+  h.decoded["dispatch-cooldown-a"] = { "openai" }
+  h.decoded["dispatch-cooldown-b"] = { "antigravity" }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function body(total)
+    return {
+      totalRequests = total, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    }
+  end
+  local function pending(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      if not calls[index].call.done then return calls[index].call end
+    end
+    return nil
+  end
+  local function sendActivity(key)
+    stream.onLine("event: activity")
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  local function respond(period, total)
+    local call = pending(period)
+    assertTrue(call ~= nil, "pending stats period " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = body(total) })
+  end
+  -- Initial cycle is ambiguous after dispatch, but finish it after the old
+  -- scheduling-time cooldown would already have expired.
+  local firstToday = pending("today")
+  assertTrue(firstToday ~= nil, "initial today request in flight")
+  sendActivity("dispatch-cooldown-a")
+  firstToday.done = true
+  firstToday.callback({ ok = true, status = 200, body = body(1) })
+  h.setNow(4013)
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 2) end
+  h.setNow(4014)
+  h.data:update()
+  local forcedToday = pending("today")
+  assertTrue(forcedToday ~= nil, "forced reconciliation dispatches at 4014")
+  sendActivity("dispatch-cooldown-b")
+  forcedToday.done = true
+  forcedToday.callback({ ok = true, status = 200, body = body(3) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 4) end
+  local todayBeforeTick = #findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end)
+  h.setNow(4015)
+  h.data:update()
+  local todayAfterTick = #findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end)
+  assertEqual(todayAfterTick, todayBeforeTick,
+    "cooldown from actual dispatch prevents back-to-back forced stats cycle")
+end
+
+-- 46. Stream callbacks arriving after the 35 s stream/snapshot deadline but
+-- before the update tick are rejected before processing: stale late lines and
+-- 401 closes cannot revive or invalidate the session, while healthy heartbeats
+-- keep a confirmed idle stream alive.
+do
+  local late = newHarness({ now = 5000 })
+  late.decoded["late-stream-snapshot"] = {
+    activeRequests = { { model = "late-model", provider = "openai", count = 1 } },
+    recentRequests = {},
+  }
+  late.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local lateStream = late.streamCalls[1]
+  late.setNow(5036)
+  lateStream.onLine("data: late-stream-snapshot")
+  lateStream.onLine("")
+  local lateState = late.data:snapshot()
+  assertNil(lateState.activity_updated_at, "late stream snapshot is not processed")
+  assertEqual(lateState.activity_freshness, "unavailable", "late stream snapshot cannot mark fresh")
+  assertEqual(lateState.busy, false, "late stream snapshot cannot mark busy")
+  assertEqual(lateStream.stopped, true, "late stream is stopped by its deadline")
+  assertEqual(lateState.reconnecting, true, "late stream reports reconnecting")
+  assertEqual(#late.streamCalls, 1, "late stream does not immediately open another before backoff")
+
+  local authH = newHarness({ now = 6000 })
+  local unauthorized = {}
+  authH.data:setOnUnauthorized(function(reason) unauthorized[#unauthorized + 1] = reason end)
+  authH.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local lateClose = authH.streamCalls[1]
+  authH.setNow(6036)
+  lateClose.onClose({ ok = true, status = 401 })
+  assertEqual(#unauthorized, 0, "late stream 401 close cannot notify stale auth loss")
+  assertEqual(lateClose.stopped, true, "late closed stream is cleaned as deadline failure")
+  local lateAuthState = authH.data:snapshot()
+  assertTrue(contains(lateAuthState.activity_reason or "", "stalled"),
+    "late stream close records deadline reason")
+  assertEqual(lateAuthState.reconnecting, true, "late stream close reports reconnecting")
+  authH.setNow(6038)
+  authH.data:update()
+  assertEqual(#authH.streamCalls, 2, "late stream close retries after initial stream backoff")
+
+  local healthy = newHarness({ now = 7000 })
+  healthy.decoded["healthy-stream-snapshot"] = {
+    activeRequests = {}, recentRequests = {},
+  }
+  healthy.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local healthyStream = healthy.streamCalls[1]
+  healthyStream.onLine("data: healthy-stream-snapshot")
+  healthyStream.onLine("")
+  healthy.setNow(7025)
+  healthyStream.onLine(": ping")
+  healthyStream.onLine("")
+  healthy.setNow(7050)
+  healthyStream.onLine(": ping")
+  healthyStream.onLine("")
+  assertEqual(healthyStream.stopped, false, "healthy 25 s heartbeats keep confirmed stream alive")
+  assertEqual(#healthy.streamCalls, 1, "healthy heartbeat stream does not reconnect")
+  local healthyState = healthy.data:snapshot()
+  assertEqual(healthyState.activity_freshness, "fresh", "healthy heartbeat keeps activity fresh")
+  assertEqual(healthyState.activity_updated_at, 7000, "heartbeat does not fabricate activity update time")
+end
+
+-- 47. Queued usage requests have a bounded queue wait and are rejected before
+-- dispatch when a slot opens or on update, without touching active physical
+-- slots, and preserve retry scheduling.
+do
+  local function saturatedUsageHarness()
+    local h = newHarness({ now = 1000, config = { refresh_seconds = 120 } })
+    h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+    h.data:refresh()
+    h.data:refresh()
+    h.data:refresh()
+    assertEqual(#h.httpCalls, 6, "six physical slots occupied with queued current usage")
+    return h
+  end
+  local todayUrl = "http://localhost:20128/api/usage/stats?period=today"
+  local function todayCount(h)
+    return #findHttp(h, function(request) return request.url == todayUrl end)
+  end
+
+  local updateExpired = saturatedUsageHarness()
+  local priorTodays = todayCount(updateExpired)
+  assertEqual(priorTodays, 3, "three prior today requests were physically dispatched")
+  updateExpired.setNow(1036)
+  updateExpired.data:update()
+  assertEqual(#updateExpired.httpCalls, 6,
+    "update-time queued usage expiry launches no physical request")
+  assertEqual(todayCount(updateExpired), priorTodays, "expired queued usage never dispatches")
+  local updateState = updateExpired.data:snapshot()
+  assertEqual(updateState.usage_freshness, "unavailable", "queued usage expiry marks usage unavailable")
+  assertTrue(contains(updateState.usage_reason or "", "Timed out"),
+    "queued usage expiry records timeout reason")
+  assertEqual(updateState.reconnecting, true, "queued usage expiry enters reconnect backoff")
+
+  local dispatchExpired = saturatedUsageHarness()
+  local dispatchPrior = todayCount(dispatchExpired)
+  dispatchExpired.setNow(1036)
+  -- Free one physical slot without an update tick; expired queued usage must
+  -- be rejected before dispatch instead of starting a stale request.
+  local freed = dispatchExpired.httpCalls[1]
+  freed.done = true
+  freed.callback({ ok = true, status = 200, body = {} })
+  assertEqual(#dispatchExpired.httpCalls, 6,
+    "dispatch-time queued usage expiry launches no physical request")
+  assertEqual(todayCount(dispatchExpired), dispatchPrior, "queued usage rejected before slot dispatch")
+  local dispatchState = dispatchExpired.data:snapshot()
+  assertTrue(contains(dispatchState.usage_reason or "", "Timed out"),
+    "dispatch-time queued usage expiry records timeout")
+  dispatchExpired.setNow(1038)
+  dispatchExpired.data:update()
+  assertEqual(todayCount(dispatchExpired), dispatchPrior + 1,
+    "bounded queued timeout schedules a new usage retry")
 end
 
 print("observer data tests passed")

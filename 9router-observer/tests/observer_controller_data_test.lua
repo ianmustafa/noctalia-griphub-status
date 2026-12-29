@@ -435,8 +435,13 @@ do
   respondStats(3)
   assertEqual(h.controller:getState().usage_freshness, "fresh", "forced refresh restores usage")
 
-  -- Advance to the next usage poll with heartbeat evidence, then let the
-  -- request stall past its watchdog.
+  -- Advance to the next usage poll with bounded heartbeat evidence, then let
+  -- the request stall past its watchdog while the stream stays healthy.
+  for at = 545, 1205, 30 do
+    h.setNow(at)
+    stream2.onLine(": ping")
+    stream2.onLine("")
+  end
   h.setNow(1235)
   stream2.onLine(": ping")
   stream2.onLine("")
@@ -444,6 +449,9 @@ do
   respondProvidersEmpty()
   local stalled = pendingStats("today")
   assertTrue(stalled ~= nil, "periodic usage poll starts")
+  h.setNow(1260)
+  stream2.onLine(": ping")
+  stream2.onLine("")
   h.setNow(1273)
   stream2.onLine(": ping")
   stream2.onLine("")
