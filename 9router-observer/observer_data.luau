@@ -24,6 +24,9 @@ local STREAM_RECONNECT_SECONDS = RETRY_INITIAL_SECONDS
 local WAKE_RECENT_LINE_SECONDS = 5
 local MAX_ACTIVE = 10
 local MAX_RECENT = 15
+-- 9Router 0.6.5 returns at most 20 deduped recent requests. Keep tracking that
+-- bounded supported feed separately from the 15 rows displayed in the panel.
+local MAX_RECENT_FEED = 20
 
 local function finite(value)
   local n = tonumber(value)
@@ -248,10 +251,10 @@ local function normActive(items)
   return out
 end
 
-local function normRecent(items)
+local function normRecent(items, limit)
   local out = {}
   if type(items) ~= "table" then return out end
-  local count = math.min(#items, MAX_RECENT)
+  local count = math.min(#items, limit or MAX_RECENT)
   for index = 1, count do
     local entry = items[index]
     if type(entry) == "table" and entry.model ~= nil and entry.model ~= "" then
@@ -274,8 +277,9 @@ end
 -- Luau's length operator gives the array size for decoded arrays, while JSON
 -- objects with string keys have length 0 and a non-nil next() entry. Empty []
 -- and {} both decode to the same empty plain table with no marker, so an empty
--- table is accepted as an empty list. Only the retained prefix up to the UI cap
--- is validated, keeping validation bounded without scanning oversized tails.
+-- table is accepted as an empty list. Only the retained prefix up to the UI or
+-- feed cap is validated, keeping validation bounded without scanning oversized
+-- tails.
 local function isSnapshotList(value, limit)
   if type(value) ~= "table" then return false end
   local length = #value
@@ -819,6 +823,14 @@ function M.new(adapters)
     return false
   end
 
+  local function hasQuotaValues()
+    if state.quota_fetched_at ~= nil then return true end
+    for _, entry in ipairs(state.quotas) do
+      if type(entry) == "table" and entry.available == true then return true end
+    end
+    return false
+  end
+
   local function markUsageStale(reason, allPeriods)
     if allPeriods then
       for _, period in ipairs(PERIODS) do
@@ -857,7 +869,7 @@ function M.new(adapters)
   end
 
   local function markQuotasStale(reason)
-    if state.quotas_available or state.quota_fetched_at ~= nil then
+    if hasQuotaValues() then
       state.quotas_freshness = "stale"
     else
       state.quotas_freshness = "unavailable"
@@ -1015,7 +1027,7 @@ function M.new(adapters)
     local recentField = data.recentRequests ~= nil
     if not activeField and not recentField then return false, false end
     local validActive = isSnapshotList(data.activeRequests, MAX_ACTIVE)
-    local validRecent = isSnapshotList(data.recentRequests, MAX_RECENT)
+    local validRecent = isSnapshotList(data.recentRequests, MAX_RECENT_FEED)
     local mutated = false
     if validActive then
       state.active_requests = normActive(data.activeRequests)
@@ -1037,7 +1049,8 @@ function M.new(adapters)
         if top.timestamp ~= "" then state.last_timestamp = top.timestamp end
       end
       if fromStream and validActive then
-        local incomingCounts = buildRecentCounts(state.recent_requests)
+        local recentFeed = normRecent(data.recentRequests, MAX_RECENT_FEED)
+        local incomingCounts = buildRecentCounts(recentFeed)
         if not seenPrimed then
           seenPrimed = true
           seenRecentCounts = incomingCounts
@@ -1481,8 +1494,8 @@ function M.new(adapters)
       end
       local period = PERIODS[index]
       index = index + 1
-      local activitySeqAtDispatch = streamSnapshotSeq
-      local activityEpochAtDispatch = activityEpoch
+      local activitySeqAtDispatch = nil
+      local activityEpochAtDispatch = nil
       local request = {
         url = state.base_url .. "/api/usage/stats?period=" .. period,
         method = "GET",
@@ -1533,6 +1546,7 @@ function M.new(adapters)
         -- reported a snapshot, but never let a REST request dispatched before
         -- a newer stream snapshot overwrite that stream state.
         if type(decoded) == "table"
+          and activitySeqAtDispatch ~= nil
           and activitySeqAtDispatch == streamSnapshotSeq
           and activityEpochAtDispatch == activityEpoch then
           applyActivitySnapshot(decoded, false)
@@ -1548,6 +1562,8 @@ function M.new(adapters)
         function(startedAt, handle)
           usageRequestStartedAt = startedAt
           usageActiveHandle = handle
+          activitySeqAtDispatch = streamSnapshotSeq
+          activityEpochAtDispatch = activityEpoch
         end)
     end
 

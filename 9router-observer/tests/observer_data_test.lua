@@ -1755,4 +1755,180 @@ do
   assertEqual(latestPending(quotaUrl("p4")), nil, "aborted queued p4 never dispatches after slot frees")
 end
 
+-- 24. Usage activity sequence/epoch capture starts at actual HTTP dispatch,
+-- not when the request is queued behind a saturated pool.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 2 } })
+  h.data:setSession("http://localhost:20128", function(accept)
+    return { "Accept: " .. accept, "Cookie: auth_token=queue-epoch-cookie" }
+  end)
+  h.data:refresh()
+  local function latestPending(url)
+    for index = #h.httpCalls, 1, -1 do
+      local call = h.httpCalls[index]
+      if call.request.url == url and not call.done then return call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    assertTrue(call ~= nil, "expected pending request for response")
+    call.done = true
+    call.callback(response)
+  end
+  for _, period in ipairs(ObserverData.PERIODS) do
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    respond(latestPending(url), { ok = true, status = 200, body = {
+      totalRequests = 1, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    } })
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  local connections = {}
+  for index = 1, 4 do
+    connections[index] = {
+      id = "q" .. tostring(index), provider = "openai",
+      name = "Q" .. tostring(index), isActive = true,
+    }
+  end
+  respond(latestPending(providersUrl), { ok = true, status = 200, body = { connections = connections } })
+  local statsTodayUrl = "http://localhost:20128/api/usage/stats?period=today"
+  local stream = h.streamCalls[2]
+  assertTrue(stream ~= nil, "refresh started replacement stream")
+  h.decoded["queued-sse"] = {
+    activeRequests = {},
+    recentRequests = {
+      { model = "sse-while-queued", provider = "openai", timestamp = "2026-12-28T10:00:00Z" },
+    },
+  }
+  h.setNow(1013)
+  local callsBeforeQueue = #h.httpCalls
+  h.data:update()
+  assertEqual(#h.httpCalls, callsBeforeQueue, "usage request queues behind saturated HTTP pool")
+  stream.onLine("data: queued-sse")
+  stream.onLine("")
+  assertEqual(h.data:snapshot().recent_requests[1].model, "sse-while-queued",
+    "queued SSE snapshot updates activity before usage dispatch")
+  -- Release one old stuck physical slot; the queued usage request dispatches.
+  h.httpCalls[1].callback({ ok = true, status = 200, body = {} })
+  local dispatched = nil
+  for index = callsBeforeQueue + 1, #h.httpCalls do
+    if h.httpCalls[index].request.url == statsTodayUrl then dispatched = h.httpCalls[index] end
+  end
+  assertTrue(dispatched ~= nil, "queued usage request dispatches after slot opens")
+  dispatched.done = true
+  dispatched.callback({ ok = true, status = 200, body = {
+    totalRequests = 3, totalCost = 0.3, totalPromptTokens = 30,
+    totalCompletionTokens = 15, totalCachedTokens = 0,
+    activeRequests = {},
+    recentRequests = {
+      { model = "rest-dispatched-after-sse", provider = "openai",
+        timestamp = "2026-12-28T10:01:00Z" },
+    },
+    byModel = {},
+  } })
+  local final = h.data:snapshot()
+  assertEqual(final.recent_requests[1].model, "rest-dispatched-after-sse",
+    "usage request dispatched after SSE applies its REST activity snapshot")
+end
+
+-- 25. Completion tracking uses the bounded supported 20-entry recent feed,
+-- not only the 15 displayed rows, so reordering across the cutoff is quiet.
+do
+  local ts = "2026-12-28T10:00:00.000Z"
+  local function row(index)
+    return {
+      model = "feed-model-" .. tostring(index), provider = "openai", timestamp = ts, status = "ok",
+      promptTokens = index, completionTokens = index * 2,
+    }
+  end
+  local function frame(order)
+    local list = {}
+    for position, index in ipairs(order) do list[position] = row(index) end
+    return { activeRequests = {}, recentRequests = list }
+  end
+  local primeOrder, reorderedOrder, newOrder = {}, {}, {}
+  for index = 1, 20 do primeOrder[index] = index end
+  reorderedOrder[1] = 20
+  for index = 1, 19 do reorderedOrder[index + 1] = index end
+  newOrder[1] = 21
+  for index = 1, 19 do newOrder[index + 1] = index end
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120, busy_hold_seconds = 12 } })
+  h.decoded["feed-prime"] = frame(primeOrder)
+  h.decoded["feed-reorder"] = frame(reorderedOrder)
+  h.decoded["feed-new"] = frame(newOrder)
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function send(key)
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  send("feed-prime")
+  local primed = h.data:snapshot()
+  assertEqual(primed.busy, false, "20-entry feed baseline is not busy")
+  assertEqual(#primed.recent_requests, 15, "displayed recent list remains capped at 15")
+  h.setNow(1005)
+  send("feed-reorder")
+  local reordered = h.data:snapshot()
+  assertEqual(reordered.busy, false, "reorder across 15-row cutoff does not create busy")
+  assertEqual(reordered.recent_requests[1].model, "feed-model-20",
+    "row moving across cutoff updates displayed activity")
+  assertEqual(#reordered.recent_requests, 15, "reordered display remains capped")
+  h.setNow(1010)
+  send("feed-new")
+  local newArrival = h.data:snapshot()
+  assertEqual(newArrival.busy, true, "new completion in full feed still creates busy")
+  assertEqual(newArrival.recent_requests[1].model, "feed-model-21",
+    "new completion displayed first")
+end
+
+-- 26. Provider failure after all first quota account attempts timed out keeps
+-- never-fetched quota values unavailable instead of stale.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.decoded["quota-stream"] = { activeRequests = {}, recentRequests = {} }
+  h.streamCalls[1].onLine("data: quota-stream")
+  h.streamCalls[1].onLine("")
+  local function pending(url)
+    local list = findHttp(h, function(request) return request.url == url end)
+    for index = #list, 1, -1 do
+      if not list[index].call.done then return list[index].call end
+    end
+    return nil
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  local quotaUrl = "http://localhost:20128/api/usage/c1"
+  local providers = pending(providersUrl)
+  providers.done = true
+  providers.callback({ ok = true, status = 200, body = {
+    connections = { { id = "c1", provider = "openai", name = "C1", isActive = true } },
+  } })
+  local firstQuota = pending(quotaUrl)
+  assertTrue(firstQuota ~= nil, "first quota request pending before timeout")
+  h.setNow(1040)
+  h.streamCalls[1].onLine(": ping")
+  h.streamCalls[1].onLine("")
+  h.data:update()
+  local timedOut = h.data:snapshot()
+  assertEqual(timedOut.quotas_freshness, "unavailable",
+    "all timed-out first account attempts keep quotas unavailable")
+  assertEqual(timedOut.quotas[1].available, false, "timed-out account has no values")
+  assertEqual(timedOut.quota_fetched_at, nil, "timed-out first cycle has no success time")
+  assertEqual(timedOut.quotas_available, true, "provider account list remains available")
+
+  h.setNow(1042)
+  h.data:update()
+  local retryProviders = pending(providersUrl)
+  assertTrue(retryProviders ~= nil, "quota retry requests provider list after backoff")
+  retryProviders.done = true
+  retryProviders.callback({ ok = false, status = 0, body = "" })
+  local failed = h.data:snapshot()
+  assertEqual(failed.quotas_freshness, "unavailable",
+    "provider failure cannot flip never-fetched quotas to stale")
+  assertEqual(failed.quota_fetched_at, nil, "provider failure keeps no success time")
+  assertEqual(failed.quotas[1].available, false, "account stays unavailable without values")
+  assertEqual(failed.reconnecting, true, "provider failure still reports reconnecting")
+end
+
 print("observer data tests passed")
