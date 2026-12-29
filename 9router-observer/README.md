@@ -355,12 +355,35 @@ remembered-password loads, are serialized per server scope, so an asynchronous
 logout or rejection erase completes before a later credential save or same-scope
 remembered-password lookup, and a pending save cannot land after logout. A
 rejected replacement whose stored-credential erase fails shows the generic
-storage warning. Queued remembered-password lookups are dropped when a
-generation change invalidates them, and a timed-out lookup releases its queue
-slot while ignoring any late callback, so it cannot block logout or a
-replacement save. Writes and erases still wait for their callback to preserve
-ordering; if the host never delivers a callback for one of those mutations,
-later operations for that scope wait rather than racing.
+storage warning. Failed erasure records a per-server-scope guard that blocks
+automatic loading of the old saved password and keeps that warning visible
+across reloads, generation changes and switch-back until a later erase succeeds
+or an explicit replacement credential is saved. Queued remembered-password
+lookups are dropped when a generation change invalidates them. Pending
+(non-active) mutations are coalesced to at most one erase followed by the newest
+store for that scope, preserving final ordering while clearing superseded
+plaintext passwords and skipped callbacks. If the host never delivers a
+callback for an active mutation, later operations for that scope wait rather
+than racing.
+
+Noctalia v5.4.0–v5.8.0 `noctalia.runAsync(argv, callback, timeoutMs)` clamps
+timeouts to 50 ms–60 s, runs the command on a detached worker thread, and on
+timeout sends `SIGTERM` then `SIGKILL` to the child process group before
+delivering a `timedOut` result (`src/scripting/luau_host.cpp` and the process
+runner). The plugin API returns only whether the command was accepted and
+exposes no cancellation handle or PID. Observer passes host timeouts for
+`secret-tool` (lookup 5 s, store 10 s, erase 5 s); the 12 s controller lookup
+deadline is only a fallback beyond the host's 5 s lookup timeout. A timed-out
+lookup releases its queue slot so it cannot block logout or replacement saves,
+and any late callback is ignored, but because termination is not confirmed the
+unconfirmed physical operation keeps counting against the 2-operation auth cap
+until that callback arrives (or remains occupied if it never does). This bounds
+real authentication subprocesses to 2 at the cost that lost callbacks can
+permanently consume a slot. Mutations are never logically abandoned on timeout
+because doing so could reorder keyring writes; the store helper removes its
+temporary secret file on shell exit/signal as well as callback cleanup, but a
+completely lost host/kernel failure can still leave cleanup to OS process
+termination.
 
 HTTP and HTTPS are both accepted without a security-trade-off warning. Observer
 does not use `secret = true` settings because that requires plugin API 47 and

@@ -111,6 +111,7 @@ do
   assertTrue(argvContains(argv, "9router-observer"), "Observer-specific keyring service")
   assertTrue(argvContains(argv, "http://localhost:20128"), "scope passed to store")
   assertTrue(argvContains(argv, temp.path), "temp file path passed as positional argument")
+  assertTrue(contains(argv[3] or "", "trap cleanup EXIT HUP INT TERM"), "store shell cleans temp file on signal")
   runCalls[1].callback({ exitCode = 0, stdout = "", stderr = "", timedOut = false })
   assertEqual(#captured, 1, "store callback delivered")
   assertEqual(captured[1].ok, true, "store success reported")

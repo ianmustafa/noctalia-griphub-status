@@ -105,8 +105,10 @@ function M.new(adapters)
     end
 
     local label = "9Router Observer password (" .. scope .. ")"
-    local script = 'secret-tool store --label "$1" service "' .. SERVICE_NAME .. '" server "$2" < "$3"; '
-      .. 'rc=$?; rm -f -- "$3"; exit $rc'
+    local script = 'cleanup() { rm -f -- "$3"; }; '
+      .. 'trap cleanup EXIT HUP INT TERM; '
+      .. 'secret-tool store --label "$1" service "' .. SERVICE_NAME .. '" server "$2" < "$3"; '
+      .. 'rc=$?; cleanup; trap - EXIT HUP INT TERM; exit $rc'
     local argv = { "sh", "-c", script, "sh", label, scope, path }
 
     local delivered = false
