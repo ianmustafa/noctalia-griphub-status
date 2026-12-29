@@ -1672,10 +1672,7 @@ function M.new(adapters)
   local function fetchStats(gen)
     statsGeneration = statsGeneration + 1
     local sgen = statsGeneration
-    if activityReconcilePending then
-      activityReconcilePending = false
-      activityReconcileNotBefore = now() + pollSeconds()
-    end
+    local reconcileCycle = activityReconcilePending
     usageCycleActive = true
     usageFollowUpPending = false
     usageRequestStartedAt = nil
@@ -1837,6 +1834,13 @@ function M.new(adapters)
           activitySeqAtDispatch = streamSnapshotSeq
           providerSeqAtDispatch = providerEventSeq
           activityEpochAtDispatch = activityEpoch
+          if reconcileCycle and activityReconcilePending then
+            -- Start paced cooldown only when the forced reconciliation's first
+            -- usage request actually dispatches; queue delays and expiry
+            -- before dispatch keep the pending intent coalesced for retry.
+            activityReconcilePending = false
+            activityReconcileNotBefore = startedAt + pollSeconds()
+          end
         end,
         {
           queueExpiresAt = queuedAt + REQUEST_TIMEOUT_SECONDS,

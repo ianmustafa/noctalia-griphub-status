@@ -3265,4 +3265,182 @@ do
     "bounded queued timeout schedules a new usage retry")
 end
 
+-- 48. Forced reconciliation cooldown starts on the first forced usage request's
+-- actual HTTP dispatch, not fetchStats invocation; saturated slots can delay
+-- dispatch past the polling interval but within the queue deadline without
+-- allowing a second forced cycle, and pending survives queue expiry.
+do
+  local h = newHarness({ now = 8000, config = { refresh_seconds = 2 } })
+  local statsTodayUrl = "http://localhost:20128/api/usage/stats?period=today"
+  local function body(total)
+    return {
+      totalRequests = total, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    }
+  end
+  local function pending(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      if not calls[index].call.done then return calls[index].call end
+    end
+    return nil
+  end
+  local function todayCount()
+    return #findHttp(h, function(request) return request.url == statsTodayUrl end)
+  end
+  local function sendActivity(key, providers)
+    h.decoded[key] = providers
+    local stream = h.streamCalls[#h.streamCalls]
+    stream.onLine("event: activity")
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  local function respond(period, total)
+    local call = pending(period)
+    assertTrue(call ~= nil, "pending stats " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = body(total) })
+  end
+
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  h.data:refresh()
+  h.data:refresh()
+  assertEqual(#h.httpCalls, 6, "six physical slots saturated before ambiguity")
+
+  -- Current stats cycle is ambiguous: event arrives after its request dispatch.
+  sendActivity("dispatch-cooldown-saturated-a", { "openai" })
+  for _, period in ipairs(ObserverData.PERIODS) do respond(period, 1) end
+  -- Finish by occupying the one freed slot with a fresh quota provider call,
+  -- keeping all six physical slots full when the forced usage cycle is queued.
+  assertTrue(h.data:refreshQuotas(), "quota refresh occupies remaining slot")
+  assertEqual(#h.httpCalls, 11, "all six physical slots remain occupied")
+  local todaysBeforeQueued = todayCount()
+  h.data:update()
+  assertEqual(#h.httpCalls, 11, "forced reconciliation starts queued behind saturated slots")
+  assertEqual(todayCount(), todaysBeforeQueued, "forced usage not dispatched while saturated")
+
+  h.setNow(8020) -- past the 12 s poll interval, inside the 35 s queue deadline
+  local freed = h.httpCalls[1]
+  freed.done = true
+  freed.callback({ ok = true, status = 200, body = {} })
+  assertEqual(todayCount(), todaysBeforeQueued + 1,
+    "queued forced usage dispatches when slot opens after cooldown-length wait")
+  local forcedToday = pending("today")
+  assertTrue(forcedToday ~= nil, "forced today request in flight after delayed dispatch")
+  sendActivity("dispatch-cooldown-saturated-b", { "antigravity" })
+  forcedToday.done = true
+  forcedToday.callback({ ok = true, status = 200, body = body(2) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do
+    local call = pending(period)
+    -- 24h..60d may be dispatched synchronously into freed slots sequentially.
+    if call == nil then
+      -- Responding one period launches the next; loop handled below.
+      break
+    end
+    call.done = true
+    call.callback({ ok = true, status = 200, body = body(3) })
+  end
+  -- Ensure any remaining periods of the forced cycle are answered.
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do
+    local calls = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+    end)
+    local latest = calls[#calls] and calls[#calls].call
+    if latest ~= nil and not latest.done then
+      latest.done = true
+      latest.callback({ ok = true, status = 200, body = body(3) })
+    end
+  end
+  local beforeTick = todayCount()
+  h.setNow(8021)
+  h.data:update()
+  assertEqual(todayCount(), beforeTick,
+    "actual-dispatch cooldown prevents back-to-back forced cycle after saturated delay")
+end
+
+-- 49. A forced reconciliation that expires in the queue before dispatch keeps
+-- its pending intent coalesced; the retry consumes it only when that usage
+-- request actually dispatches, starting cooldown from that dispatch time.
+do
+  local h = newHarness({ now = 9000, config = { refresh_seconds = 2 } })
+  local statsTodayUrl = "http://localhost:20128/api/usage/stats?period=today"
+  local function body(total)
+    return {
+      totalRequests = total, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    }
+  end
+  local function pending(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      if not calls[index].call.done then return calls[index].call end
+    end
+    return nil
+  end
+  local function todayCount()
+    return #findHttp(h, function(request) return request.url == statsTodayUrl end)
+  end
+  local function sendActivity(key, providers)
+    h.decoded[key] = providers
+    local stream = h.streamCalls[#h.streamCalls]
+    stream.onLine("event: activity")
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  local function respond(period, total)
+    local call = pending(period)
+    assertTrue(call ~= nil, "pending stats " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = body(total) })
+  end
+
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  h.data:refresh()
+  h.data:refresh()
+  sendActivity("retained-reconcile-a", { "openai" })
+  for _, period in ipairs(ObserverData.PERIODS) do respond(period, 1) end
+  assertTrue(h.data:refreshQuotas(), "quota refresh occupies sixth physical slot")
+  local todaysBeforeQueue = todayCount()
+  h.data:update()
+  assertEqual(#h.httpCalls, 11, "forced reconciliation queued behind saturated slots")
+
+  -- Keep the stream healthy while the queued usage request waits past its
+  -- queue deadline without any physical slot opening.
+  local latestStream = h.streamCalls[#h.streamCalls]
+  for at = 9010, 9030, 10 do
+    h.setNow(at)
+    latestStream.onLine(": ping")
+    latestStream.onLine("")
+  end
+  h.setNow(9036)
+  local freed = h.httpCalls[1]
+  freed.done = true
+  freed.callback({ ok = true, status = 200, body = {} })
+  assertEqual(todayCount(), todaysBeforeQueue,
+    "expired queued forced usage is rejected before dispatch")
+  assertTrue(contains(h.data:snapshot().usage_reason or "", "Timed out"),
+    "expired queued forced usage records timeout")
+
+  -- Retry dispatches into the freed slot at 9038; pending intent must survive
+  -- and start cooldown at 9038 rather than at the old 9000 fetchStats call.
+  h.setNow(9038)
+  h.data:update()
+  assertEqual(todayCount(), todaysBeforeQueue + 1, "queued retry dispatches when slot becomes available")
+  local retriedToday = pending("today")
+  assertTrue(retriedToday ~= nil, "retried forced today request in flight")
+  sendActivity("retained-reconcile-b", { "antigravity" })
+  retriedToday.done = true
+  retriedToday.callback({ ok = true, status = 200, body = body(2) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 3) end
+  local beforeTick = todayCount()
+  h.setNow(9039)
+  h.data:update()
+  assertEqual(todayCount(), beforeTick,
+    "retained pending consumes cooldown at retry dispatch and avoids back-to-back cycle")
+end
+
 print("observer data tests passed")
