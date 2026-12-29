@@ -3088,4 +3088,216 @@ do
   assertEqual(configH.loginCalls[4].password, "config-manual-during-429", "manual replacement survives deadline wait")
 end
 
+-- 35. Guard persistence failures confirm old entries gone or warn visibly,
+-- legacy deterministic auth files clean separately, stale 429 callbacks record
+-- per-scope cooldowns, and a successful store for another scope settles its
+-- guard without touching the current server UI.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+
+  local function markerCount(files)
+    local count = 0
+    for path in pairs(files) do
+      if path:find(".superseded-", 1, true) then count = count + 1 end
+    end
+    return count
+  end
+
+  -- Marker write failure + confirmed fallback erase removes the old keyring
+  -- entry so recreation cannot auto-login stale credentials.
+  local filesA = {}
+  local dataDirA = "/data/observer-guard-write-fail-a"
+  local storedA = { [A] = "guard-write-fail-old-secret" }
+  local loadCallsA = 0
+  local function makeWriteFailHarness(options)
+    options = options or {}
+    return newHarness({
+      config = config({ remember_password = true, base_url = A }),
+      files = options.files or filesA,
+      dataDir = options.dataDir or dataDirA,
+      now = options.now or 100,
+      writeFile = options.writeFile or function() return false end,
+      readFile = options.readFile,
+      fileExists = options.fileExists,
+      loadHandler = function(scope, callback)
+        loadCallsA = loadCallsA + 1
+        callback({ ok = true, secret = (options.stored or storedA)[scope] })
+        return true
+      end,
+      storeHandler = function(_, _, callback)
+        callback({ ok = false, error = "raw-marker-fail-store" })
+        return true
+      end,
+      eraseHandler = options.eraseHandler or function(scope, callback)
+        (options.stored or storedA)[scope] = nil
+        callback({ ok = true })
+        return true
+      end,
+    })
+  end
+
+  local fallback = makeWriteFailHarness()
+  fallback.controller:start()
+  fallback.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=guard-write-fail-old-cookie" })
+  assertTrue(fallback.controller:login("guard-write-fail-replacement"), "marker-failing replacement accepted")
+  assertEqual(storedA[A], nil, "fallback erase confirms old stored credential gone")
+  assertEqual(markerCount(filesA), 0, "failed marker write leaves no marker but old is erased")
+  local restartedA = makeWriteFailHarness({ stored = storedA })
+  restartedA.controller:start()
+  assertEqual(restartedA.loginCalls and #restartedA.loginCalls or 0, 0,
+    "recreation cannot auto-login old credential after fallback erase")
+  assertEqual(restartedA.controller:getState().status, "unconfigured",
+    "recreation asks for explicit replacement after fallback erase")
+
+  -- Marker write failure + failed erase warns persistently; retrying marker
+  -- persistence on reload creates a durable guard without stale reuse.
+  local filesB = {}
+  local dataDirB = "/data/observer-guard-write-fail-b"
+  local storedB = { [A] = "guard-write-fail-erase-fail-old" }
+  local failWritesB = true
+  local localLoadsB = 0
+  -- writeFile must still persist marker content when toggled back on.
+  local function makeEraseFailHarness2(options)
+    options = options or {}
+    local files = options.files or filesB
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+      files = files,
+      dataDir = options.dataDir or dataDirB,
+      now = options.now or 100,
+      writeFile = function(path, content)
+        if failWritesB then return false end
+        files[path] = content
+        return true
+      end,
+      readFile = function(path)
+        local content = files[path]
+        if content == nil then return nil, "not found" end
+        return content
+      end,
+      fileExists = function(path) return files[path] ~= nil end,
+      loadHandler = function(scope, callback)
+        localLoadsB = localLoadsB + 1
+        callback({ ok = true, secret = (options.stored or storedB)[scope] })
+        return true
+      end,
+      storeHandler = function(_, _, callback)
+        callback({ ok = false, error = "raw-erase-fail-store" })
+        return true
+      end,
+      eraseHandler = function(_, callback)
+        callback({ ok = false, error = "raw-erase-fail" })
+        return true
+      end,
+    })
+    return h
+  end
+  local eraseFail = makeEraseFailHarness2()
+  eraseFail.controller:start()
+  eraseFail.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=guard-erase-fail-old-cookie" })
+  eraseFail.controller:login("guard-erase-fail-replacement")
+  local eraseFailState = eraseFail.controller:getState()
+  assertTrue(contains(eraseFailState.storage_warning or "", "save password"),
+    "marker write failure with failed erase shows explicit save warning")
+  assertEqual(#eraseFail.secretStoreCalls.erase, 1, "fallback erase was attempted")
+  failWritesB = false
+  eraseFail.settings.refresh_seconds = 30
+  eraseFail.controller:onConfigChanged()
+  local reloadedState = eraseFail.controller:getState()
+  assertTrue(contains(reloadedState.storage_warning or "", "save password"),
+    "marker failure warning persists across same-server reload")
+  assertEqual(#eraseFail.secretStoreCalls.load, 1, "same-server reload preserves replacement without keyring load")
+  assertTrue(markerCount(filesB) >= 1, "reload retries marker persistence once filesystem recovers")
+  local recovery = makeEraseFailHarness2()
+  recovery.controller:start()
+  assertEqual(#recovery.secretStoreCalls.load, 0, "durable guard from retry blocks old keyring on recreation")
+  assertEqual(#recovery.loginCalls, 0, "recreation cannot auto-login old credential after guard recovery")
+
+  -- Stale 429 callback after switching servers records the old scope cooldown
+  -- without mutating the current server's state.
+  local staleSettings = config({ remember_password = true, base_url = A })
+  local stale = newHarness({
+    config = staleSettings,
+    now = 100,
+    loadResult = { ok = true, secret = "stale-callback-a-secret" },
+  })
+  stale.controller:start()
+  assertEqual(#stale.loginCalls, 1, "initial A login dispatched")
+  staleSettings.base_url = B
+  staleSettings.remember_password = false
+  stale.controller:onConfigChanged()
+  local beforeStale = stale.controller:getState()
+  stale.setNow(110)
+  stale.loginCalls[1].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 120,
+  })
+  local afterStale = stale.controller:getState()
+  assertEqual(afterStale.base_url, B, "stale callback keeps current configured server")
+  assertEqual(afterStale.status, "unconfigured", "stale callback does not mutate current status")
+  assertEqual(afterStale.reason, beforeStale.reason, "stale callback does not overwrite current reason")
+  assertEqual(afterStale.storage_warning, beforeStale.storage_warning, "stale callback does not mutate current storage UI")
+  assertEqual(#stale.loginCalls, 1, "stale callback does not dispatch credentials")
+  staleSettings.base_url = A
+  staleSettings.remember_password = true
+  stale.controller:onConfigChanged()
+  assertEqual(#stale.loginCalls, 1, "recorded A cooldown blocks early switch-back login")
+  assertEqual(stale.controller:getState().status, "connection_error", "switch-back shows A cooldown")
+  stale.setNow(229)
+  stale.controller:tick()
+  assertEqual(#stale.loginCalls, 1, "switch-back still waits for stale callback cooldown")
+  stale.setNow(230)
+  stale.controller:tick()
+  assertEqual(#stale.loginCalls, 2, "switch-back retries after recorded A cooldown")
+
+  -- Successful A store callback after switching to B settles A's marker/guard
+  -- but leaves B's UI state untouched.
+  local storeSettings = config({ remember_password = true, base_url = A })
+  local filesStore = {}
+  local dataDirStore = "/data/observer-cross-scope-store-test"
+  local storedStore = { [A] = "cross-scope-old-a-secret" }
+  local storeCallbacks = {}
+  local cross = newHarness({
+    config = storeSettings,
+    now = 100,
+    files = filesStore,
+    dataDir = dataDirStore,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = storedStore[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  cross.controller:start()
+  cross.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=cross-old-a-cookie" })
+  assertTrue(cross.controller:login("cross-new-a-secret"), "A replacement accepted")
+  cross.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=cross-new-a-cookie" })
+  assertEqual(#storeCallbacks, 1, "A replacement store pending")
+  assertEqual(storeCallbacks[1].scope, A, "A replacement store scoped to A")
+  assertEqual(markerCount(filesStore), 1, "A replacement guard marked before store")
+
+  storeSettings.base_url = B
+  cross.setNow(110)
+  cross.controller:onConfigChanged()
+  local bBeforeStore = cross.controller:getState()
+  local markersBeforeStore = markerCount(filesStore)
+  storedStore[A] = "cross-new-a-secret"
+  storeCallbacks[1].callback({ ok = true })
+  assertEqual(markerCount(filesStore), markersBeforeStore - 1,
+    "successful A store settles A guard after switching to B")
+  local bAfterStore = cross.controller:getState()
+  assertEqual(bAfterStore.base_url, B, "current server remains B after A store success")
+  assertEqual(bAfterStore.status, bBeforeStore.status, "A store success does not update B status")
+  assertEqual(bAfterStore.storage_status, bBeforeStore.storage_status, "A store success does not update B storage status")
+  assertEqual(bAfterStore.storage_warning, bBeforeStore.storage_warning, "A store success does not update B warning")
+  assertEqual(bAfterStore.remembered, bBeforeStore.remembered, "A store success does not update B remembered state")
+  assertEqual(bAfterStore.updated_at, bBeforeStore.updated_at, "A store success does not emit a B state update")
+end
+
 print("observer controller setup and auth state tests passed")

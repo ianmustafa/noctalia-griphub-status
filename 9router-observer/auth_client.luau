@@ -189,8 +189,8 @@ function M.new(adapters)
   local fileExists = adapters.fileExists
   local dataDir = adapters.dataDir
   local clock = adapters.clock or adapters.now
-  local nextSlot = 0
   local pendingTemps = {}
+  local counter = 0
 
   local self = {}
 
@@ -210,6 +210,14 @@ function M.new(adapters)
       pendingTemps[temp.path] = nil
       return true
     end
+    if type(fileExists) == "function" then
+      local okExists, exists = pcall(fileExists, temp.path)
+      if okExists and exists == false then
+        temp.removed = true
+        pendingTemps[temp.path] = nil
+        return true
+      end
+    end
     local current = now()
     if temp.expiresAt == nil or current < temp.expiresAt then
       temp.expiresAt = current
@@ -217,14 +225,36 @@ function M.new(adapters)
     return false
   end
 
-  local function slotPath(slot)
+  local function safeToken(value)
+    return (tostring(value or ""):gsub("[^%w]", ""))
+  end
+
+  local function makeInstanceToken()
+    local clockPart = ""
+    local okClock, clockValue = pcall(function()
+      if type(os.clock) == "function" then return os.clock() end
+      return 0
+    end)
+    if okClock then
+      local numeric = tonumber(clockValue) or 0
+      clockPart = tostring(math.floor(numeric * 1000000))
+    end
+    local token = safeToken(tostring({})) .. safeToken(clockPart) .. safeToken(now())
+    if token == "" then token = "login" end
+    if #token > 72 then token = token:sub(-72) end
+    return token
+  end
+
+  local instanceToken = makeInstanceToken()
+
+  local function legacySlotPath(slot)
     return dataDir .. "/.login-" .. tostring(slot)
   end
 
-  local function cleanupLeftoverSlots()
+  local function cleanupLegacySlotFiles()
     if type(fileExists) ~= "function" then return true end
     for slot = 1, LOGIN_TEMP_SLOTS do
-      local path = slotPath(slot)
+      local path = legacySlotPath(slot)
       if pendingTemps[path] == nil then
         local ok, exists = pcall(fileExists, path)
         local present = (not ok) or exists == true
@@ -238,14 +268,16 @@ function M.new(adapters)
     return true
   end
 
-  local function allocateSlotPath()
-    for offset = 1, LOGIN_TEMP_SLOTS do
-      local slot = ((nextSlot + offset - 1) % LOGIN_TEMP_SLOTS) + 1
-      local path = slotPath(slot)
-      if pendingTemps[path] == nil then
-        nextSlot = slot
-        return path
+  local function allocateUniquePath()
+    for _ = 1, 64 do
+      counter = counter + 1
+      local path = dataDir .. "/.login-" .. instanceToken .. "-" .. tostring(counter)
+      local exists = false
+      if type(fileExists) == "function" then
+        local ok, value = pcall(fileExists, path)
+        exists = ok and value == true
       end
+      if not exists then return path end
     end
     return nil
   end
@@ -289,11 +321,11 @@ function M.new(adapters)
     end
 
     self:cleanupExpired()
-    if not cleanupLeftoverSlots() then
+    if not cleanupLegacySlotFiles() then
       finish({ outcome = "connection_error", reason = "Could not prepare login request" })
       return true
     end
-    local path = allocateSlotPath()
+    local path = allocateUniquePath()
     if path == nil then
       finish({ outcome = "connection_error", reason = "Could not prepare login request" })
       return true

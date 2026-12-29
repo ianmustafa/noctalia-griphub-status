@@ -357,6 +357,29 @@ do
   successClient:cleanupExpired()
   assertEqual(callbackState.file, nil, "later sweep retries and removes retained payload")
 
+  -- Failed write whose absent file cannot be removed (false) is confirmed
+  -- absent via fileExists and frees tracking instead of exhausting cleanup.
+  local absentState = { removeAttempts = 0 }
+  local absentClient = AuthClient.new({
+    run = function() return true end,
+    writeFile = function() return false end,
+    removeFile = function()
+      absentState.removeAttempts = absentState.removeAttempts + 1
+      return false
+    end,
+    fileExists = function() return false end,
+    dataDir = "/data/observer",
+    clock = function() return 700 end,
+  })
+  local absentCaptured = nil
+  absentClient:login("http://127.0.0.1:20128", "absent-write-secret", function(outcome)
+    absentCaptured = outcome
+  end)
+  assertEqual(absentCaptured.outcome, "connection_error", "absent failed write is rejected safely")
+  assertEqual(absentState.removeAttempts, 1, "failed write attempts removal once")
+  absentClient:cleanupExpired()
+  assertEqual(absentState.removeAttempts, 1, "confirmed absent file is not retried or retained")
+
   local sharedFiles = {}
   local function sharedClient()
     local calls = {}
@@ -383,20 +406,43 @@ do
   first:login("http://127.0.0.1:20128", "old-leftover-one-secret", function() end)
   first:login("http://127.0.0.1:20128", "old-leftover-two-secret", function() end)
   assertTrue(firstCalls[1].argv[1] ~= nil, "first instance launched payloads")
-  local leftoverCount = 0
-  for _ in pairs(sharedFiles) do leftoverCount = leftoverCount + 1 end
-  assertTrue(leftoverCount >= 2, "first instance left deterministic slot payloads")
+  local oldPaths = {}
+  for path, content in pairs(sharedFiles) do
+    oldPaths[#oldPaths + 1] = { path = path, content = content }
+  end
+  assertEqual(#oldPaths, 2, "first instance left two unique pending payloads")
 
   local second, secondCalls = sharedClient()
   second:login("http://127.0.0.1:20128", "new-instance-secret", function() end)
-  local remaining = 0
-  for _, content in pairs(sharedFiles) do
-    remaining = remaining + 1
-    assertTrue(contains(content, "new-instance-secret"), "new payload contains only new secret")
-    assertTrue(not contains(content, "old-leftover"), "previous instance leftover was removed")
+  local secondPath = nil
+  local newPayloadCount = 0
+  for path, content in pairs(sharedFiles) do
+    if contains(content, "new-instance-secret") then
+      secondPath = path
+      newPayloadCount = newPayloadCount + 1
+    end
   end
-  assertEqual(remaining, 1, "previous deterministic leftovers cleaned before new payload")
+  assertEqual(newPayloadCount, 1, "new instance wrote only its own payload")
+  for _, old in ipairs(oldPaths) do
+    assertTrue(secondPath ~= old.path, "reloaded runtime never reuses pending temp path")
+    assertEqual(sharedFiles[old.path], old.content, "old detached process payload is untouched")
+  end
   assertEqual(#secondCalls, 1, "new instance launched one login")
+
+  -- Legacy deterministic slot leftovers are cleaned separately without reuse.
+  sharedFiles["/data/shared-observer/.login-1"] = "legacy-slot-one-secret"
+  sharedFiles["/data/shared-observer/.login-2"] = "legacy-slot-two-secret"
+  local third, thirdCalls = sharedClient()
+  third:login("http://127.0.0.1:20128", "third-instance-secret", function() end)
+  assertEqual(sharedFiles["/data/shared-observer/.login-1"], nil, "legacy slot one cleaned")
+  assertEqual(sharedFiles["/data/shared-observer/.login-2"], nil, "legacy slot two cleaned")
+  local thirdPath = nil
+  for path, content in pairs(sharedFiles) do
+    if contains(content, "third-instance-secret") then thirdPath = path end
+  end
+  assertTrue(thirdPath ~= nil and thirdPath ~= "/data/shared-observer/.login-1",
+    "new payload uses unique path not legacy slot")
+  assertEqual(#thirdCalls, 1, "third instance launched one login")
 end
 
 print("auth client tests passed")
