@@ -3638,4 +3638,100 @@ do
     "cooldown committed on accepted dispatch at 9002, not rejected start at 9000")
 end
 
+-- 52. A synchronous accepted HTTP response with new ambiguity exactly at the
+-- accepted-dispatch cooldown boundary must be processed after onAccepted commits
+-- cooldown/pending state; losing that ordering drops the follow-up cycle.
+do
+  local syncMode = false
+  local syncBoundaryDone = false
+  local h
+  local stream
+  local function body(total)
+    return {
+      totalRequests = total, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    }
+  end
+  h = newHarness({
+    now = 11000,
+    config = { refresh_seconds = 2 },
+    httpRespond = function(request, index)
+      if not syncMode then return nil end
+      if request.url:find("/api/usage/stats?period=", 1, true) == nil then return nil end
+      if not syncBoundaryDone then
+        syncBoundaryDone = true
+        -- Synchronous callback observes cooldown boundary at accepted dispatch 11013 + 12.
+        h.setNow(11025)
+        h.decoded["sync-cooldown-boundary-event"] = { "antigravity" }
+        stream.onLine("event: activity")
+        stream.onLine("data: sync-cooldown-boundary-event")
+        stream.onLine("")
+      end
+      return { ok = true, status = 200, body = body(7) }
+    end,
+  })
+  local statsTodayUrl = "http://localhost:20128/api/usage/stats?period=today"
+  local function pending(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      local call = calls[index].call
+      if not call.rejected and not call.done then return call end
+    end
+    return nil
+  end
+  local function todayCount()
+    return #findHttp(h, function(request) return request.url == statsTodayUrl end)
+  end
+  local function sendActivity(key, providers)
+    h.decoded[key] = providers
+    stream.onLine("event: activity")
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  local function respond(period, total)
+    local call = pending(period)
+    assertTrue(call ~= nil, "pending stats " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = body(total) })
+  end
+
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  stream = h.streamCalls[1]
+  h.decoded["sync-cooldown-snapshot"] = { activeRequests = {}, recentRequests = {} }
+  stream.onLine("data: sync-cooldown-snapshot")
+  stream.onLine("")
+  local initialToday = pending("today")
+  assertTrue(initialToday ~= nil, "initial today request in flight")
+  initialToday.done = true
+  initialToday.callback({ ok = true, status = 200, body = body(1) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 2) end
+  assertEqual(todayCount(), 1, "initial cycle dispatched once")
+
+  -- Next normal cycle dispatches after the stream snapshot, schedules forced
+  -- reconciliation with an ambiguity event after dispatch.
+  h.setNow(11012)
+  h.data:update()
+  local ambiguousToday = pending("today")
+  assertTrue(ambiguousToday ~= nil, "post-snapshot normal cycle in flight")
+  sendActivity("sync-cooldown-initial", { "openai" })
+  ambiguousToday.done = true
+  ambiguousToday.callback({ ok = true, status = 200, body = body(3) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 4) end
+  assertEqual(todayCount(), 2, "normal ambiguous cycle dispatched")
+
+  syncMode = true
+  h.setNow(11013)
+  h.data:update()
+  assertTrue(syncBoundaryDone, "synchronous accepted response advanced to cooldown boundary")
+  assertEqual(todayCount(), 3, "forced synchronous cycle dispatched once")
+  local beforeFollowup = todayCount()
+  -- The boundary ambiguity must remain pending and start the follow-up cycle.
+  h.setNow(11025)
+  h.data:update()
+  assertTrue(todayCount() > beforeFollowup,
+    "synchronous response ambiguity at accepted-dispatch cooldown boundary preserves follow-up")
+end
+
 print("observer data tests passed")
