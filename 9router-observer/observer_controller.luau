@@ -16,6 +16,7 @@ local ERASE_FAILURE_WARNING = "Could not remove the remembered password from the
 local SAVE_FAILURE_WARNING = "Could not save password in the system secret store"
 local READ_FAILURE_WARNING = "Could not read the remembered password from the system secret store"
 local TOMBSTONE_PREFIX = ".erase-pending-"
+local SUPERSEDED_PREFIX = ".superseded-"
 local TOMBSTONE_CONTENT = "1"
 
 local function trim(value)
@@ -116,29 +117,52 @@ function M.new(adapters)
     return nil
   end
 
-  local function tombstonePath(scope)
+  local function markerPath(prefix, scope)
     if type(scope) ~= "string" or scope == "" then return nil end
     local dir = resolveDataDir()
     if dir == nil then return nil end
-    return dir .. "/" .. TOMBSTONE_PREFIX .. sha256.hex(scope)
+    return dir .. "/" .. prefix .. sha256.hex(scope)
   end
 
-  local function writeEraseTombstone(scope)
-    local path = tombstonePath(scope)
+  local function tombstonePath(scope)
+    return markerPath(TOMBSTONE_PREFIX, scope)
+  end
+
+  local function supersededPath(scope)
+    return markerPath(SUPERSEDED_PREFIX, scope)
+  end
+
+  local function writeMarker(prefix, scope)
+    local path = markerPath(prefix, scope)
     if path == nil or type(host.writeFile) ~= "function" then return false end
     local ok, result = pcall(host.writeFile, path, TOMBSTONE_CONTENT)
     return ok and result == true
   end
 
-  local function removeEraseTombstone(scope)
-    local path = tombstonePath(scope)
+  local function removeMarker(prefix, scope)
+    local path = markerPath(prefix, scope)
     if path == nil or type(host.removeFile) ~= "function" then return false end
     local ok, result = pcall(host.removeFile, path)
     return ok and result == true
   end
 
-  local function tombstoneState(scope)
-    local path = tombstonePath(scope)
+  local function writeEraseTombstone(scope)
+    return writeMarker(TOMBSTONE_PREFIX, scope)
+  end
+
+  local function removeEraseTombstone(scope)
+    return removeMarker(TOMBSTONE_PREFIX, scope)
+  end
+
+  local function writeSupersededMarker(scope)
+    return writeMarker(SUPERSEDED_PREFIX, scope)
+  end
+
+  local function removeSupersededMarker(scope)
+    return removeMarker(SUPERSEDED_PREFIX, scope)
+  end
+
+  local function markerState(path)
     if path == nil then return "unavailable" end
     local hasRead = type(host.readFile) == "function"
     local hasExists = type(host.fileExists) == "function"
@@ -154,6 +178,14 @@ function M.new(adapters)
     if exists then return "present" end
     if hasRead then return "absent" end
     return "unavailable"
+  end
+
+  local function tombstoneState(scope)
+    return markerState(tombstonePath(scope))
+  end
+
+  local function supersededState(scope)
+    return markerState(supersededPath(scope))
   end
 
   local function warningContains(warning, part)
@@ -181,6 +213,27 @@ function M.new(adapters)
     return warning
   end
 
+  local function guardedStorageWarning(eraseGuard, saveGuard, existing)
+    if eraseGuard then
+      return withEraseWarning(existing, true, saveGuard == true)
+    end
+    if saveGuard then
+      if warningContains(existing, SAVE_FAILURE_WARNING) then return existing end
+      if existing == nil or existing == "" then return SAVE_FAILURE_WARNING end
+      return existing .. " " .. SAVE_FAILURE_WARNING
+    end
+    return existing
+  end
+
+  local function stripSaveWarning(warning)
+    if not warningContains(warning, SAVE_FAILURE_WARNING) then return warning end
+    local before = warning:find(SAVE_FAILURE_WARNING, 1, true)
+    local rest = warning:sub(1, (before or 1) - 1) .. warning:sub((before or 1) + #SAVE_FAILURE_WARNING)
+    rest = rest:gsub("^%s+", ""):gsub("%s+$", "")
+    if rest == "" then return nil end
+    return rest
+  end
+
   -- Secret-store operations are serialized per server scope so async erases
   -- cannot race later stores or same-scope loads. Queued reads are dropped on
   -- generation changes or failed-erase guards; pending mutations coalesce to
@@ -189,6 +242,7 @@ function M.new(adapters)
   local secretQueues = {}
   local failedEraseScopes = {}
   local failedSaveScopes = {}
+  local supersededScopes = {}
   local pendingEraseCounts = {}
 
   local function incPendingErase(scope)
@@ -355,6 +409,16 @@ function M.new(adapters)
     return true
   end
 
+  local function beginSupersededGuard(scope)
+    if type(scope) ~= "string" or scope == "" then return end
+    supersededScopes[scope] = true
+    writeSupersededMarker(scope)
+  end
+
+  local function storageBlocked(scope)
+    return failedEraseScopes[scope] == true or supersededScopes[scope] == true
+  end
+
   local self = {
     generation = 0,
     loginInFlight = false,
@@ -451,35 +515,59 @@ function M.new(adapters)
     writeEraseTombstone(scope)
     if self.auth_mode == "password" and self.base_url == scope then
       self.storage_status = "failed"
-      self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[scope] == true)
+      local saveGuard = failedSaveScopes[scope] == true
+      self.storage_warning = guardedStorageWarning(true, saveGuard, self.storage_warning)
       self:emit()
     end
   end
 
-  function self:clearFailedErase(scope, silent)
+  function self:clearFailedErase(scope, silent, clearSuperseded)
     if type(scope) ~= "string" or scope == "" then return false end
     removeEraseTombstone(scope)
-    if tombstoneState(scope) ~= "absent" then
+    local eraseCleared = tombstoneState(scope) == "absent"
+    if eraseCleared then
+      failedEraseScopes[scope] = nil
+    else
       failedEraseScopes[scope] = true
+    end
+    local supersededCleared = true
+    if clearSuperseded then
+      removeSupersededMarker(scope)
+      if supersededState(scope) == "absent" then
+        supersededScopes[scope] = nil
+        failedSaveScopes[scope] = nil
+      else
+        supersededScopes[scope] = true
+        failedSaveScopes[scope] = true
+        supersededCleared = false
+      end
+    end
+    if not eraseCleared then
       if self.auth_mode == "password" and self.base_url == scope then
         self.storage_status = "failed"
-        self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[scope] == true)
+        local saveGuard = failedSaveScopes[scope] == true
+        self.storage_warning = guardedStorageWarning(true, saveGuard, self.storage_warning)
         if not silent then self:emit() end
       end
       return false
     end
-    failedEraseScopes[scope] = nil
-    failedSaveScopes[scope] = nil
     local changed = false
-    if self.base_url == scope and warningContains(self.storage_warning, ERASE_FAILURE_WARNING) then
-      self.storage_warning = stripEraseWarning(self.storage_warning)
-      if self.storage_warning == nil and self.storage_status == "failed" then
-        self.storage_status = "not_requested"
+    if self.auth_mode == "password" and self.base_url == scope then
+      local saveGuard = failedSaveScopes[scope] == true
+      if saveGuard then
+        self.storage_status = "failed"
+        self.storage_warning = guardedStorageWarning(false, true, self.storage_warning)
+        changed = true
+      elseif warningContains(self.storage_warning, ERASE_FAILURE_WARNING) then
+        self.storage_warning = stripEraseWarning(self.storage_warning)
+        if self.storage_warning == nil and self.storage_status == "failed" then
+          self.storage_status = "not_requested"
+        end
+        changed = true
       end
-      changed = true
     end
     if changed and not silent then self:emit() end
-    return true
+    return eraseCleared and supersededCleared
   end
 
   function self:dropQueuedSecretLoads()
@@ -729,36 +817,43 @@ function M.new(adapters)
         else
           self.storage_status = "pending"
           self.remembered = false
-          if failedEraseScopes[self.base_url] == true then
-            self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
+          local scope = self.base_url
+          local hadFailedStorage = failedEraseScopes[scope] == true or failedSaveScopes[scope] == true
+          beginSupersededGuard(scope)
+          if hadFailedStorage then
+            self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true,
+              failedSaveScopes[scope] == true, self.storage_warning)
           else
             self.storage_warning = nil
           end
           self:setState("connected", nil)
           self:startData()
           if type(secretStore.store) == "function" then
-            local scope = self.base_url
             local epoch = self.credential_epoch
             local function onStored(storeResult)
               if epoch ~= self.credential_epoch or scope ~= self.base_url then return end
               if type(storeResult) == "table" and storeResult.ok == true then
-                local cleared = self:clearFailedErase(scope, true)
-                failedSaveScopes[scope] = nil
+                local cleared = self:clearFailedErase(scope, true, true)
                 self.credentialStored = true
                 self.remembered = true
                 if cleared then
                   self.storage_status = "saved"
                   self.storage_warning = nil
                 else
+                  local eraseGuard = failedEraseScopes[scope] == true
+                  local saveGuard = failedSaveScopes[scope] == true
                   self.storage_status = "failed"
-                  self.storage_warning = ERASE_FAILURE_WARNING
+                  self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
                 end
               else
                 failedSaveScopes[scope] = true
+                supersededScopes[scope] = true
+                writeSupersededMarker(scope)
                 self.credentialStored = false
                 self.remembered = false
                 self.storage_status = "failed"
-                self.storage_warning = withEraseWarning(SAVE_FAILURE_WARNING, failedEraseScopes[scope] == true, failedSaveScopes[scope] == true)
+                local eraseGuard = failedEraseScopes[scope] == true
+                self.storage_warning = guardedStorageWarning(eraseGuard, true, self.storage_warning)
               end
               self:emit()
             end
@@ -768,11 +863,12 @@ function M.new(adapters)
               onStored(storeResult)
             end)
           else
-            local scope = self.base_url
             failedSaveScopes[scope] = true
+            supersededScopes[scope] = true
+            writeSupersededMarker(scope)
             self.remembered = false
             self.storage_status = "failed"
-            self.storage_warning = withEraseWarning(SAVE_FAILURE_WARNING, failedEraseScopes[scope] == true, true)
+            self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true, true, self.storage_warning)
             self:setState("connected", nil)
           end
           return
@@ -788,9 +884,11 @@ function M.new(adapters)
         self.remembered = false
         self.storage_status = "not_requested"
         self.storage_warning = nil
-        failedSaveScopes[self.base_url] = nil
+        if supersededScopes[self.base_url] ~= true then
+          failedSaveScopes[self.base_url] = nil
+        end
         if failedEraseScopes[self.base_url] == true then
-          self.storage_warning = withEraseWarning(nil, true, false)
+          self.storage_warning = guardedStorageWarning(true, failedSaveScopes[self.base_url] == true, nil)
         end
         self:clearRetry()
         local wantsErase = self.remember_password and self.eraseOnReject
@@ -807,7 +905,7 @@ function M.new(adapters)
             if skipped then return end
             if accepted == false then eraseResult = { ok = false } end
             if type(eraseResult) == "table" and eraseResult.ok == true then
-              self:clearFailedErase(scope)
+              self:clearFailedErase(scope, nil, true)
             else
               self:markFailedErase(scope)
             end
@@ -918,6 +1016,11 @@ function M.new(adapters)
     local previousPassword = self.currentPassword
     local previousManual = self.currentPasswordManual
     local previousRemember = self.remember_password
+    local previousCredentialStored = self.credentialStored
+    local previousStorageStatus = self.storage_status
+    local previousStorageWarning = self.storage_warning
+    local previousEraseOnReject = self.eraseOnReject
+    local previousEpoch = self.credential_epoch
 
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
@@ -984,10 +1087,18 @@ function M.new(adapters)
     if not erasePending and tombstoneState(self.base_url) ~= "absent" then
       failedEraseScopes[self.base_url] = true
     end
-    local scopeGuard = failedEraseScopes[self.base_url] == true
+    local supersededMarker = supersededState(self.base_url)
+    if supersededMarker ~= "absent" then
+      supersededScopes[self.base_url] = true
+      failedSaveScopes[self.base_url] = true
+    end
+    local eraseGuard = failedEraseScopes[self.base_url] == true
+    local supersededGuard = supersededScopes[self.base_url] == true
+    local saveGuard = failedSaveScopes[self.base_url] == true
+    local scopeGuard = eraseGuard or supersededGuard
     if scopeGuard then
       self.storage_status = "failed"
-      self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
+      self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, nil)
     end
 
     -- An explicit server-address change authorizes trying the current
@@ -1004,11 +1115,62 @@ function M.new(adapters)
       return
     end
 
+    -- An unrelated setting change on the same server reuses the active
+    -- in-memory credential (including an explicit replacement) instead of
+    -- re-reading a possibly superseded keyring entry.
+    local safeStoredReload = self.remember_password and previousRemember
+      and previousCredentialStored and previousStorageStatus == "saved" and not scopeGuard
+    local sameServerPassword = previousMode == "password" and mode == "password"
+      and previousBaseUrl ~= "" and previousBaseUrl == self.base_url
+      and type(previousPassword) == "string" and previousPassword ~= ""
+      and not safeStoredReload
+    if sameServerPassword then
+      self.currentPassword = previousPassword
+      self.currentPasswordManual = previousManual == true
+      self.eraseOnReject = previousEraseOnReject == true
+      if self.remember_password and previousStorageStatus == "pending" then
+        self.credential_epoch = previousEpoch
+        self.storage_status = "pending"
+        self.remembered = false
+        self.credentialStored = false
+        if eraseGuard then
+          self.storage_warning = guardedStorageWarning(true, false, nil)
+        else
+          self.storage_warning = nil
+        end
+      elseif self.remember_password and previousStorageStatus == "failed" then
+        failedSaveScopes[self.base_url] = true
+        self.storage_status = "failed"
+        self.remembered = false
+        self.credentialStored = false
+        self.storage_warning = guardedStorageWarning(eraseGuard, true, previousStorageWarning)
+      elseif self.remember_password and previousCredentialStored and previousStorageStatus == "saved"
+        and not scopeGuard then
+        self.credentialStored = true
+        self.remembered = true
+        self.storage_status = "saved"
+        self.storage_warning = nil
+      elseif scopeGuard then
+        self.storage_status = "failed"
+        self.remembered = false
+        self.credentialStored = false
+        self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, previousStorageWarning)
+      else
+        self.storage_status = "not_requested"
+        self.remembered = false
+        self.credentialStored = false
+        self.storage_warning = nil
+      end
+      self:clearRetry()
+      self:startLogin(self.currentPassword, generation, self.currentPasswordManual)
+      return
+    end
+
     if self.remember_password then
       if scopeGuard then
         self:clearRetry()
         self.storage_status = "failed"
-        self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[self.base_url] == true)
+        self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
         self:setUnconfigured("Enter a password to connect")
         return
       end
@@ -1056,9 +1218,11 @@ function M.new(adapters)
         enqueueSecretOp("load", self.base_url, nil, function(result, accepted, skipped)
           if skipped then
             self:finishAuthOp(op)
-            if loadGeneration == self.generation and failedEraseScopes[self.base_url] == true then
+            if loadGeneration == self.generation and storageBlocked(self.base_url) then
               self.storage_status = "failed"
-              self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[self.base_url] == true)
+              local eraseGuard = failedEraseScopes[self.base_url] == true
+              local saveGuard = failedSaveScopes[self.base_url] == true
+              self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
               self:setUnconfigured("Enter a password to connect")
             else
               self:maybeRunPendingAuthOp()
@@ -1082,7 +1246,7 @@ function M.new(adapters)
         end, {
           op = op,
           shouldSkip = function()
-            return op.finished or loadGeneration ~= self.generation or failedEraseScopes[self.base_url] == true
+            return op.finished or loadGeneration ~= self.generation or storageBlocked(self.base_url)
           end,
           onStart = function()
             op.startedAt = self:now()
@@ -1136,8 +1300,10 @@ function M.new(adapters)
     self:clearRetry()
     self.remembered = false
     self.storage_status = "not_requested"
-    if failedEraseScopes[self.base_url] == true then
-      self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
+    if storageBlocked(self.base_url) then
+      local eraseGuard = failedEraseScopes[self.base_url] == true
+      local saveGuard = failedSaveScopes[self.base_url] == true
+      self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, nil)
     else
       self.storage_warning = nil
     end
@@ -1349,14 +1515,16 @@ function M.new(adapters)
     self.remembered = false
     self.storage_status = "not_requested"
     self.storage_warning = nil
-    failedSaveScopes[self.base_url] = nil
+    if supersededScopes[self.base_url] ~= true then
+      failedSaveScopes[self.base_url] = nil
+    end
     local scope = self.base_url
     local guardedScope = failedEraseScopes[scope] == true
     local wantsErase = self.auth_mode == "password" and self.remember_password and scope ~= ""
     local shouldErase = wantsErase and type(secretStore.erase) == "function"
     if guardedScope then
       self.storage_status = "failed"
-      self.storage_warning = withEraseWarning(nil, true, false)
+      self.storage_warning = guardedStorageWarning(true, failedSaveScopes[scope] == true, nil)
     end
     self:setState("authentication_required", "Signed out")
     self:resetData()
@@ -1373,7 +1541,7 @@ function M.new(adapters)
         if skipped then return end
         if accepted == false then result = { ok = false } end
         if type(result) == "table" and result.ok == true then
-          self:clearFailedErase(scope)
+          self:clearFailedErase(scope, nil, true)
         else
           self:markFailedErase(scope)
         end

@@ -1877,12 +1877,17 @@ do
   h.controller:onConfigChanged()
   local reloaded = h.controller:getState()
   assertEqual(#h.secretStoreCalls.load, loadsBefore, "combined guard blocks reload auto-load")
-  assertEqual(reloaded.status, "unconfigured", "combined guard reload asks for explicit password")
+  assertEqual(reloaded.status, "connecting", "combined guard reload preserves the replacement login")
+  assertEqual(h.loginCalls[3].password, "combined-replacement-secret", "reload reuses replacement password")
   assertTrue(contains(reloaded.storage_warning, "remove the remembered password"), "reload preserves erase warning")
   assertTrue(contains(reloaded.storage_warning, "save password"), "reload preserves save warning")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=combined-reload-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "preserved replacement reload connects")
+  assertTrue(contains(h.controller:getState().storage_warning, "save password"),
+    "failed replacement save remains visible after reload")
 
   assertTrue(h.controller:login("combined-replacement-retry"), "replacement retry starts")
-  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=combined-retry-cookie" })
+  h.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=combined-retry-cookie" })
   assertEqual(#storeCalls, 2, "retry save runs")
   storeCalls[2].callback({ ok = true })
   local final = h.controller:getState()
@@ -1891,7 +1896,8 @@ do
   assertEqual(final.storage_warning, nil, "successful replacement clears combined warning")
   assertSecretsAbsent(h.emits, {
     "combined-old-secret", "combined-replacement-secret",
-    "auth_token=combined-old-cookie", "auth_token=combined-replacement-cookie", "auth_token=combined-retry-cookie",
+    "auth_token=combined-old-cookie", "auth_token=combined-replacement-cookie",
+    "auth_token=combined-reload-cookie", "auth_token=combined-retry-cookie",
     "raw-combined-erase-detail", "raw-combined-save-detail",
   }, "combined warning emits")
 end
@@ -2026,7 +2032,8 @@ do
   assertTrue(clearUnreadable.controller:getState().storage_warning ~= nil, "unconfirmed tombstone removal keeps warning")
   clearUnreadable.controller:onConfigChanged()
   assertEqual(#clearUnreadable.secretStoreCalls.load, 0, "unconfirmed tombstone removal still blocks reload lookup")
-  assertEqual(clearUnreadable.controller:getState().status, "unconfigured", "unconfirmed removal requires explicit password")
+  assertEqual(clearUnreadable.controller:getState().status, "connecting", "unconfirmed removal preserves replacement login")
+  assertEqual(clearUnreadable.loginCalls[2].password, "clear-unreadable-new-secret", "reload reuses replacement credential")
 end
 
 -- 21v. Ordinary failed save does not claim an erase warning; guarded failed save still combines.
@@ -2559,6 +2566,182 @@ do
   w.controller:update()
   assertEqual(wallCalls, 2, "wall-clock wake retries storage lookup immediately")
   assertEqual(w.controller:getState().status, "connecting", "wake retry reports connecting")
+end
+
+-- 31. Same-server reinit preserves a replacement credential, and a failed
+-- replacement save guards the superseded keyring entry durably across recreation.
+do
+  local A = "http://a.example:20128"
+  local dataDir = "/data/observer-superseded-test"
+  local files = {}
+  local stored = { [A] = "superseded-old-keyring-secret" }
+
+  local function markerPaths()
+    local paths = {}
+    for path, content in pairs(files) do
+      if path:find(".superseded-", 1, true) then
+        paths[#paths + 1] = { path = path, content = content }
+      end
+    end
+    return paths
+  end
+
+  local function makeHarness(options)
+    options = options or {}
+    local loadCalls, storeCalls, eraseCalls = {}, {}, {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+      files = files,
+      dataDir = dataDir,
+      writeFile = options.writeFile,
+      removeFile = options.removeFile,
+      readFile = options.readFile,
+      fileExists = options.fileExists,
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope }
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        if options.storeHandler then return options.storeHandler(scope, secret, callback) end
+        stored[scope] = secret
+        callback({ ok = true })
+        return true
+      end,
+      eraseHandler = function(scope, callback)
+        eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+        stored[scope] = nil
+        callback({ ok = true })
+        return true
+      end,
+    })
+    h.loadCalls = loadCalls
+    h.storeCalls = storeCalls
+    h.eraseCalls = eraseCalls
+    return h
+  end
+
+  local first = makeHarness({
+    storeHandler = function(scope, secret, callback)
+      if secret == "superseded-replacement-secret" then
+        callback({ ok = false, error = "raw-superseded-save-secret-detail" })
+        return true
+      end
+      stored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+  })
+  first.controller:start()
+  first.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=superseded-old-cookie" })
+  assertTrue(first.controller:login("superseded-replacement-secret"), "replacement login starts")
+  first.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=superseded-new-cookie" })
+  local failed = first.controller:getState()
+  assertEqual(failed.status, "connected", "failed replacement save keeps session usable")
+  assertEqual(failed.storage_status, "failed", "failed replacement save classified")
+  assertTrue(contains(failed.storage_warning, "save password"), "failed replacement save warns")
+  assertTrue(not contains(failed.storage_warning, "raw-superseded-save-secret-detail"), "save detail not exposed")
+  local markers = markerPaths()
+  assertEqual(#markers, 1, "non-secret superseded marker written before replacement save failure")
+  assertEqual(markers[1].content, "1", "superseded marker contains no secret")
+  assertTrue(not markers[1].path:find("superseded-old-keyring-secret", 1, true), "marker path has no secret")
+  assertTrue(not markers[1].path:find(A, 1, true), "marker path hashes server scope")
+
+  first.settings.refresh_seconds = 30
+  first.controller:onConfigChanged()
+  assertEqual(#first.loadCalls, 1, "same-server reinit does not reload superseded keyring credential")
+  assertEqual(#first.loginCalls, 3, "same-server reinit reuses preserved replacement credential")
+  assertEqual(first.loginCalls[3].password, "superseded-replacement-secret", "replacement preserved on same-server reinit")
+  first.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=superseded-reinit-cookie" })
+  local reinitialized = first.controller:getState()
+  assertEqual(reinitialized.status, "connected", "preserved replacement reconnects")
+  assertEqual(reinitialized.storage_status, "failed", "failed save remains visible after same-server reinit")
+  assertTrue(contains(reinitialized.storage_warning, "save password"), "failed save warning persists after reinit")
+
+  local restarted = makeHarness()
+  restarted.controller:start()
+  assertEqual(#restarted.loadCalls, 0, "recreation with failed replacement save does not load old keyring")
+  assertEqual(#restarted.loginCalls, 0, "recreation does not auto-login with superseded credential")
+  local blocked = restarted.controller:getState()
+  assertEqual(blocked.status, "unconfigured", "superseded marker asks for explicit password")
+  assertEqual(blocked.storage_status, "failed", "superseded marker reports failed storage")
+  assertTrue(contains(blocked.storage_warning, "save password"), "superseded marker surfaces save warning")
+  assertSecretsAbsent(first.emits, {
+    "superseded-old-keyring-secret", "superseded-replacement-secret",
+    "auth_token=superseded-old-cookie", "auth_token=superseded-new-cookie",
+    "auth_token=superseded-reinit-cookie", "raw-superseded-save-secret-detail",
+  }, "superseded same-server emits")
+  assertSecretsAbsent(restarted.emits, { "superseded-old-keyring-secret", "superseded-replacement-secret" },
+    "superseded restart emits")
+
+  assertTrue(restarted.controller:login("superseded-corrected-secret"), "explicit replacement accepted from guard")
+  restarted.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=superseded-corrected-cookie" })
+  assertEqual(restarted.controller:getState().storage_status, "saved", "replacement save clears superseded guard")
+  assertEqual(#markerPaths(), 0, "successful replacement removes superseded marker")
+  local afterReplacement = makeHarness()
+  afterReplacement.controller:start()
+  assertEqual(#afterReplacement.loadCalls, 1, "recreation after replacement load resumes")
+  assertEqual(afterReplacement.loginCalls[1].password, "superseded-corrected-secret",
+    "recreation uses saved replacement credential")
+
+  -- Pending replacement save keeps its queue placement and result across same-server reinit.
+  local pendingCallback = nil
+  local pending = makeHarness({
+    storeHandler = function(_, _, callback)
+      pendingCallback = callback
+      return true
+    end,
+  })
+  pending.controller:start()
+  pending.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=pending-old-cookie" })
+  assertTrue(pending.controller:login("superseded-pending-secret"), "pending replacement starts")
+  pending.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=pending-new-cookie" })
+  assertEqual(#pending.storeCalls, 1, "pending replacement store started once")
+  pending.controller:onConfigChanged()
+  assertEqual(#pending.loadCalls, 1, "pending replacement same-server reinit skips keyring load")
+  assertEqual(pending.loginCalls[3].password, "superseded-pending-secret", "pending replacement preserved")
+  pending.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=pending-reinit-cookie" })
+  assertEqual(#pending.storeCalls, 1, "pending save is not duplicated or superseded by reinit")
+  pendingCallback({ ok = true })
+  local pendingSaved = pending.controller:getState()
+  assertEqual(pendingSaved.storage_status, "saved", "pending replacement save still settles")
+  assertEqual(pendingSaved.remembered, true, "pending replacement save records remembered")
+  assertEqual(#markerPaths(), 0, "successful pending replacement clears marker")
+
+  -- If marker persistence fails, the current run still fails closed in memory.
+  stored[A] = "superseded-write-fail-old-secret"
+  local attemptedWrites = {}
+  local writeFail = makeHarness({
+    writeFile = function(path, content)
+      attemptedWrites[#attemptedWrites + 1] = { path = path, content = content }
+      return false
+    end,
+    storeHandler = function(_, _, callback)
+      callback({ ok = false, error = "raw-superseded-write-fail" })
+      return true
+    end,
+  })
+  writeFail.controller:start()
+  writeFail.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=write-fail-old-cookie" })
+  writeFail.controller:login("superseded-write-fail-new-secret")
+  writeFail.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=write-fail-new-cookie" })
+  assertTrue(#attemptedWrites >= 1, "superseded marker write attempted before save")
+  assertTrue(not attemptedWrites[1].path:find("superseded-write-fail-old-secret", 1, true),
+    "failed marker write path has no secret")
+  assertEqual(attemptedWrites[1].content, "1", "failed marker write has no secret")
+  assertEqual(#markerPaths(), 0, "failed marker write leaves no durable marker")
+  writeFail.settings.refresh_seconds = 40
+  writeFail.controller:onConfigChanged()
+  assertEqual(#writeFail.loadCalls, 1, "in-memory superseded guard blocks same-run keyring reload")
+  assertEqual(writeFail.loginCalls[3].password, "superseded-write-fail-new-secret",
+    "replacement preserved even when marker write fails")
+  assertTrue(contains(writeFail.controller:getState().storage_warning, "save password"),
+    "in-memory guard keeps save warning visible")
+  assertSecretsAbsent(writeFail.emits, {
+    "superseded-write-fail-old-secret", "superseded-write-fail-new-secret",
+    "raw-superseded-write-fail", "auth_token=write-fail-old-cookie", "auth_token=write-fail-new-cookie",
+  }, "superseded write failure emits")
 end
 
 print("observer controller setup and auth state tests passed")
