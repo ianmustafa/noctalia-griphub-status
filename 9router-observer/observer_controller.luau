@@ -217,9 +217,10 @@ function M.new(adapters)
 
   function self:emit()
     self.updated_at = self:now()
-    self.state = self:snapshot()
+    local snapshot = self:snapshot()
+    self.state = snapshot
     if type(publish) == "function" then
-      publish(self:snapshot())
+      publish(snapshot)
     end
     return self.state
   end
