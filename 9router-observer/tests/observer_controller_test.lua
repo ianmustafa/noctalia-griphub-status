@@ -475,8 +475,13 @@ do
   h.controller:start()
   assertEqual(#h.loginCalls, 1, "first server login started")
   assertEqual(h.secretStoreCalls.load[1].scope, "http://localhost:20128", "first stored secret scope")
-  assertEqual(h.controller:login("second-password"), false, "login while in flight is rejected")
-  assertEqual(#h.loginCalls, 1, "duplicate login while connecting is ignored")
+  assertEqual(h.controller:login("second-password"), true,
+    "manual validated login supersedes in-flight automatic login")
+  assertEqual(#h.loginCalls, 2, "manual replacement starts immediately")
+  assertEqual(h.loginCalls[2].password, "second-password", "manual replacement uses entered password")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=old-server-cookie" })
+  assertEqual(h.controller:getState().status, "connecting", "stale auto callback cannot complete manual login")
+  assertEqual(h.controller:getState().reason, "Signing in", "manual login remains the active attempt")
 
   settings.base_url = "https://second.example:20128"
   settings.remember_password = false
@@ -484,11 +489,13 @@ do
   assertEqual(h.controller:getState().status, "unconfigured", "changed server waits for fresh setup")
   assertEqual(h.controller:getState().base_url, "https://second.example:20128", "state reports new server")
 
-  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=old-server-cookie" })
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=superseded-manual-cookie" })
   local state = h.controller:getState()
   assertEqual(state.status, "unconfigured", "superseded login callback is ignored")
-  assertEqual(#h.secretStoreCalls.store, 0, "superseded login does not save old password")
-  assertSecretsAbsent(h.emits, { "first-server-secret", "old-server-cookie", "second-password" }, "config change state")
+  assertEqual(#h.secretStoreCalls.store, 0, "superseded login does not save any password")
+  assertSecretsAbsent(h.emits, {
+    "first-server-secret", "old-server-cookie", "second-password", "superseded-manual-cookie",
+  }, "config change state")
 end
 
 -- 16. An explicit server-address change tries the current remembered password on
@@ -4622,10 +4629,18 @@ do
     "rejected forwarded credential requires new password")
   carryStored[B] = "server-b-later-saved-secret"
   carry.controller:onConfigChanged()
-  assertEqual(#carry.loginCalls, 3, "subsequent B reload uses B saved credential")
-  assertEqual(carry.loginCalls[3].base_url, B, "reloaded B login targets B")
-  assertEqual(carry.loginCalls[3].password, "server-b-later-saved-secret",
-    "B saved entry is not stranded after rejected A forward")
+  assertEqual(#carry.loginCalls, 2, "rejected forwarded trial stays correction-required on reload")
+  assertEqual(carry.controller:getState().status, "authentication_required",
+    "reload keeps correction-required state")
+  assertTrue(carry.controller:refresh(), "refresh accepted in correction-required state")
+  assertEqual(#carry.loginCalls, 2, "refresh does not resubmit forwarded trial or load B keyring")
+  assertEqual(carryStored[B], "server-b-later-saved-secret", "B stored entry preserved")
+  assertEqual(#carry.secretStoreCalls.erase, 0, "preserved B entry is not erased")
+  assertTrue(carry.controller:login("server-b-corrected-secret"), "explicit correction login accepted")
+  assertEqual(#carry.loginCalls, 3, "explicit correction starts one login")
+  assertEqual(carry.loginCalls[3].base_url, B, "corrected login targets B")
+  assertEqual(carry.loginCalls[3].password, "server-b-corrected-secret",
+    "correction uses manually entered password")
 end
 
 -- 42. Trial-first server-change lifecycle, remember-off gating, guarded save
@@ -4981,6 +4996,176 @@ do
     assertEqual(blocked.storage_warning, nil, "remember-off 403 does not restore saved warning")
     assertSecretsAbsent(h.emits, { "remember-off-old-saved-secret", "remember-off-replacement-secret" },
       "remember-off policy denial emits")
+  end
+end
+
+-- 43. Forwarded-trial persistence tokens, correction-required rejection,
+-- and manual validated replacement superseding automatic login.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+  local C = "http://c.example:20128"
+
+  -- Each forwarded successful trial gets a unique persistence token: a delayed
+  -- old A->B save cannot mark a newer C->B trial saved or suppress its store.
+  do
+    local stored = { [A] = "old-a-secret", [C] = "old-c-secret" }
+    local storeCalls = {}
+    local loadScopes = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+      now = 100,
+      files = {},
+      dataDir = "/data/observer-forward-trial-token-test",
+      loadHandler = function(scope, callback)
+        loadScopes[#loadScopes + 1] = scope
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=token-a-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 2, "A trial starts on B")
+    assertEqual(h.loginCalls[2].password, "old-a-secret", "A trial uses A credential")
+    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=token-b-a-cookie" })
+    assertEqual(#storeCalls, 1, "A trial success starts pending B store")
+    assertEqual(storeCalls[1].secret, "old-a-secret", "A password save is pending")
+    assertEqual(h.controller:getState().storage_status, "pending", "A->B save pending")
+
+    h.settings.base_url = C
+    h.controller:onConfigChanged()
+    assertEqual(loadScopes[#loadScopes], C, "switching to C loads remembered C")
+    assertEqual(#h.loginCalls, 3, "C remembered login starts")
+    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=token-c-cookie" })
+    assertEqual(h.controller:getState().storage_status, "saved", "C credential confirmed saved")
+
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 4, "returning to B starts C->B forwarded trial")
+    assertEqual(h.loginCalls[4].base_url, B, "C trial targets B")
+    assertEqual(h.loginCalls[4].password, "old-c-secret", "C->B trial uses C remembered credential")
+    h.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=token-b-c-cookie" })
+    local afterC = h.controller:getState()
+    assertEqual(afterC.storage_status, "pending", "C->B success queues its own save")
+    assertTrue(#storeCalls <= 1, "newer C->B store waits behind old active store")
+
+    -- The old A->B store callback now completes; it must be stale and then the
+    -- queued C->B store must dispatch rather than being suppressed.
+    storeCalls[1].callback({ ok = true })
+    assertEqual(#storeCalls, 2, "newer C->B store dispatches after old completion")
+    assertEqual(storeCalls[2].scope, B, "newer store scope is B")
+    assertEqual(storeCalls[2].secret, "old-c-secret", "newer store keeps C credential")
+    local stillPending = h.controller:getState()
+    assertEqual(stillPending.storage_status, "pending",
+      "stale A->B save cannot mark newer C->B trial saved")
+    assertEqual(stillPending.remembered, false, "stale A->B save cannot claim remembered")
+    storeCalls[2].callback({ ok = true })
+    local final = h.controller:getState()
+    assertEqual(final.storage_status, "saved", "C->B own save marks saved")
+    assertEqual(final.remembered, true, "C->B saved credential remembered")
+    storeCalls[1].callback({ ok = true })
+    assertEqual(h.controller:getState().storage_status, "saved",
+      "late duplicate old save callback remains ignored")
+  end
+
+  -- Explicit rejection of forwarded trial is correction-required across
+  -- same-server reload and refresh, preserving even an identical B keyring
+  -- value without resubmitting it.
+  do
+    local sameSecret = "same-forwarded-b-secret"
+    local stored = { [A] = sameSecret, [B] = sameSecret }
+    local loadScopes = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+      now = 200,
+      files = {},
+      dataDir = "/data/observer-forward-rejected-correction-test",
+      loadHandler = function(scope, callback)
+        loadScopes[#loadScopes + 1] = scope
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=reject-a-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#loadScopes, 1, "trial-first server change does not load B keyring")
+    assertEqual(#h.loginCalls, 2, "forwarded trial login starts")
+    assertEqual(h.loginCalls[2].password, sameSecret, "forwarded trial uses A credential")
+    h.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+    local rejected = h.controller:getState()
+    assertEqual(rejected.status, "authentication_required", "forwarded rejection requires correction")
+    assertEqual(rejected.reason, "Password rejected", "rejection reason preserved")
+    assertEqual(stored[B], sameSecret, "B keyring entry with same value remains")
+    assertEqual(#h.secretStoreCalls.erase, 0, "forwarded rejection erases no B entry")
+    assertEqual(#h.secretStoreCalls.store, 0, "forwarded rejection stores nothing")
+
+    h.settings.refresh_seconds = 30
+    h.controller:onConfigChanged()
+    assertEqual(h.controller:getState().status, "authentication_required",
+      "same-server settings reload stays correction-required")
+    assertEqual(h.controller:getState().reason, "Password rejected", "reload keeps rejection reason")
+    assertEqual(#h.loginCalls, 2, "reload does not resubmit rejected trial")
+    assertEqual(#loadScopes, 1, "reload does not load/resubmit same-valued B keyring")
+    assertTrue(h.controller:refresh(), "refresh accepted in rejected state")
+    assertEqual(h.controller:getState().status, "authentication_required",
+      "refresh stays correction-required")
+    assertEqual(#h.loginCalls, 2, "refresh does not resubmit rejected credential")
+    assertEqual(#loadScopes, 1, "refresh does not consult B keyring")
+    assertEqual(stored[B], sameSecret, "B keyring value remains unchanged")
+    assertEqual(#h.secretStoreCalls.erase, 0, "reload/refresh never erase preserved B entry")
+
+    assertTrue(h.controller:login("manual-correction-secret"), "explicit correction login accepted")
+    assertEqual(#h.loginCalls, 3, "explicit correction resubmits manually entered password")
+    assertEqual(h.loginCalls[3].password, "manual-correction-secret", "correction uses manual password")
+  end
+
+  -- Manual validated replacement supersedes an automatic in-flight login and
+  -- stale automatic callbacks remain harmless after the replacement connects.
+  do
+    local h = newHarness({
+      config = config({ remember_password = true }),
+      now = 300,
+      loadResult = { ok = true, secret = "stored-lifecycle-secret" },
+      storeHandler = function(scope, secret, callback)
+        callback({ ok = true })
+        return true
+      end,
+    })
+    h.controller:start()
+    assertEqual(#h.loginCalls, 1, "automatic remembered login starts in flight")
+    assertEqual(h.loginCalls[1].password, "stored-lifecycle-secret", "automatic password comes from keyring")
+    assertTrue(h.controller:login("manual-validated-replacement-secret"),
+      "manual validated replacement supersedes automatic login")
+    assertEqual(#h.loginCalls, 2, "manual replacement dispatches a second login")
+    assertEqual(h.loginCalls[2].password, "manual-validated-replacement-secret",
+      "manual replacement password submitted")
+    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=manual-supersede-cookie" })
+    local connected = h.controller:getState()
+    assertEqual(connected.status, "connected", "manual replacement connects")
+    assertEqual(connected.storage_status, "saved", "manual replacement saved")
+    local storeCount = #h.secretStoreCalls.store
+    assertEqual(storeCount, 1, "only manual replacement is stored")
+
+    -- Delayed automatic login callbacks (success or rejection) cannot mutate
+    -- the connected manual replacement state or save old credentials.
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=stale-auto-cookie" })
+    h.loginCalls[1].callback({ outcome = "rejected", reason = "stale rejection" })
+    local afterStaleAuto = h.controller:getState()
+    assertEqual(afterStaleAuto.status, "connected", "stale auto callbacks cannot change connected state")
+    assertEqual(afterStaleAuto.storage_status, "saved", "stale auto callbacks cannot change storage state")
+    assertEqual(#h.secretStoreCalls.store, storeCount, "stale auto callbacks do not store credentials")
+    assertSecretsAbsent(h.emits, {
+      "stored-lifecycle-secret", "manual-validated-replacement-secret",
+      "stale-auto-cookie", "auth_token=manual-supersede-cookie",
+    }, "manual supersede emits")
   end
 end
 

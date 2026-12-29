@@ -299,6 +299,7 @@ function M.new(adapters)
   local pendingEraseCounts = {}
   local rateLimitedUntil = {}
   local rateLimitReason = {}
+  local rejectedTrialReasons = {}
 
   local function bumpReplacementToken(scope)
     replacementTokenSeq = replacementTokenSeq + 1
@@ -528,6 +529,7 @@ function M.new(adapters)
   local self = {
     generation = 0,
     loginInFlight = false,
+    loginInFlightManual = false,
     sessionCookie = nil,
     currentPassword = nil,
     currentPasswordManual = false,
@@ -1017,6 +1019,7 @@ function M.new(adapters)
       return
     end
     self.loginInFlight = true
+    self.loginInFlightManual = manual == true
     self.pendingAuthAt = nil
     if type(login) ~= "function" then
       self.loginInFlight = false
@@ -1071,11 +1074,18 @@ function M.new(adapters)
         self.preLoginCredential = nil
       end
       self.loginInFlight = false
+      self.loginInFlightManual = false
       self.pendingAuthAt = nil
       local outcome = type(result) == "table" and result.outcome or "connection_error"
       if outcome == "success" and type(result.cookie) == "string" and result.cookie ~= "" then
+        local forwardedSuccess = type(self.forwardTrial) == "table"
+          and self.forwardTrial.scope == loginScope
+          and self.forwardTrial.password == password
         self.preLoginCredential = nil
         self.forwardTrial = nil
+        self.loginInFlightManual = false
+        rejectedTrialReasons[loginScope] = nil
+        if forwardedSuccess then bumpReplacementToken(loginScope) end
         self.sessionCookie = result.cookie
         self.eraseOnReject = true
         local existingDeadline = rateLimitedUntil[loginScope]
@@ -1324,6 +1334,13 @@ function M.new(adapters)
         self:setState("authentication_required",
           (type(result) == "table" and result.reason) or "Login blocked by 9Router policy")
       elseif outcome == "rejected" then
+        local forwardedRejected = type(self.forwardTrial) == "table"
+          and self.forwardTrial.scope == loginScope
+          and self.forwardTrial.password == password
+        if forwardedRejected then
+          rejectedTrialReasons[loginScope] = (type(result) == "table" and result.reason)
+            or "Authentication required"
+        end
         self.preLoginCredential = nil
         self.forwardTrial = nil
         self.sessionCookie = nil
@@ -1500,6 +1517,7 @@ function M.new(adapters)
     self:dropQueuedSecretLoads()
     local generation = self.generation
     self.loginInFlight = false
+    self.loginInFlightManual = false
     self.pendingAuthAt = nil
     self.pendingAuthOp = nil
     self.pendingSecretOp = nil
@@ -1561,6 +1579,12 @@ function M.new(adapters)
       end
       self.cliToken = token
       self:probeCliToken(generation)
+      return
+    end
+
+    if rejectedTrialReasons[self.base_url] ~= nil then
+      self:clearRetry()
+      self:setState("authentication_required", rejectedTrialReasons[self.base_url])
       return
     end
 
@@ -1880,15 +1904,18 @@ function M.new(adapters)
       end
       return false
     end
-    if self.loginInFlight then return false end
+    if self.loginInFlight and self.loginInFlightManual == true then return false end
     if self.base_url == "" then
       self:setUnconfigured("Server URL is not configured")
       return false
     end
-    -- An explicit manual login discards any retained server-change trial and
-    -- any guard-blocked automatic lookup continuation.
+    -- An explicit manual login supersedes an in-flight automatic attempt,
+    -- clears any correction-required marker, and discards retained trials or
+    -- guard-blocked automatic lookup continuations.
     self.forwardTrial = nil
     self.guardBlockedLookupScope = nil
+    rejectedTrialReasons[self.base_url] = nil
+    self.loginInFlightManual = false
     if self.credentialStored == true and self.remembered == true
       and self.storage_status == "saved" and not self.saveCleanupPending then
       self.preLoginCredential = {
@@ -1945,6 +1972,7 @@ function M.new(adapters)
         token = guardToken,
       }
       self.loginInFlight = false
+      self.loginInFlightManual = false
       self.pendingAuthAt = nil
       self:waitForReplacementGuard()
     end
@@ -1986,6 +2014,7 @@ function M.new(adapters)
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
     self.loginInFlight = false
+    self.loginInFlightManual = false
     self.pendingAuthAt = nil
     self.pendingAuthOp = nil
     self.pendingSecretOp = nil
@@ -2007,6 +2036,7 @@ function M.new(adapters)
     end
     self.pendingAuthAt = nil
     self.loginInFlight = false
+    self.loginInFlightManual = false
     self.sessionCookie = nil
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
@@ -2140,12 +2170,14 @@ function M.new(adapters)
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
     self.loginInFlight = false
+    self.loginInFlightManual = false
     self.pendingAuthAt = nil
     self.pendingAuthOp = nil
     self.pendingSecretOp = nil
     self.pendingAuthRestart = false
     self.sessionCookie = nil
     self.currentPassword = nil
+    rejectedTrialReasons[self.base_url] = nil
     self.currentPasswordManual = false
     self.credentialStored = false
     self.saveCleanupPending = false
@@ -2259,6 +2291,7 @@ function M.new(adapters)
     self:dropQueuedSecretLoads()
     self.credential_epoch = self.credential_epoch + 1
     self.loginInFlight = false
+    self.loginInFlightManual = false
     self.pendingAuthAt = nil
     self.pendingAuthOp = nil
     self.pendingSecretOp = nil

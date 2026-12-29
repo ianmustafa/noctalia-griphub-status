@@ -971,7 +971,7 @@ local function renderUpdatePasswordForm()
       focus = true,
       enabled = true,
       onChange = function(value) onPasswordChange(value, formToken, formBase) end,
-      onSubmit = function() onLogin(formToken, formBase) end,
+      onSubmit = function(value) onPasswordSubmit(value, formToken, formBase) end,
     }),
     ui.row({ align = "center", gap = 8 }, {
       ui.button({
@@ -1065,7 +1065,7 @@ function render()
           focus = true,
           enabled = overall ~= "connecting",
           onChange = function(value) onPasswordChange(value, formToken, formBase) end,
-          onSubmit = function() onLogin(formToken, formBase) end,
+          onSubmit = function(value) onPasswordSubmit(value, formToken, formBase) end,
         }),
         ui.row({ align = "center", gap = 8 }, {
           ui.button({
@@ -1138,6 +1138,18 @@ function onPasswordChange(value, formToken, formBase)
     formError = ""
     render()
   end
+end
+
+function onPasswordSubmit(value, formToken, formBase)
+  -- Validate stale form identity before reading the submit payload so an old
+  -- event can neither seed the new draft nor submit to the wrong server.
+  if formToken ~= nil and formToken ~= authFormToken then return end
+  if formBase ~= nil and formBase ~= currentBaseUrl() then return end
+  if type(value) == "string" then
+    password = value
+    passwordScope = currentBaseUrl()
+  end
+  onLogin(formToken, formBase)
 end
 
 local function handoffAdapter()
@@ -1286,10 +1298,12 @@ end
 noctalia.state.watch(STATUS_KEY, function(value)
   if type(value) == "table" then
     local previousBase = currentBaseUrl()
+    local previousAuthMode = status.auth_mode
     local wasConnected = status.status == "connected"
     status = value
     local baseChanged = currentBaseUrl() ~= previousBase
-    if baseChanged then
+    local authModeChanged = (status.auth_mode or "password") ~= (previousAuthMode or "password")
+    if baseChanged or authModeChanged then
       resetPasswordDraft()
       updatePasswordOpen = false
     elseif status.status ~= "connected" then

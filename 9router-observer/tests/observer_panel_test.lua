@@ -929,6 +929,19 @@ local function dispatchQueuedClick(root, path)
   end
   return false
 end
+local function dispatchQueuedSubmit(root, path, payload)
+  local target = nodeAtPath(root, path)
+  if target == nil or type(target.opts) ~= "table" then return false end
+  local handler = target.opts.onSubmit
+  if type(handler) == "function" then
+    handler(payload)
+    return true
+  elseif type(handler) == "string" and type(_G[handler]) == "function" then
+    _G[handler](payload)
+    return true
+  end
+  return false
+end
 
 -- 5. Any base_url change clears and rekeys the password draft, including
 -- disconnected setup forms, and rejects delayed events from the old form so an
@@ -1043,5 +1056,116 @@ renderStatus(updateB)
 assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) == nil,
   "connected base URL change closes the update password draft")
 assertTrue(not allText(rendered):find("connected-a-draft-secret", 1, true), "old connected draft not retained")
+
+-- 6. Auth-mode changes reset/rekey drafts, and API 43 onSubmit snapshot
+-- payloads are processed only after form token/server checks run.
+resetOutputs()
+local sameBase = "http://mode.example:20128"
+renderStatus(disconnectedStatus(sameBase, "unconfigured"))
+local modeInput = findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end)
+local modeInputPath = findNodePath(rendered, function(node) return node == modeInput end)
+local oldModeSubmit = modeInput.opts.onSubmit
+triggerInput(modeInput, "mode-password-draft-secret")
+local cliSame = disconnectedStatus(sameBase, "unconfigured")
+cliSame.auth_mode = "cli_token"
+renderStatus(cliSame)
+assertEqual(findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end), nil, "auth mode change hides password form")
+local backPassword = disconnectedStatus(sameBase, "unconfigured")
+renderStatus(backPassword)
+local backModeInput = findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end)
+assertTrue(backModeInput ~= nil, "switching back to password mode renders form")
+assertTrue(backModeInput.opts.key ~= modeInput.opts.key,
+  "auth mode change rekeys password input")
+assertEqual(nodeAtPath(rendered, modeInputPath), nil,
+  "queued old-mode input path is invalid after auth mode reset")
+assertTrue(not allText(rendered):find("mode-password-draft-secret", 1, true),
+  "auth mode change clears old draft")
+if type(oldModeSubmit) == "function" then oldModeSubmit("stale-mode-payload") end
+assertEqual(#commandSets, 0, "old-mode onSubmit payload is rejected before login")
+click(findButton(rendered, "Sign in"))
+assertEqual(#commandSets, 0, "auth mode reset did not leave a submittable password draft")
+
+-- onSubmit carries the actual input snapshot; it must win over a stale cached
+-- onChange value and submit after token/server validation.
+local payloadInput = findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end)
+triggerInput(payloadInput, "cached-onchange-secret")
+local currentPayloadInput = findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end)
+local currentModeInputPath = findNodePath(rendered, function(node) return node == currentPayloadInput end)
+assertTrue(dispatchQueuedSubmit(rendered, currentModeInputPath, "actual-snapshot-payload-secret"),
+  "current onSubmit node receives snapshot payload")
+assertEqual(#commandSets, 1, "onSubmit snapshot payload submits once")
+assertEqual(files[panelDataDir .. "/" .. commandSets[1].handoff],
+  sameBase .. "\nactual-snapshot-payload-secret",
+  "onSubmit uses actual snapshot payload rather than cached onChange draft")
+assertTrue(not allText(rendered):find("actual-snapshot-payload-secret", 1, true),
+  "onSubmit payload is never rendered")
+
+-- A queued old-server onSubmit path/payload cannot submit to the new server.
+resetOutputs()
+local serverA = "http://a-submit.example:20128"
+local serverB = "http://b-submit.example:20128"
+renderStatus(disconnectedStatus(serverA, "unconfigured"))
+local aSubmitInput = findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end)
+local aSubmitInputPath = findNodePath(rendered, function(node) return node == aSubmitInput end)
+renderStatus(disconnectedStatus(serverB, "unconfigured"))
+assertEqual(dispatchQueuedSubmit(rendered, aSubmitInputPath, "stale-a-onSubmit-payload"), false,
+  "queued old A onSubmit path does not resolve after server change")
+if type(aSubmitInput.opts.onSubmit) == "function" then
+  aSubmitInput.opts.onSubmit("direct-old-a-onSubmit-payload")
+end
+assertEqual(#commandSets, 0, "stale A onSubmit payload cannot submit or populate B draft")
+local bSubmitInput = findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end)
+local bSubmitPath = findNodePath(rendered, function(node) return node == bSubmitInput end)
+assertTrue(dispatchQueuedSubmit(rendered, bSubmitPath, "queued-b-snapshot-payload"),
+  "current B onSubmit path resolves with realistic queued payload")
+assertEqual(files[panelDataDir .. "/" .. commandSets[1].handoff],
+  serverB .. "\nqueued-b-snapshot-payload",
+  "queued B onSubmit payload binds only to B")
+
+-- Connected update form also consumes onSubmit payload and resets on auth mode.
+resetOutputs()
+renderStatus(updateA)
+click(findButton(rendered, "Update sign-in password"))
+local updatePayloadInput = findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end)
+local updatePayloadPath = findNodePath(rendered, function(node) return node == updatePayloadInput end)
+assertTrue(dispatchQueuedSubmit(rendered, updatePayloadPath, "update-snapshot-payload-secret"),
+  "connected update onSubmit snapshot payload accepted")
+assertEqual(files[panelDataDir .. "/" .. commandSets[#commandSets].handoff],
+  "http://a.example:20128\nupdate-snapshot-payload-secret",
+  "update form uses actual onSubmit payload")
+resetOutputs()
+renderStatus(updateA)
+click(findButton(rendered, "Update sign-in password"))
+local connectedDraftInput = findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end)
+triggerInput(connectedDraftInput, "connected-auth-mode-draft")
+local connectedCli = {}
+for key, value in pairs(updateA) do connectedCli[key] = value end
+connectedCli.auth_mode = "cli_token"
+renderStatus(connectedCli)
+assertEqual(findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end), nil, "connected auth mode change hides update draft")
+renderStatus(updateA)
+assertEqual(findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end), nil, "auth mode reset closes update form on return to password mode")
 
 print("observer panel tests passed")
