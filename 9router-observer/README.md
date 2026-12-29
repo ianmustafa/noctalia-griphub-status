@@ -89,8 +89,13 @@ only when both stdout and stderr are empty (verified against libsecret
 output, a D-Bus/bus failure, or a timeout is a storage failure that retries
 without exposing stderr. An abnormal environment with no session bus at all
 can make libsecret 0.21.8.2 exit 1 without output, which is not distinguishable
-from absence from the command result alone. A genuine missing entry is not a
-failure and is not retried. Manual login, configuration changes, logout, explicit credential
+from absence from the command result alone. The same ambiguity applies to
+`secret-tool clear`: exit 1 alone could mean an already-absent entry or a
+locked/unavailable Secret Service, so Observer confirms it with a read-only
+`secret-tool search --all service 9router-observer server <scope>` query and
+accepts only successful empty output as absence; a present row, failed query,
+or timeout remains fail-safe and does not infer erase success. A genuine
+missing entry is not a failure and is not retried. Manual login, configuration changes, logout, explicit credential
 rejection, or a pending erase guard supersedes the lookup retry; Observer does
 not bypass the guard to reload an old credential.
 
@@ -114,8 +119,14 @@ allocates each path through the supported `runAsync` argv API with
 `/bin/sh -c 'umask 077; set -C; : > "$1"'` (shell no-clobber) before writing
 the secret; a collision retries a fresh path. AuthClient hosts without that
 allocator adapter fall back to unique paths plus `fileExists` and do not claim
-an OS-exclusive guarantee. Files are removed on completion, launch failure,
-timeout sweep, plugin exit, or the next login call. A removal failure keeps the
+an OS-exclusive guarantee. The controller generation is rechecked before
+writing the payload and again before launching `curl`, so an allocator or
+write that completes after logout or a newer login releases its placeholder
+and never starts a stale login or writes a stale secret. Payload TTL starts
+when the payload is actually written (not when asynchronous allocation
+began), so a slow placeholder cannot make a newly written payload immediately
+expire. Files are removed on completion, launch failure, timeout sweep, plugin
+exit, or the next login call. A removal failure keeps the
 file tracked for retry on later sweeps; if `removeFile` reports false because
 the file is already absent, `fileExists` confirms absence and frees the tracking
 entry. Aged `.login-*` orphan files (mtime at least 60 s old, exceeding the 20 s
@@ -243,7 +254,14 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   existing physical cap of 6) so 12 accounts with 2 s latency still finish
   inside the one-minute target; generation checks ignore stale callbacks and
   partial/transport failures preserve successful accounts and last-known stale
-  values. At most 6 real data HTTP requests may
+  values. Queued HTTP work is strictly first-in/first-out, so quota
+  replenishment cannot jump ahead of a queued usage request. A transport
+  failure cancels quota requests that are queued but not yet started so their
+  callbacks cannot dispatch later. If a quota account callback is lost and the
+  35 s watchdog fires, completed account results are still finalized, unresolved
+  accounts are marked stale when prior data exists (unavailable otherwise), the
+  partial snapshot retries with normal backoff, and late callbacks are ignored.
+  At most 6 real data HTTP requests may
   be outstanding at once across sessions and generations. Superseded callbacks
   are ignored by generation invalidation, and their physical slots stay
   occupied until the host request callback arrives (or dispatch is rejected);
@@ -283,7 +301,11 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   The first confirmed replacement stream snapshot after an outage re-primes the
   recent-request baseline so a historical completion does not create a false
   busy hold, while a non-empty active request list still marks the bar busy.
-  A detected stream outage forces usage and quota refreshes even with a long
+  After priming, a busy hold is triggered by a newly seen recent completion
+  entry (tracked as a multiset across the recent list), not merely a changed
+  first row, so same-millisecond historical row reordering does not create
+  false busy. A detected stream outage forces usage and quota refreshes even
+  with a long
   refresh interval, once per outage episode; if an outage coincides with an
   active usage or quota cycle, one follow-up per kind is queued and its due time
   is preserved through completion. A scheduled poll that comes due during an
@@ -318,11 +340,16 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   for minimax-code` / `minimax-code-global` when its desktop broker lease is
   temporarily unavailable, so those providers and messages are deliberately
   treated as retriable failures preserving last-known quota values rather than
-  as known unsupported. Unsupported connections stay listed as unavailable
-  without marking the quota snapshot stale, recording a failure reason or
-  entering reconnecting backoff; supported accounts in the same cycle stay
-  fresh. The panel's stale-usage detail uses `usage_updated_at`, falling back
-  only to the selected period's update time, never activity `last_fetch_at`.
+  as known unsupported. 9Router 0.6.5 can also return HTTP 200 with a valid
+  Credits balance plus a nested `M Plan windows` row carrying an upstream error
+  `message`; for MiniMax Code providers Observer detects that nested error row,
+  preserves the previous rows as stale, and retries instead of committing the
+  error row. Unsupported connections stay listed as unavailable without
+  marking the quota snapshot stale, recording a failure reason or entering
+  reconnecting backoff; supported accounts in the same cycle stay fresh. The
+  panel's stale-usage detail uses `usage_updated_at`, falling back only to the
+  selected period's update time for the visible view (the Models tab uses its
+  own selected period), never activity `last_fetch_at`.
 
 These timing defaults are internal and are not user settings. They are chosen
 for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target after
@@ -572,9 +599,14 @@ settlement cannot clear a newer guard or run an older credential store.
 Queued remembered-password lookups are dropped when a generation change
 invalidates them. Pending (non-active) mutations are coalesced to at most one
 erase followed by the newest store for that scope, preserving final ordering
-while clearing superseded plaintext passwords and skipped callbacks. If the host
-never delivers a callback for an active mutation, later operations for that
-scope wait rather than racing.
+while clearing superseded plaintext passwords and skipped callbacks; a
+replacement store queued with the same fallback-erase scope token is preserved
+after that erase instead of being dropped. Turning Remember password off or
+changing auth mode invalidates queued stores that have not yet been dispatched,
+so they cannot save a password after the user disabled remembering; an
+already-running store still settles only its scope guard without mutating the
+current UI. If the host never delivers a callback for an active mutation, later
+operations for that scope wait rather than racing.
 
 Noctalia v5.4.0–v5.8.0 `noctalia.runAsync(argv, callback, timeoutMs)` clamps
 timeouts to 50 ms–60 s, runs the command on a detached worker thread, and on
@@ -665,7 +697,10 @@ python3 tests/plugin_metadata_test.py
 Tests use injected HTTP, subprocess, stream, clock and secret-store adapters
 and checked-in fixtures. Recovery and lifecycle tests cover idle heartbeats,
 silent stream stalls, request watchdogs, late/superseded responses, partial
-usage and quota failures, paced retry backoff, failed remembered-password
+usage and quota failures (including watchdog-finalized quota partials, FIFO
+queued work, transport abort of queued quota requests, MiniMax nested M Plan
+error rows and same-millisecond recent-row reordering), paced retry backoff,
+failed remembered-password
 lookup recovery when secret storage becomes available after cold boot,
 `secret-tool` exit-1 service-error retries and clean missing-entry non-retry,
 lost lookup-callback timeout backoff and reserved manual-login capacity
