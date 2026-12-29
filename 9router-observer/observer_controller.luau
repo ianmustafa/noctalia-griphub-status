@@ -745,6 +745,9 @@ function M.new(adapters)
         self.storage_status = "not_requested"
         self.storage_warning = nil
         failedSaveScopes[self.base_url] = nil
+        if failedEraseScopes[self.base_url] == true then
+          self.storage_warning = withEraseWarning(nil, true, false)
+        end
         self:clearRetry()
         local wantsErase = self.remember_password and self.eraseOnReject
         local shouldErase = wantsErase and type(secretStore.erase) == "function"
@@ -1069,7 +1072,11 @@ function M.new(adapters)
     self:clearRetry()
     self.remembered = false
     self.storage_status = "not_requested"
-    self.storage_warning = nil
+    if failedEraseScopes[self.base_url] == true then
+      self.storage_warning = withEraseWarning(nil, true, failedSaveScopes[self.base_url] == true)
+    else
+      self.storage_warning = nil
+    end
     self:startLogin(password, generation)
     return true
   end
@@ -1274,8 +1281,13 @@ function M.new(adapters)
     self.storage_warning = nil
     failedSaveScopes[self.base_url] = nil
     local scope = self.base_url
+    local guardedScope = failedEraseScopes[scope] == true
     local wantsErase = self.auth_mode == "password" and self.remember_password and scope ~= ""
     local shouldErase = wantsErase and type(secretStore.erase) == "function"
+    if guardedScope then
+      self.storage_status = "failed"
+      self.storage_warning = withEraseWarning(nil, true, false)
+    end
     self:setState("authentication_required", "Signed out")
     self:resetData()
     if wantsErase and not shouldErase then

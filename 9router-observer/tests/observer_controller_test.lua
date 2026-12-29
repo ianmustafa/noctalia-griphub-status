@@ -2047,6 +2047,57 @@ do
   assertSecretsAbsent(h.emits, { "ordinary-save-secret", "auth_token=ordinary-save-cookie", "raw-ordinary-save-detail" }, "ordinary save warning emits")
 end
 
+-- 21w. Guarded erase warning survives replacement login transport failure until success.
+do
+  local A = "http://a.example:20128"
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadResult = { ok = true, secret = "guarded-transport-old-secret" },
+    eraseResult = { ok = false, error = "raw-guarded-transport-erase" },
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=guarded-transport-old-cookie" })
+  h.controller:logout()
+  local guardedWarning = h.controller:getState().storage_warning
+  assertTrue(guardedWarning ~= nil and guardedWarning ~= "", "guarded warning exists after failed erase")
+  assertTrue(contains(guardedWarning, "remove the remembered password"), "guarded warning is erase warning")
+
+  assertTrue(h.controller:login("guarded-transport-new-secret"), "guarded replacement login starts")
+  assertEqual(h.controller:getState().storage_warning, guardedWarning, "replacement login keeps guarded warning while connecting")
+  h.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  local failed = h.controller:getState()
+  assertEqual(failed.status, "connection_error", "replacement transport failure state")
+  assertTrue(failed.storage_warning ~= nil and failed.storage_warning ~= "", "transport failure keeps guarded warning visible")
+  assertTrue(contains(failed.storage_warning, "remove the remembered password"), "transport failure keeps erase warning")
+  assertTrue(not contains(failed.storage_warning, "raw-guarded-transport-erase"), "transport failure warning has no detail")
+
+  h.setNow(103)
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 3, "guarded replacement retries after backoff")
+  assertEqual(h.loginCalls[3].password, "guarded-transport-new-secret", "retry keeps replacement password")
+  assertTrue(h.controller:getState().storage_warning ~= nil, "guarded warning remains during retry")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=guarded-transport-new-cookie" })
+  assertEqual(#storeCalls, 1, "successful guarded replacement saves credential")
+  assertEqual(storeCalls[1].secret, "guarded-transport-new-secret", "guarded replacement saves new password")
+  assertTrue(contains(h.controller:getState().storage_warning, "remove the remembered password"),
+    "guarded warning stays until replacement store succeeds")
+  storeCalls[1].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "connected", "guarded replacement connects")
+  assertEqual(final.storage_status, "saved", "guarded replacement store settles")
+  assertEqual(final.storage_warning, nil, "successful replacement store clears guarded warning")
+  assertSecretsAbsent(h.emits, {
+    "guarded-transport-old-secret", "guarded-transport-new-secret",
+    "auth_token=guarded-transport-old-cookie", "auth_token=guarded-transport-new-cookie",
+    "raw-guarded-transport-erase",
+  }, "guarded transport replacement emits")
+end
+
 -- 22. Server changes retry when unreachable, stop on rejection, and never follow redirects.
 do
   local function changedServer(loadSecret)
