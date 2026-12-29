@@ -104,7 +104,8 @@ function M.new(adapters)
   -- Secret-store operations are serialized per server scope so an async
   -- logout or rejection erase cannot race a later credential store or a
   -- same-scope remembered-password load, and a pending save cannot land
-  -- after erase.
+  -- after erase. A timed-out read releases its queue slot and ignores any
+  -- late callback; stale queued reads are dropped on generation changes.
   local secretQueues = {}
 
   local function drainSecretQueue(scope, queue)
@@ -116,14 +117,22 @@ function M.new(adapters)
     end
     queue.active = true
     local completed = false
+    local cancel = nil
     local function complete(result, accepted, skipped)
       if completed then return end
       completed = true
+      if item.op ~= nil and cancel ~= nil and item.op.cancelQueue == cancel then
+        item.op.cancelQueue = nil
+      end
       if type(item.onComplete) == "function" then
         item.onComplete(result, accepted, skipped)
       end
       queue.active = false
       drainSecretQueue(scope, queue)
+    end
+    cancel = function()
+      if completed then return end
+      complete({ ok = false }, false, true)
     end
     if type(item.shouldSkip) == "function" then
       local okSkip, skip = pcall(item.shouldSkip)
@@ -138,6 +147,10 @@ function M.new(adapters)
         complete({ ok = false }, false)
         return
       end
+    end
+    if item.op ~= nil then
+      item.dispatched = true
+      item.op.cancelQueue = cancel
     end
     local accepted = nil
     local ok = pcall(function()
@@ -172,6 +185,7 @@ function M.new(adapters)
       onComplete = onComplete,
       shouldSkip = options and options.shouldSkip,
       onStart = options and options.onStart,
+      op = options and options.op,
     }
     drainSecretQueue(scope, queue)
     return true
@@ -240,6 +254,28 @@ function M.new(adapters)
     if self.pendingSecretOp == op then self.pendingSecretOp = nil end
   end
 
+  function self:dropQueuedSecretLoads()
+    local emptyScopes = {}
+    for scope, queue in pairs(secretQueues) do
+      local remaining = {}
+      for _, item in ipairs(queue.items) do
+        if item.kind == "load" and item.dispatched ~= true then
+          if item.op ~= nil and not item.op.finished then
+            self:finishAuthOp(item.op)
+          end
+        else
+          remaining[#remaining + 1] = item
+        end
+      end
+      if not queue.active and #remaining == 0 then
+        emptyScopes[#emptyScopes + 1] = scope
+      else
+        queue.items = remaining
+      end
+    end
+    for _, scope in ipairs(emptyScopes) do secretQueues[scope] = nil end
+  end
+
   function self:reserveAuthOp(kind, deferredStart)
     if self.active_auth_count >= MAX_CONCURRENT_AUTH_OPERATIONS then return nil end
     local startedAt = nil
@@ -260,9 +296,14 @@ function M.new(adapters)
     for op in pairs(self.active_auth_ops) do ops[#ops + 1] = op end
     local expired = false
     local currentSecretTimedOut = false
+    local queueCancels = {}
     for _, op in ipairs(ops) do
       if op.startedAt ~= nil and current - op.startedAt > authOpTimeout(op) then
         if self.pendingSecretOp == op then currentSecretTimedOut = true end
+        if type(op.cancelQueue) == "function" then
+          queueCancels[#queueCancels + 1] = op.cancelQueue
+          op.cancelQueue = nil
+        end
         self:finishAuthOp(op)
         expired = true
       end
@@ -273,6 +314,7 @@ function M.new(adapters)
       self:setState("connection_error", "Remembered password lookup timed out")
       self:scheduleRetry()
     end
+    for _, cancel in ipairs(queueCancels) do cancel() end
     return expired
   end
 
@@ -577,6 +619,7 @@ function M.new(adapters)
     local previousRemember = self.remember_password
 
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     local generation = self.generation
     self.loginInFlight = false
     self.pendingAuthAt = nil
@@ -694,6 +737,7 @@ function M.new(adapters)
           end
           onLoaded(result)
         end, {
+          op = op,
           shouldSkip = function()
             return op.finished or loadGeneration ~= self.generation
           end,
@@ -728,6 +772,7 @@ function M.new(adapters)
       return false
     end
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
     self:stopDataSession()
@@ -777,6 +822,7 @@ function M.new(adapters)
 
   function self:restartAuthWork()
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     self.loginInFlight = false
     self.pendingAuthAt = nil
     self.pendingAuthOp = nil
@@ -798,6 +844,7 @@ function M.new(adapters)
     self.loginInFlight = false
     self.sessionCookie = nil
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     if self.auth_mode == "cli_token" then
       self:setState("connection_error", "CLI token check timed out")
     else
@@ -817,6 +864,7 @@ function M.new(adapters)
     if self.auth_mode == "cli_token" then
       if self.cliToken == nil then return false end
       self.generation = self.generation + 1
+      self:dropQueuedSecretLoads()
       local generation = self.generation
       self:probeCliToken(generation)
       return true
@@ -830,6 +878,7 @@ function M.new(adapters)
       return false
     end
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
     self:startLogin(self.currentPassword, generation)
@@ -847,6 +896,7 @@ function M.new(adapters)
       return false
     end
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
     self:startLogin(self.currentPassword, generation)
@@ -884,12 +934,14 @@ function M.new(adapters)
     self:clearRetry()
     if self.auth_mode == "cli_token" and self.cliToken ~= nil and self.status ~= "unconfigured" then
       self.generation = self.generation + 1
+      self:dropQueuedSecretLoads()
       self:probeCliToken(self.generation)
       return true
     end
     if self.auth_mode == "password" and self.status == "connection_error"
       and type(self.currentPassword) == "string" and self.currentPassword ~= "" then
       self.generation = self.generation + 1
+      self:dropQueuedSecretLoads()
       local generation = self.generation
       self.sessionCookie = nil
       self:startLogin(self.currentPassword, generation)
@@ -919,6 +971,7 @@ function M.new(adapters)
 
   function self:logout()
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     local generation = self.generation
     self.loginInFlight = false
     self.pendingAuthAt = nil
@@ -1010,6 +1063,7 @@ function M.new(adapters)
 
   function self:stop()
     self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
     self.credential_epoch = self.credential_epoch + 1
     self.loginInFlight = false
     self.pendingAuthAt = nil

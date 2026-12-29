@@ -1221,7 +1221,7 @@ do
   h.controller:onConfigChanged()
   h.controller:onConfigChanged()
   assertEqual(h.controller:getState().status, "connecting", "bounded auth wait stays connecting")
-  assertEqual(h.controller:getState().reason, "Waiting to check remembered password", "auth cap reports waiting")
+  assertEqual(h.controller:getState().reason, "Checking remembered password", "reload replaces stale queued lookup")
   assertEqual(#loadCalls, 1, "queued cancelled lookups are not dispatched")
   for _ = 1, 5 do h.controller:refresh() end
   h.setNow(1000)
@@ -1246,6 +1246,175 @@ do
     "cancel-queued-old-secret", "after-cancelled-new-secret",
     "auth_token=cancel-queued-old-cookie", "auth_token=after-cancelled-cookie",
   }, "cancelled lookup emits")
+end
+
+-- 21k. A timed-out remembered lookup whose callback never arrives releases the scope queue for logout erase.
+do
+  local A = "http://a.example:20128"
+  local loadCalls = {}
+  local eraseCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "lost lookup started")
+  h.setNow(113)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "lost lookup times out after dispatch deadline")
+  assertEqual(h.controller:getState().reason, "Remembered password lookup timed out", "lost lookup timeout reason")
+
+  h.controller:logout()
+  assertEqual(h.controller:getState().status, "authentication_required", "logout accepted after lost lookup")
+  assertEqual(#eraseCalls, 1, "timed-out lost lookup releases queue for logout erase")
+  assertEqual(eraseCalls[1].scope, A, "logout erase targets configured scope")
+  loadCalls[1].callback({ ok = true, secret = "lost-callback-stale-secret" })
+  assertEqual(#h.loginCalls, 0, "late lost lookup result cannot submit stale password")
+  assertEqual(h.controller:getState().status, "authentication_required", "late lost lookup result cannot override logout")
+  eraseCalls[1].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "authentication_required", "logout remains signed out after erase completes")
+  assertEqual(final.storage_warning, nil, "successful late erase has no warning")
+  assertSecretsAbsent(h.emits, { "lost-callback-stale-secret" }, "lost lookup logout emits")
+end
+
+-- 21l. A timed-out remembered lookup whose callback never arrives releases the scope queue for a rotation save.
+do
+  local A = "http://a.example:20128"
+  local loadCalls = {}
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "lost lookup started before rotation")
+  h.setNow(113)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "lost lookup timed out before rotation")
+
+  assertTrue(h.controller:login("lost-callback-rotated-secret"), "rotation login starts after lookup timeout")
+  assertEqual(#h.loginCalls, 1, "rotation submits login")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=lost-callback-rotated-cookie" })
+  assertEqual(#storeCalls, 1, "timed-out lost lookup releases queue for rotation save")
+  assertEqual(storeCalls[1].secret, "lost-callback-rotated-secret", "rotation save uses new password")
+  loadCalls[1].callback({ ok = true, secret = "lost-callback-stale-secret" })
+  assertEqual(h.controller:getState().status, "connected", "late lost lookup cannot override rotation session")
+  assertEqual(#h.loginCalls, 1, "late lost lookup does not start another login")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "rotation save settles")
+  assertSecretsAbsent(h.emits, {
+    "lost-callback-stale-secret", "lost-callback-rotated-secret", "auth_token=lost-callback-rotated-cookie",
+  }, "lost lookup rotation emits")
+end
+
+-- 21m. Stale queued lookups behind a blocked scope do not block a different server switch.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+  local stored = { [A] = "blocked-a-old-secret", [B] = "blocked-b-secret" }
+  local settings = config({ remember_password = true, base_url = A })
+  local loadCalls = {}
+  local eraseCalls = {}
+  local h = newHarness({
+    config = settings,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=blocked-a-cookie" })
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "blocked switch setup has delayed erase")
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  assertEqual(#loadCalls, 1, "same-scope reloads stay queued behind blocked erase")
+
+  settings.base_url = B
+  h.controller:onConfigChanged()
+  local bLoad = nil
+  for _, call in ipairs(loadCalls) do
+    if call.scope == B then bLoad = call end
+  end
+  assertTrue(bLoad ~= nil, "server switch dispatches new-scope lookup while old scope blocked")
+  assertEqual(#h.loginCalls, 2, "new-scope lookup starts login without waiting for old erase")
+  assertEqual(h.loginCalls[2].base_url, B, "new-scope login targets switched server")
+  assertEqual(h.loginCalls[2].password, "blocked-b-secret", "new-scope login uses new-scope secret")
+  assertEqual(h.controller:getState().status, "connecting", "new-scope login reports connecting")
+  assertSecretsAbsent(h.emits, { "blocked-a-old-secret", "blocked-b-secret", "auth_token=blocked-a-cookie" }, "blocked scope switch emits")
+end
+
+-- 21n. Stale queued lookups behind a blocked scope do not block a manual password update.
+do
+  local A = "http://a.example:20128"
+  local stored = { [A] = "blocked-manual-old-secret" }
+  local loadCalls = {}
+  local eraseCalls = {}
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=blocked-manual-old-cookie" })
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "blocked manual setup has delayed erase")
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  assertEqual(#loadCalls, 1, "same-scope reloads stay queued behind blocked erase")
+
+  assertTrue(h.controller:login("blocked-manual-new-secret"), "manual update accepted while old scope blocked")
+  assertEqual(#h.loginCalls, 2, "manual update starts without waiting for stale queued lookups")
+  assertEqual(h.loginCalls[2].password, "blocked-manual-new-secret", "manual update uses replacement password")
+  assertEqual(h.controller:getState().status, "connecting", "manual update reports connecting")
+  assertEqual(h.controller:getState().reason, "Signing in", "manual update is not waiting on auth slots")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=blocked-manual-new-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "manual update connects before old erase completes")
+  assertEqual(h.controller:getState().storage_status, "pending", "manual replacement save waits for erase order")
+  assertEqual(#storeCalls, 0, "replacement save waits behind old-scope erase")
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#storeCalls, 1, "replacement save starts after old-scope erase completes")
+  assertEqual(storeCalls[1].secret, "blocked-manual-new-secret", "replacement save uses new password")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "replacement save settles")
+  assertSecretsAbsent(h.emits, {
+    "blocked-manual-old-secret", "blocked-manual-new-secret",
+    "auth_token=blocked-manual-old-cookie", "auth_token=blocked-manual-new-cookie",
+  }, "blocked manual update emits")
 end
 
 -- 22. Server changes retry when unreachable, stop on rejection, and never follow redirects.

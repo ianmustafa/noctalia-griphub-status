@@ -355,8 +355,12 @@ remembered-password loads, are serialized per server scope, so an asynchronous
 logout or rejection erase completes before a later credential save or same-scope
 remembered-password lookup, and a pending save cannot land after logout. A
 rejected replacement whose stored-credential erase fails shows the generic
-storage warning. If the host never delivers a callback for a secret-store
-operation, later operations for that scope wait rather than racing.
+storage warning. Queued remembered-password lookups are dropped when a
+generation change invalidates them, and a timed-out lookup releases its queue
+slot while ignoring any late callback, so it cannot block logout or a
+replacement save. Writes and erases still wait for their callback to preserve
+ordering; if the host never delivers a callback for one of those mutations,
+later operations for that scope wait rather than racing.
 
 HTTP and HTTPS are both accepted without a security-trade-off warning. Observer
 does not use `secret = true` settings because that requires plugin API 47 and
