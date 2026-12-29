@@ -252,13 +252,63 @@ local stale = apply({
 })
 assertEqual(stale.glyph, "cloud-off", "stale/reconnecting activity glyph is not live")
 assertEqual(stale.color, "on_surface_variant", "stale bar text is muted")
-assertEqual(stale.text, "last: claude-sonnet", "stable last model remains visible")
+assertEqual(stale.text, "Reconnecting…", "reconnecting bar shows compact indicator instead of last model")
 local staleTip = tooltipText()
+assertTrue(contains(staleTip, "Last model: claude-sonnet"), "tooltip keeps last model during outage")
 assertTrue(contains(staleTip, "Reconnecting…"), "tooltip shows reconnecting status")
 assertTrue(contains(staleTip, "Stale: Activity stream stalled"), "tooltip shows activity stale reason")
 assertTrue(contains(staleTip, "12 reqs · $0.500 (stale)"), "stale usage marked stale")
 assertTrue(contains(staleTip, "1 active (stale)"), "stale quotas marked stale")
 assertTrue(not contains(staleTip, "Request in flight"), "stale tooltip does not show live busy")
+
+local reconnectingFresh = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = false,
+  last_model = "antigravity/claude-sonnet",
+  activity_available = true,
+  activity_freshness = "fresh",
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+  reconnecting = true,
+})
+assertEqual(reconnectingFresh.glyph, "cloud-off", "reconnecting remote keeps offline glyph")
+assertEqual(reconnectingFresh.color, "on_surface_variant", "reconnecting remote text is muted")
+assertEqual(reconnectingFresh.text, "Reconnecting…", "reconnecting remote shows compact indicator even before activity goes stale")
+
+local staleNoReconnect = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = false,
+  last_model = "antigravity/claude-sonnet",
+  activity_available = true,
+  activity_freshness = "stale",
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+  reconnecting = false,
+})
+assertEqual(staleNoReconnect.glyph, "cloud-off", "stale-with-model glyph")
+assertEqual(staleNoReconnect.color, "on_surface_variant", "stale-with-model text is muted")
+assertEqual(staleNoReconnect.text, "Stale", "stale-with-model bar shows compact stale indicator instead of last model")
+assertTrue(contains(tooltipText(), "Last model: antigravity/claude-sonnet"), "stale tooltip keeps last model")
+
+local recovered = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = false,
+  last_model = "antigravity/claude-sonnet",
+  activity_available = true,
+  activity_freshness = "fresh",
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+  reconnecting = false,
+})
+assertEqual(recovered.glyph, "route", "recovered bar restores live glyph")
+assertEqual(recovered.color, "on_surface", "recovered bar restores normal text color")
+assertEqual(recovered.text, "last: claude-sonnet", "recovered bar restores last model label")
 
 local staleNoModel = apply({
   status = "connected",

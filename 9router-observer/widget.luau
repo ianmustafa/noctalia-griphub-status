@@ -92,20 +92,16 @@ local function apply(status)
     if busy then
       glyph, glyphColor, textColor = "bolt", "primary", "primary"
       text = shortModel ~= "" and shortModel or tr("status.working")
+    elseif reconnecting then
+      glyph, glyphColor, textColor = "cloud-off", "on_surface_variant", "on_surface_variant"
+      text = tr("status.reconnecting")
+    elseif activityFreshness == "stale" then
+      glyph, glyphColor, textColor = "cloud-off", "on_surface_variant", "on_surface_variant"
+      text = tr("status.stale")
     else
-      local notLive = reconnecting or activityFreshness == "stale"
-      glyph = notLive and "cloud-off" or "route"
-      glyphColor = notLive and "on_surface_variant" or "primary"
-      textColor = "on_surface"
+      glyph, glyphColor, textColor = "route", "primary", "on_surface"
       if shortModel ~= "" then
         text = "last: " .. shortModel
-        if notLive then textColor = "on_surface_variant" end
-      elseif reconnecting then
-        text = tr("status.reconnecting")
-        textColor = "on_surface_variant"
-      elseif activityFreshness == "stale" then
-        text = tr("status.stale")
-        textColor = "on_surface_variant"
       elseif activityFreshness == "fresh" then
         text = tr("status.no_requests")
       else
