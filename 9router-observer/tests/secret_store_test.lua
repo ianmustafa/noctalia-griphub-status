@@ -64,14 +64,45 @@ do
   assertEqual(captured[1].secret, "stored password ", "lookup preserves spaces and strips newline")
 end
 
--- 2. Missing entry is an ordinary not-found; failures are distinct.
+-- 2. Missing entry is an ordinary not-found; service and execution failures are distinct.
 do
   local store, runCalls = newHarness()
   local captured
   store:load("http://localhost:20128", function(result) captured = result end)
-  runCalls[1].callback({ exitCode = 1, stdout = "", stderr = "not found", timedOut = false })
-  assertEqual(captured.ok, true, "exit 1 is not a storage failure")
+  runCalls[1].callback({ exitCode = 1, stdout = "", stderr = "", timedOut = false })
+  assertEqual(captured.ok, true, "clean exit 1 is an ordinary missing entry")
   assertEqual(captured.secret, nil, "missing entry has no secret")
+
+  local storeError, runCallsError = newHarness()
+  local capturedError
+  storeError:load("http://localhost:20128", function(result) capturedError = result end)
+  runCallsError[1].callback({
+    exitCode = 1,
+    stdout = "",
+    stderr = "secret-tool: The name org.freedesktop.secrets was not provided by any .service files\n",
+    timedOut = false,
+  })
+  assertEqual(capturedError.ok, false, "exit 1 with D-Bus service stderr is a storage failure")
+  assertEqual(capturedError.error, "unavailable", "service error is classified unavailable")
+  assertTrue(not contains(capturedError.error, "org.freedesktop.secrets"), "raw service stderr is not exposed")
+
+  local storeConnect, runCallsConnect = newHarness()
+  local capturedConnect
+  storeConnect:load("http://localhost:20128", function(result) capturedConnect = result end)
+  runCallsConnect[1].callback({
+    exitCode = 1,
+    stdout = "",
+    stderr = "secret-tool: Could not connect: No such file or directory\n",
+    timedOut = false,
+  })
+  assertEqual(capturedConnect.ok, false, "exit 1 with bus connection stderr is a storage failure")
+  assertTrue(not contains(capturedConnect.error, "Could not connect"), "raw connection stderr is not exposed")
+
+  local storeOutput, runCallsOutput = newHarness()
+  local capturedOutput
+  storeOutput:load("http://localhost:20128", function(result) capturedOutput = result end)
+  runCallsOutput[1].callback({ exitCode = 1, stdout = "unexpected diagnostics\n", stderr = "", timedOut = false })
+  assertEqual(capturedOutput.ok, false, "exit 1 with stdout is not treated as a clean missing entry")
 
   local store2, runCalls2 = newHarness()
   local captured2

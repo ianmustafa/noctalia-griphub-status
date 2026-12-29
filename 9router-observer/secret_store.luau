@@ -56,7 +56,18 @@ function M.new(adapters)
       end
       local exitCode = tonumber(result.exitCode)
       if exitCode == 1 then
-        deliver({ ok = true, secret = nil })
+        -- secret-tool uses exit 1 both for a missing item and for errors.
+        -- Verified libsecret 0.21.8.2 behavior: a clean missing entry writes
+        -- nothing to stdout or stderr; D-Bus/service failures print an error
+        -- to stderr and return 1. Keep stderr private and fail closed on any
+        -- output so execution errors retry instead of looking like absence.
+        local cleanStdout = result.stdout == nil or result.stdout == ""
+        local cleanStderr = result.stderr == nil or result.stderr == ""
+        if cleanStdout and cleanStderr then
+          deliver({ ok = true, secret = nil })
+        else
+          deliver({ ok = false, error = "unavailable" })
+        end
         return
       end
       if exitCode ~= 0 then

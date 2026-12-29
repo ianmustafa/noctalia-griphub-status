@@ -77,10 +77,17 @@ password is enabled and Observer remains unconfigured, with the same bounded
 2–20 s paced backoff. This lets a cold boot recover when the plugin service
 starts before the desktop secret service is ready: each failed attempt shows
 the read warning, and a later successful lookup clears it and signs in with
-the stored password. A missing keyring entry (secret-tool exit 1) is
-not a failure and is not retried. Manual login, configuration changes, logout,
-explicit credential rejection, or a pending erase guard supersedes the lookup
-retry; Observer does not bypass the guard to reload an old credential.
+the stored password. `secret-tool` uses exit code 1 for both a missing entry
+and execution errors, so Observer treats exit 1 as a genuine missing entry
+only when both stdout and stderr are empty (verified against libsecret
+0.21.8.2 and local command/D-Bus failure checks); exit 1 with any diagnostic
+output, a D-Bus/bus failure, or a timeout is a storage failure that retries
+without exposing stderr. An abnormal environment with no session bus at all
+can make libsecret 0.21.8.2 exit 1 without output, which is not distinguishable
+from absence from the command result alone. A genuine missing entry is not a
+failure and is not retried. Manual login, configuration changes, logout, explicit credential
+rejection, or a pending erase guard supersedes the lookup retry; Observer does
+not bypass the guard to reload an old credential.
 
 Fresh setup keeps credentials scoped to the configured server URL. An explicit
 server-address change authorizes trying the current remembered password against
@@ -481,6 +488,7 @@ lua tests/auth_client_test.lua
 lua tests/secret_store_test.lua
 lua tests/service_wiring_test.lua
 lua tests/service_auth_wiring_test.lua
+lua tests/service_lookup_retry_test.lua
 python3 tests/plugin_metadata_test.py
 ```
 
@@ -488,9 +496,10 @@ Tests use injected HTTP, subprocess, stream, clock and secret-store adapters
 and checked-in fixtures. Recovery and lifecycle tests cover idle heartbeats,
 silent stream stalls, request watchdogs, late/superseded responses, partial
 usage and quota failures, paced retry backoff, failed remembered-password
-lookup recovery when secret storage becomes available after cold boot, lost
-lookup-callback timeout backoff and reserved manual-login capacity bounds,
-supported stream frames, delayed boot connectivity, onResume-driven checks,
+lookup recovery when secret storage becomes available after cold boot,
+`secret-tool` exit-1 service-error retries and clean missing-entry non-retry,
+lost lookup-callback timeout backoff and reserved manual-login capacity
+bounds, supported stream frames, delayed boot connectivity, onResume-driven checks,
 wall-clock no-resume wake fallback, wakes, network interruptions and
 capped-backoff recovery across reachability against the one-minute
 fresh-status target including update-tick granularity, and repeated refreshes
