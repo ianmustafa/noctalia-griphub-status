@@ -138,7 +138,10 @@ credential's write token or queued save before the new trial authenticates.
 Only a successful trial commits its identity as the superseding persistence
 token; a policy-denied or rejected trial preserves the previously authenticated
 credential's queued write and restores its saved state when that write has
-completed (including when it completes while the trial is still in flight). A
+completed (including when it completes while the trial is still in flight).
+Forwarded rejections skip erasure entirely so they cannot delete that preserved
+keyring entry even when the restored saved UI state would otherwise mark the
+credential for rejection erasure. A
 delayed earlier A->B store completion arriving either before or after a newer
 C->B trial login result therefore cannot mark the newer trial stored, suppress
 its save, or erase the committed C credential on trial failure. Manual
@@ -962,7 +965,8 @@ preserving prior authenticated queued writes and saved state across trial policy
 denial/rejection and delayed store callback orders, manual validated replacement
 superseding automatic renewals/login with stale callbacks ignored while preserving
 password provenance reservation and explicit continuation origin across
-same-server reload/auth restart, guarded pending-save return auto-resume even from a remembered A
+same-server reload/auth restart, forwarded rejection keyring preservation with
+in-flight prior save completion and truthful saved UI, guarded pending-save return auto-resume even from a remembered A
 server, forwarded 403 trial discard followed by B keyring retry, guard-cleanup
 reload continuation, panel password draft clearing and input/submit/container
 node rekeying on any base URL, auth-mode change, or draft reset with real

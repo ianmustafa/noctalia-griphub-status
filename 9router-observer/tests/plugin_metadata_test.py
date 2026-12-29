@@ -14,7 +14,7 @@ readme = (ROOT / "README.md").read_text()
 assert manifest["id"] == "ianmustafa/9router-observer"
 assert manifest["name"] == "9Router Observer"
 assert manifest["plugin_api"] == 43
-assert manifest["version"] == "0.2.13"
+assert manifest["version"] == "0.2.14"
 assert manifest["author"] == "ianmustafa"
 assert manifest["license"] == "MIT"
 assert manifest["icon"] == "route"
