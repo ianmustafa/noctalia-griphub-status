@@ -741,4 +741,113 @@ do
   assertTrue(cancelledOutcome.rate_limited == nil, "non-429 cancellation has no rate-limit metadata")
 end
 
+-- 12. Scope rate-limit deadlines are rechecked across async allocation and
+-- immediately before curl dispatch, deferring without sending.
+do
+  local clock = { now = 1000 }
+  local files, writes, runs = {}, {}, {}
+  local allocCb = nil
+  local outcome = nil
+  local deadline = 1030
+  local client = AuthClient.new({
+    allocateExclusive = function(path, callback)
+      files[path] = ""
+      allocCb = { path = path, callback = callback }
+      return true
+    end,
+    run = function(argv, callback)
+      runs[#runs + 1] = { argv = argv, callback = callback }
+      return true
+    end,
+    writeFile = function(path, content)
+      writes[#writes + 1] = { path = path, content = content }
+      files[path] = content
+      return true
+    end,
+    removeFile = function(path) files[path] = nil; return true end,
+    fileExists = function(path) return files[path] ~= nil end,
+    dataDir = "/data/rate-defer-observer",
+    clock = function() return clock.now end,
+  })
+  client:login("http://127.0.0.1:20128", "deferred-allocation-secret", function(result)
+    outcome = result
+  end, function() return true end, function() return deadline end)
+  assertTrue(allocCb ~= nil, "rate defer allocation pending")
+  allocCb.callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+  assertEqual(#writes, 0, "active deadline during allocation skips writing payload")
+  assertEqual(#runs, 0, "active deadline during allocation suppresses curl")
+  assertEqual(files[allocCb.path], nil, "deferred allocation placeholder released")
+  assertEqual(outcome.outcome, "connection_error", "deferred allocation reports connection state")
+  assertEqual(outcome.rate_limited, true, "deferred allocation preserves rate-limited metadata")
+  assertEqual(outcome.retry_after, 30, "deferred allocation preserves remaining cooldown")
+  assertEqual(outcome.deferred, true, "deferred allocation marks deferred result")
+  assertTrue(not contains(tostring(outcome.reason or ""), "deferred-allocation-secret"),
+    "deferred result never exposes password")
+
+  -- Deadline becomes active after payload write: still recheck immediately
+  -- before curl dispatch and clean the temp payload.
+  local clock2 = { now = 2000 }
+  local files2, writes2, runs2 = {}, 0, 0
+  local deadline2 = nil
+  local outcome2 = nil
+  local client2 = AuthClient.new({
+    run = function() runs2 = runs2 + 1; return true end,
+    writeFile = function(path, content)
+      writes2 = writes2 + 1
+      files2[path] = content
+      deadline2 = 2030
+      return true
+    end,
+    removeFile = function(path) files2[path] = nil; return true end,
+    fileExists = function(path) return files2[path] ~= nil end,
+    dataDir = "/data/rate-dispatch-observer",
+    clock = function() return clock2.now end,
+  })
+  client2:login("http://127.0.0.1:20128", "dispatch-guard-secret", function(result)
+    outcome2 = result
+  end, function() return true end, function() return deadline2 end)
+  assertEqual(writes2, 1, "payload write happened before final dispatch check")
+  assertEqual(runs2, 0, "deadline immediately before dispatch suppresses curl")
+  local remaining2 = 0
+  for _ in pairs(files2) do remaining2 = remaining2 + 1 end
+  assertEqual(remaining2, 0, "suppressed dispatch removes written payload")
+  assertEqual(outcome2.rate_limited, true, "dispatch deferral preserves rate limit metadata")
+  assertEqual(outcome2.retry_after, 30, "dispatch deferral preserves cooldown remaining")
+
+  -- An expired deadline allows the allocation callback to proceed normally.
+  local clock3 = { now = 3000 }
+  local files3, writes3, runs3 = {}, 0, 0
+  local alloc3 = nil
+  local outcome3 = nil
+  local client3 = AuthClient.new({
+    allocateExclusive = function(path, callback)
+      files3[path] = ""
+      alloc3 = { path = path, callback = callback }
+      return true
+    end,
+    run = function(argv, callback)
+      runs3 = runs3 + 1
+      return true
+    end,
+    writeFile = function(path, content)
+      writes3 = writes3 + 1
+      files3[path] = content
+      return true
+    end,
+    removeFile = function(path) files3[path] = nil; return true end,
+    fileExists = function(path) return files3[path] ~= nil end,
+    dataDir = "/data/rate-expired-observer",
+    clock = function() return clock3.now end,
+  })
+  local deadline3 = 3005
+  client3:login("http://127.0.0.1:20128", "expired-rate-secret", function(result)
+    outcome3 = result
+  end, function() return true end, function() return deadline3 end)
+  clock3.now = 3006
+  alloc3.callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+  assertEqual(writes3, 1, "expired deadline still writes payload")
+  assertEqual(runs3, 1, "expired deadline allows curl dispatch")
+  assertEqual(outcome3, nil, "dispatched login waits for curl result")
+end
+
 print("auth client tests passed")

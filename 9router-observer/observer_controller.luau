@@ -245,7 +245,20 @@ function M.new(adapters)
   local supersededScopes = {}
   local guardWriteFailedScopes = {}
   local scopeReplacementToken = {}
+  local saveAttemptTokens = {}
   local replacementTokenSeq = 0
+
+  local function hasSaveAttempt(scope, token)
+    return scope ~= nil and token ~= nil and saveAttemptTokens[scope] == token
+  end
+
+  local function markSaveAttempt(scope, token)
+    if scope ~= nil and token ~= nil then saveAttemptTokens[scope] = token end
+  end
+
+  local function clearSaveAttempt(scope)
+    if scope ~= nil then saveAttemptTokens[scope] = nil end
+  end
   local pendingReplacementLogins = {}
   local guardFallbackEraseTokens = {}
   local pendingEraseCounts = {}
@@ -484,7 +497,7 @@ function M.new(adapters)
     currentPassword = nil,
     currentPasswordManual = false,
     credentialStored = false,
-    saveAttempted = false,
+    saveCleanupPending = false,
     eraseOnReject = false,
     credential_epoch = 0,
     pendingAuthAt = nil,
@@ -1010,12 +1023,16 @@ function M.new(adapters)
       if outcome == "success" and type(result.cookie) == "string" and result.cookie ~= "" then
         self.sessionCookie = result.cookie
         self.eraseOnReject = true
-        rateLimitedUntil[loginScope] = nil
-        rateLimitReason[loginScope] = nil
+        local existingDeadline = rateLimitedUntil[loginScope]
+        if existingDeadline == nil or self:now() >= existingDeadline then
+          rateLimitedUntil[loginScope] = nil
+          rateLimitReason[loginScope] = nil
+        end
         local remember = self.remember_password
         if not remember then
           self.credentialStored = false
-          self.saveAttempted = false
+          self.saveCleanupPending = false
+          clearSaveAttempt(self.base_url)
           self.remembered = false
           if failedEraseScopes[self.base_url] == true or guardWriteFailedScopes[self.base_url] == true then
             self.storage_status = "failed"
@@ -1031,82 +1048,127 @@ function M.new(adapters)
           self.remembered = true
           self.storage_status = "saved"
           self.storage_warning = nil
-          self.saveAttempted = false
-        elseif self.saveAttempted then
-          -- Preserve an outstanding or previously reported save attempt; a
-          -- warning-only failed state is tracked separately by saveAttempted.
-          self.remembered = self.storage_status == "saved"
+          self.saveCleanupPending = false
         else
-          self.saveAttempted = true
-          self.storage_status = "pending"
-          self.remembered = false
           local scope = self.base_url
-          local hadStorageWarning = failedEraseScopes[scope] == true
-            or failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
-          local tokenAtStore = scopeReplacementToken[scope]
-          if tokenAtStore == nil then tokenAtStore = bumpReplacementToken(scope) end
-          if supersededScopes[scope] then
-            self:ensureSupersededGuard(scope, tokenAtStore)
+          local tokenForCredential = scopeReplacementToken[scope]
+          if tokenForCredential == nil then
+            tokenForCredential = bumpReplacementToken(scope)
           end
-          if hadStorageWarning then
-            local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
-            self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true,
-              saveGuard, self.storage_warning)
+          if self.saveCleanupPending and hasSaveAttempt(scope, tokenForCredential) then
+            -- The keyring write already succeeded; retry only guard-marker
+            -- cleanup and stay failed until absence is confirmed.
+            local cleared = self:clearFailedErase(scope, true, true, true)
+            if cleared then
+              self.saveCleanupPending = false
+              clearSaveAttempt(scope)
+              self.credentialStored = true
+              self.remembered = true
+              self.storage_status = "saved"
+              self.storage_warning = nil
+            else
+              local eraseGuard = failedEraseScopes[scope] == true
+              local saveGuard = failedSaveScopes[scope] == true
+                or guardWriteFailedScopes[scope] == true
+              self.credentialStored = false
+              self.remembered = false
+              self.storage_status = "failed"
+              self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+            end
+          elseif hasSaveAttempt(scope, tokenForCredential) then
+            -- Preserve an outstanding or previously failed save for this exact
+            -- credential token; a prior credential's failure is not this one.
+            self.remembered = self.storage_status == "saved"
           else
-            self.storage_warning = nil
-          end
-          self:setState("connected", nil)
-          self:startData()
-          if type(secretStore.store) == "function" then
-            local function onStored(storeResult)
-              if scopeReplacementToken[scope] ~= tokenAtStore then return end
-              local isCurrent = scope == self.base_url
-              local canUpdateUI = isCurrent and self.auth_mode == "password" and self.remember_password == true
-              if type(storeResult) == "table" and storeResult.ok == true then
-                local cleared = self:clearFailedErase(scope, true, true, not canUpdateUI)
-                if canUpdateUI then
-                  self.credentialStored = true
-                  self.saveAttempted = false
-                  self.remembered = true
-                  if cleared then
-                    self.storage_status = "saved"
-                    self.storage_warning = nil
-                  else
+            markSaveAttempt(scope, tokenForCredential)
+            local tokenAtStore = tokenForCredential
+            self.saveCleanupPending = false
+            self.credentialStored = false
+            self.storage_status = "pending"
+            self.remembered = false
+            local hadStorageWarning = failedEraseScopes[scope] == true
+              or failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+            if supersededScopes[scope] then
+              self:ensureSupersededGuard(scope, tokenAtStore)
+            end
+            if hadStorageWarning then
+              local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+              self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true,
+                saveGuard, self.storage_warning)
+            else
+              self.storage_warning = nil
+            end
+            self:setState("connected", nil)
+            self:startData()
+            if type(secretStore.store) == "function" then
+              local function onStored(storeResult)
+                if scopeReplacementToken[scope] ~= tokenAtStore then return end
+                local isCurrent = scope == self.base_url
+                local canUpdateUI = isCurrent and self.auth_mode == "password" and self.remember_password == true
+                if type(storeResult) == "table" and storeResult.ok == true then
+                  local cleared = self:clearFailedErase(scope, true, true, not canUpdateUI)
+                  if canUpdateUI then
+                    if cleared then
+                      self.credentialStored = true
+                      self.saveCleanupPending = false
+                      clearSaveAttempt(scope)
+                      self.remembered = true
+                      self.storage_status = "saved"
+                      self.storage_warning = nil
+                    else
+                      -- Successful write is not a saved state until marker
+                      -- cleanup/removal is confirmed.
+                      self.credentialStored = false
+                      self.saveCleanupPending = true
+                      self.remembered = false
+                      self.storage_status = "failed"
+                      local eraseGuard = failedEraseScopes[scope] == true
+                      local saveGuard = failedSaveScopes[scope] == true
+                        or guardWriteFailedScopes[scope] == true
+                      self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+                    end
+                  end
+                else
+                  failedSaveScopes[scope] = true
+                  supersededScopes[scope] = true
+                  if not writeSupersededMarker(scope) then guardWriteFailedScopes[scope] = true end
+                  if canUpdateUI then
                     local eraseGuard = failedEraseScopes[scope] == true
-                    local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+                    self.credentialStored = false
+                    self.saveCleanupPending = false
+                    self.remembered = false
                     self.storage_status = "failed"
-                    self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+                    self.storage_warning = guardedStorageWarning(eraseGuard, true, self.storage_warning)
                   end
                 end
-              else
-                failedSaveScopes[scope] = true
-                supersededScopes[scope] = true
-                if not writeSupersededMarker(scope) then guardWriteFailedScopes[scope] = true end
-                if canUpdateUI then
-                  local eraseGuard = failedEraseScopes[scope] == true
-                  self.credentialStored = false
-                  self.remembered = false
-                  self.storage_status = "failed"
-                  self.storage_warning = guardedStorageWarning(eraseGuard, true, self.storage_warning)
-                end
+                if canUpdateUI then self:emit() end
               end
-              if canUpdateUI then self:emit() end
-            end
-            enqueueSecretOp("store", scope, password, function(storeResult, accepted, skipped, reason)
-              if skipped then
-                if reason == "invalidated" and scope == self.base_url
-                  and scopeReplacementToken[scope] == tokenAtStore then
-                  self.saveAttempted = false
-                end
-                if scope == self.base_url and self.storage_status == "pending"
-                  and scopeReplacementToken[scope] == tokenAtStore then
-                  if self.remember_password and self.auth_mode == "password" then
-                    self.remembered = false
-                    if reason == "coalesced" then
-                      self.storage_status = "failed"
-                      local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
-                      self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true,
-                        true or saveGuard, self.storage_warning)
+              enqueueSecretOp("store", scope, password, function(storeResult, accepted, skipped, reason)
+                if skipped then
+                  if reason == "invalidated" and scope == self.base_url
+                    and scopeReplacementToken[scope] == tokenAtStore then
+                    clearSaveAttempt(scope)
+                    self.saveCleanupPending = false
+                  end
+                  if scope == self.base_url and self.storage_status == "pending"
+                    and scopeReplacementToken[scope] == tokenAtStore then
+                    if self.remember_password and self.auth_mode == "password" then
+                      self.remembered = false
+                      if reason == "coalesced" then
+                        self.storage_status = "failed"
+                        local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+                        self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true,
+                          true or saveGuard, self.storage_warning)
+                      else
+                        self.storage_status = "not_requested"
+                        self.remembered = false
+                        if failedEraseScopes[scope] == true then
+                          local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+                          self.storage_warning = guardedStorageWarning(true, saveGuard, self.storage_warning)
+                        else
+                          self.storage_warning = nil
+                        end
+                      end
                     else
                       self.storage_status = "not_requested"
                       self.remembered = false
@@ -1117,39 +1179,32 @@ function M.new(adapters)
                         self.storage_warning = nil
                       end
                     end
-                  else
-                    self.storage_status = "not_requested"
-                    self.remembered = false
-                    if failedEraseScopes[scope] == true then
-                      local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
-                      self.storage_warning = guardedStorageWarning(true, saveGuard, self.storage_warning)
-                    else
-                      self.storage_warning = nil
-                    end
+                    self:emit()
                   end
-                  self:emit()
+                  return
                 end
-                return
-              end
-              if accepted == false then storeResult = { ok = false } end
-              onStored(storeResult)
-            end, {
-              token = tokenAtStore,
-              shouldSkip = function()
-                return scopeReplacementToken[scope] ~= tokenAtStore
-              end,
-            })
-          else
-            failedSaveScopes[scope] = true
-            supersededScopes[scope] = true
-            if not writeSupersededMarker(scope) then guardWriteFailedScopes[scope] = true end
-            self.remembered = false
-            self.storage_status = "failed"
-            self.storage_warning = guardedStorageWarning(
-              failedEraseScopes[scope] == true, true, self.storage_warning)
-            self:setState("connected", nil)
+                if accepted == false then storeResult = { ok = false } end
+                onStored(storeResult)
+              end, {
+                token = tokenAtStore,
+                shouldSkip = function()
+                  return scopeReplacementToken[scope] ~= tokenAtStore
+                end,
+              })
+            else
+              failedSaveScopes[scope] = true
+              supersededScopes[scope] = true
+              if not writeSupersededMarker(scope) then guardWriteFailedScopes[scope] = true end
+              self.credentialStored = false
+              self.saveCleanupPending = false
+              self.remembered = false
+              self.storage_status = "failed"
+              self.storage_warning = guardedStorageWarning(
+                failedEraseScopes[scope] == true, true, self.storage_warning)
+              self:setState("connected", nil)
+            end
+            return
           end
-          return
         end
         self:setConnected(nil)
         self:startData()
@@ -1158,7 +1213,8 @@ function M.new(adapters)
         self.currentPassword = nil
         self.currentPasswordManual = false
         self.credentialStored = false
-        self.saveAttempted = false
+        self.saveCleanupPending = false
+        clearSaveAttempt(self.base_url)
         self.credential_epoch = self.credential_epoch + 1
         bumpReplacementToken(self.base_url)
         self.remembered = false
@@ -1212,7 +1268,11 @@ function M.new(adapters)
     local function isCurrentLogin()
       return generation == self.generation and not op.finished
     end
-    local ok, accepted = pcall(login, self.base_url, password, onLoginResult, isCurrentLogin)
+    local function loginRateDeadline()
+      return self:rateLimitDeadline(loginScope)
+    end
+    local ok, accepted = pcall(login, self.base_url, password, onLoginResult, isCurrentLogin,
+      loginRateDeadline)
     if (not ok or accepted == false) and not delivered then
       self:finishAuthOp(op)
       self:settleAuthOpPhysical(op)
@@ -1311,7 +1371,7 @@ function M.new(adapters)
     local previousManual = self.currentPasswordManual
     local previousRemember = self.remember_password
     local previousCredentialStored = self.credentialStored
-    local previousSaveAttempted = self.saveAttempted == true
+    local previousSaveCleanupPending = self.saveCleanupPending == true
     local previousStorageStatus = self.storage_status
     local previousStorageWarning = self.storage_warning
     local previousEraseOnReject = self.eraseOnReject
@@ -1329,7 +1389,7 @@ function M.new(adapters)
     self.currentPassword = nil
     self.currentPasswordManual = false
     self.credentialStored = false
-    self.saveAttempted = false
+    self.saveCleanupPending = false
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
     if preserveRetryDelay then
@@ -1445,10 +1505,12 @@ function M.new(adapters)
       self.currentPassword = previousPassword
       self.currentPasswordManual = previousManual == true
       self.eraseOnReject = previousEraseOnReject == true
-      self.saveAttempted = previousSaveAttempted
+      local sameTokenSaveAttempt = hasSaveAttempt(self.base_url,
+        scopeReplacementToken[self.base_url])
+      self.saveCleanupPending = previousSaveCleanupPending and sameTokenSaveAttempt
       if self.remember_password and previousStorageStatus == "pending" then
         self.credential_epoch = previousEpoch
-        self.saveAttempted = true
+        self.saveCleanupPending = false
         self.storage_status = "pending"
         self.remembered = false
         self.credentialStored = false
@@ -1457,9 +1519,9 @@ function M.new(adapters)
         else
           self.storage_warning = nil
         end
-      elseif self.remember_password and hadFailedSave then
+      elseif self.remember_password and hadFailedSave and sameTokenSaveAttempt then
         failedSaveScopes[self.base_url] = true
-        self.saveAttempted = true
+        self.saveCleanupPending = false
         self.storage_status = "failed"
         self.remembered = false
         self.credentialStored = false
@@ -1467,7 +1529,8 @@ function M.new(adapters)
       elseif self.remember_password and previousCredentialStored and previousStorageStatus == "saved"
         and not scopeGuard then
         self.credentialStored = true
-        self.saveAttempted = false
+        self.saveCleanupPending = false
+        clearSaveAttempt(self.base_url)
         self.remembered = true
         self.storage_status = "saved"
         self.storage_warning = nil
@@ -1489,7 +1552,7 @@ function M.new(adapters)
         self.storage_status = "not_requested"
         self.remembered = false
         self.credentialStored = false
-        self.saveAttempted = false
+        self.saveCleanupPending = false
         self.storage_warning = nil
       end
       self:clearRetry()
@@ -1558,7 +1621,8 @@ function M.new(adapters)
             if type(result.secret) == "string" and result.secret ~= "" then
               self.remembered = true
               self.credentialStored = true
-              self.saveAttempted = false
+              self.saveCleanupPending = false
+              clearSaveAttempt(self.base_url)
               self.eraseOnReject = true
               self.storage_status = "saved"
               self.currentPassword = result.secret
@@ -1665,7 +1729,8 @@ function M.new(adapters)
     self.currentPassword = password
     self.currentPasswordManual = true
     self.credentialStored = false
-    self.saveAttempted = false
+    self.saveCleanupPending = false
+    clearSaveAttempt(self.base_url)
     self.eraseOnReject = true
     self.credential_epoch = self.credential_epoch + 1
     self:clearRetry()
@@ -1892,7 +1957,8 @@ function M.new(adapters)
     self.currentPassword = nil
     self.currentPasswordManual = false
     self.credentialStored = false
-    self.saveAttempted = false
+    self.saveCleanupPending = false
+    clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
     bumpReplacementToken(self.base_url)
@@ -2008,7 +2074,8 @@ function M.new(adapters)
     self.currentPassword = nil
     self.currentPasswordManual = false
     self.credentialStored = false
-    self.saveAttempted = false
+    self.saveCleanupPending = false
+    clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
     self:stopDataSession()
   end

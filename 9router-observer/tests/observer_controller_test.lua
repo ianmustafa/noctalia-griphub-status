@@ -3941,4 +3941,215 @@ do
   }, "save attempt emits")
 end
 
+-- 39. Scope rate-limit recheck across dispatch, overlapping success cooldown,
+-- token-scoped save attempts after reload, and marker cleanup retries.
+do
+  local A = "http://a.example:20128"
+
+  local deadlineGetter = nil
+  local loginCalls = {}
+  local getterH = newHarness({
+    config = config({ remember_password = false }),
+    now = 100,
+    login = function(baseUrl, password, callback, isValid, getDeadline)
+      loginCalls[#loginCalls + 1] = {
+        base_url = baseUrl, password = password, callback = callback, isValid = isValid,
+      }
+      deadlineGetter = getDeadline
+      return true
+    end,
+  })
+  getterH.controller:start()
+  assertTrue(getterH.controller:login("deadline-getter-secret"), "deadline getter login starts")
+  assertTrue(type(deadlineGetter) == "function", "login adapter receives scope deadline getter")
+  assertEqual(deadlineGetter(), nil, "scope deadline getter has no deadline initially")
+  loginCalls[1].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 30,
+  })
+  assertEqual(deadlineGetter(), 130, "scope deadline getter reflects recorded cooldown")
+  getterH.setNow(140)
+  assertTrue(getterH.controller:login("deferred-result-secret"), "deferred result login accepted")
+  assertEqual(#loginCalls, 2, "deferred test login dispatched")
+  loginCalls[2].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 30,
+    deferred = true,
+  })
+  assertEqual(#loginCalls, 2, "deferred result does not launch another login immediately")
+  assertEqual(getterH.controller:getState().status, "connection_error", "deferred result reports rate limit")
+  getterH.setNow(169)
+  getterH.controller:tick()
+  assertEqual(#loginCalls, 2, "deferred result waits until its cooldown deadline")
+  getterH.setNow(170)
+  getterH.controller:tick()
+  assertEqual(#loginCalls, 3, "deferred result retries at cooldown deadline")
+
+  -- Overlapping success must preserve an unexpired cooldown recorded by the
+  -- other concurrent login attempt.
+  local overlap = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 100,
+    loadResult = { ok = true, secret = "overlap-rate-secret" },
+  })
+  overlap.controller:start()
+  assertEqual(#overlap.loginCalls, 1, "overlap initial login dispatched")
+  overlap.settings.refresh_seconds = 30
+  overlap.controller:onConfigChanged()
+  assertEqual(#overlap.loginCalls, 2, "overlap reload dispatches second login")
+  overlap.loginCalls[1].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 120,
+  })
+  overlap.loginCalls[2].callback({
+    outcome = "success",
+    cookie = "auth_token=overlap-rate-cookie",
+  })
+  assertEqual(overlap.controller:getState().status, "connected", "overlapping success connects")
+  overlap.controller:handleSessionRejected("Session expired")
+  assertEqual(#overlap.loginCalls, 2, "renewal respects unexpired overlapping cooldown")
+  assertEqual(overlap.controller:getState().status, "connection_error",
+    "renewal waits in rate-limit state")
+  overlap.setNow(219)
+  overlap.controller:tick()
+  assertEqual(#overlap.loginCalls, 2, "renewal waits before preserved cooldown deadline")
+  overlap.setNow(220)
+  overlap.controller:tick()
+  assertEqual(#overlap.loginCalls, 3, "renewal starts at preserved cooldown deadline")
+
+  -- A scope-wide previous failed save must not mark a new credential as already
+  -- attempted after same-server reload.
+  local tokenFiles = {}
+  local tokenDir = "/data/observer-token-save-attempt-test"
+  local tokenStored = { [A] = "token-old-secret" }
+  local storeCalls = {}
+  local tokenH = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 200,
+    files = tokenFiles,
+    dataDir = tokenDir,
+    writeFile = function(path, content) tokenFiles[path] = content; return true end,
+    readFile = function(path)
+      if tokenFiles[path] == nil then return nil, "not found" end
+      return tokenFiles[path]
+    end,
+    fileExists = function(path) return tokenFiles[path] ~= nil end,
+    removeFile = function(path) tokenFiles[path] = nil; return true end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = tokenStored[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret }
+      if secret == "failed-prior-credential" then
+        callback({ ok = false, error = "raw-prior-save-failure" })
+        return true
+      end
+      tokenStored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+  })
+  tokenH.controller:start()
+  tokenH.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=token-old-cookie" })
+  assertTrue(tokenH.controller:login("failed-prior-credential"), "prior credential login starts")
+  tokenH.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=token-failed-cookie" })
+  assertEqual(#storeCalls, 1, "prior credential save attempt recorded")
+  assertEqual(tokenH.controller:getState().storage_status, "failed", "prior credential save failed")
+  assertTrue(tokenH.controller:login("current-replacement-credential"), "current replacement starts")
+  assertEqual(#tokenH.loginCalls, 3, "current replacement login dispatched")
+  tokenH.settings.refresh_seconds = 30
+  tokenH.controller:onConfigChanged()
+  assertEqual(#tokenH.loginCalls, 4, "reload resumes current replacement login")
+  tokenH.loginCalls[4].callback({
+    outcome = "success",
+    cookie = "auth_token=token-current-cookie",
+  })
+  assertEqual(#storeCalls, 2, "current replacement attempts its own save after reload")
+  assertEqual(storeCalls[2].secret, "current-replacement-credential",
+    "current replacement save uses its own password")
+  local tokenState = tokenH.controller:getState()
+  assertEqual(tokenState.storage_status, "saved", "current replacement save succeeds")
+  assertEqual(tokenState.storage_warning, nil, "current replacement save clears prior warning")
+
+  -- Successful keyring write with failed marker removal must not claim saved on
+  -- renewal; retry cleanup without rewriting the password.
+  local cleanupFiles = {}
+  local cleanupDir = "/data/observer-cleanup-retry-test"
+  local cleanupStored = { [A] = "cleanup-old-secret" }
+  local cleanupStores = {}
+  local failMarkerRemove = true
+  local cleanupH = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 300,
+    files = cleanupFiles,
+    dataDir = cleanupDir,
+    writeFile = function(path, content) cleanupFiles[path] = content; return true end,
+    readFile = function(path)
+      if cleanupFiles[path] == nil then return nil, "not found" end
+      return cleanupFiles[path]
+    end,
+    fileExists = function(path) return cleanupFiles[path] ~= nil end,
+    removeFile = function(path)
+      if failMarkerRemove and path:find(".superseded-", 1, true) then return false end
+      cleanupFiles[path] = nil
+      return true
+    end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = cleanupStored[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      cleanupStores[#cleanupStores + 1] = { scope = scope, secret = secret }
+      cleanupStored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+  })
+  cleanupH.controller:start()
+  cleanupH.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=cleanup-old-cookie" })
+  assertTrue(cleanupH.controller:login("cleanup-replacement-secret"), "cleanup replacement starts")
+  cleanupH.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=cleanup-new-cookie" })
+  assertEqual(#cleanupStores, 1, "cleanup keyring write succeeded once")
+  local afterFailedCleanup = cleanupH.controller:getState()
+  assertEqual(afterFailedCleanup.storage_status, "failed", "failed marker cleanup preserves failed status")
+  assertTrue(contains(afterFailedCleanup.storage_warning or "", "save password"),
+    "failed marker cleanup preserves warning")
+  assertEqual(afterFailedCleanup.remembered, false, "unconfirmed cleanup does not claim remembered")
+  cleanupH.controller:handleSessionRejected("Session expired")
+  assertEqual(#cleanupH.loginCalls, 3, "first renewal login starts")
+  cleanupH.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=cleanup-renew1-cookie" })
+  assertEqual(#cleanupStores, 1, "renewal retries cleanup without rewriting password")
+  local afterFailedRenewal = cleanupH.controller:getState()
+  assertEqual(afterFailedRenewal.storage_status, "failed", "renewal preserves failed cleanup status")
+  assertTrue(contains(afterFailedRenewal.storage_warning or "", "save password"),
+    "renewal preserves cleanup warning")
+  assertEqual(afterFailedRenewal.remembered, false, "renewal does not claim saved before cleanup")
+  failMarkerRemove = false
+  cleanupH.controller:handleSessionRejected("Session expired")
+  assertEqual(#cleanupH.loginCalls, 4, "second renewal login starts")
+  cleanupH.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=cleanup-renew2-cookie" })
+  assertEqual(#cleanupStores, 1, "cleanup retry still does not rewrite password")
+  local afterCleanup = cleanupH.controller:getState()
+  assertEqual(afterCleanup.storage_status, "saved", "confirmed marker removal reports saved")
+  assertEqual(afterCleanup.storage_warning, nil, "confirmed marker removal clears warning")
+  assertEqual(afterCleanup.remembered, true, "confirmed marker removal reports remembered")
+  local remainingCleanupMarkers = 0
+  for path in pairs(cleanupFiles) do
+    if path:find(".superseded-", 1, true) then remainingCleanupMarkers = remainingCleanupMarkers + 1 end
+  end
+  assertEqual(remainingCleanupMarkers, 0, "cleanup retry removes marker")
+  assertSecretsAbsent(cleanupH.emits, {
+    "cleanup-old-secret", "cleanup-replacement-secret",
+    "auth_token=cleanup-old-cookie", "auth_token=cleanup-new-cookie",
+    "auth_token=cleanup-renew1-cookie", "auth_token=cleanup-renew2-cookie",
+  }, "cleanup retry emits")
+end
+
 print("observer controller setup and auth state tests passed")

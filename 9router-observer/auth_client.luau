@@ -313,17 +313,39 @@ function M.new(adapters)
     return removed
   end
 
-  function self:login(baseUrl, password, callback, isValid)
+  function self:login(baseUrl, password, callback, isValid, getRateLimitDeadline)
     local delivered = false
     local function stillValid()
       if type(isValid) ~= "function" then return true end
       local ok, value = pcall(isValid)
       return ok and value == true
     end
+    local function activeRateLimit()
+      if type(getRateLimitDeadline) ~= "function" then return nil end
+      local ok, value = pcall(getRateLimitDeadline)
+      if not ok then return nil end
+      local deadline = tonumber(value)
+      if deadline == nil or deadline ~= deadline or deadline == math.huge then return nil end
+      local current = now()
+      if deadline <= current then return nil end
+      return {
+        deadline = deadline,
+        retry_after = math.max(1, math.ceil(deadline - current)),
+      }
+    end
     local function finish(outcome)
       if delivered then return end
       delivered = true
       if type(callback) == "function" then callback(outcome) end
+    end
+    local function finishDeferred(defer)
+      finish({
+        outcome = "connection_error",
+        reason = "Too many login attempts; try again later",
+        rate_limited = true,
+        retry_after = defer.retry_after,
+        deferred = true,
+      })
     end
     if type(baseUrl) ~= "string" or baseUrl == "" or type(password) ~= "string" then
       finish({ outcome = "connection_error", reason = "Login could not be started" })
@@ -358,6 +380,12 @@ function M.new(adapters)
       if not stillValid() then
         cleanup()
         finish({ outcome = "connection_error", reason = "Login cancelled" })
+        return false
+      end
+      local defer = activeRateLimit()
+      if defer ~= nil then
+        cleanup()
+        finishDeferred(defer)
         return false
       end
       local argv = {
@@ -403,6 +431,12 @@ function M.new(adapters)
       if not stillValid() then
         releasePlaceholder(path, temp)
         finish({ outcome = "connection_error", reason = "Login cancelled" })
+        return
+      end
+      local defer = activeRateLimit()
+      if defer ~= nil then
+        releasePlaceholder(path, temp)
+        finishDeferred(defer)
         return
       end
       temp.expiresAt = now() + LOGIN_TEMP_TTL_SECONDS
