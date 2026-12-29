@@ -1452,4 +1452,307 @@ do
   assertEqual(afterStale.quotas_freshness, "fresh", "newer empty quota snapshot remains fresh")
 end
 
+-- 19. Same-millisecond historical row reordering is not a new completion.
+-- Busy detection tracks newly seen completions rather than only row zero.
+do
+  local ts = "2026-12-28T10:00:00.123Z"
+  local rowA = { model = "model-a", provider = "openai", timestamp = ts, status = "ok",
+    promptTokens = 10, completionTokens = 5 }
+  local rowB = { model = "model-b", provider = "openai", timestamp = ts, status = "ok",
+    promptTokens = 20, completionTokens = 6 }
+  local rowC = { model = "model-c", provider = "openai", timestamp = ts, status = "ok",
+    promptTokens = 30, completionTokens = 7 }
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120, busy_hold_seconds = 12 } })
+  h.decoded["same-ms-prime"] = { activeRequests = {}, recentRequests = { rowA, rowB } }
+  h.decoded["same-ms-reorder"] = { activeRequests = {}, recentRequests = { rowB, rowA } }
+  h.decoded["same-ms-new"] = { activeRequests = {}, recentRequests = { rowC, rowB, rowA } }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function send(key)
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  send("same-ms-prime")
+  assertEqual(h.data:snapshot().busy, false, "same-ms baseline primes without busy")
+  h.setNow(1005)
+  send("same-ms-reorder")
+  local reordered = h.data:snapshot()
+  assertEqual(reordered.busy, false, "same-ms historical reorder does not create busy")
+  assertEqual(reordered.recent_requests[1].model, "model-b", "reordered top row still updates")
+  h.setNow(1010)
+  send("same-ms-new")
+  local newArrival = h.data:snapshot()
+  assertEqual(newArrival.busy, true, "newly seen same-ms completion still creates busy")
+  assertEqual(newArrival.recent_requests[1].model, "model-c", "new completion becomes top row")
+end
+
+-- 20. MiniMax Code nested M Plan windows error row on HTTP 200 preserves
+-- stale rows and retries instead of committing the error row.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120 } })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.decoded["minimax-snapshot"] = { activeRequests = {}, recentRequests = {} }
+  h.streamCalls[1].onLine("data: minimax-snapshot")
+  h.streamCalls[1].onLine("")
+  local function pending(url)
+    local list = findHttp(h, function(request) return request.url == url end)
+    for index = #list, 1, -1 do
+      if not list[index].call.done then return list[index].call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    call.done = true
+    call.callback(response)
+  end
+  for _, period in ipairs(ObserverData.PERIODS) do
+    local stats = pending("http://localhost:20128/api/usage/stats?period=" .. period)
+    assertTrue(stats ~= nil, "initial stats pending for " .. period)
+    respond(stats, { ok = true, status = 200, body = {
+      totalRequests = 1, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    } })
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  local quotaUrl = "http://localhost:20128/api/usage/c1"
+  local connections = {
+    connections = { { id = "c1", provider = "minimax-code", name = "MiniMax", isActive = true } },
+  }
+  respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+  respond(pending(quotaUrl), { ok = true, status = 200, body = {
+    plan = "M Plan Pro",
+    quotas = {
+      Credits = { displayName = "Credits", used = 0, total = 25 },
+      ["M Plan 5h"] = { displayName = "M Plan 5h", used = 20, total = 100 },
+    },
+  } })
+  local baseline = h.data:snapshot()
+  assertEqual(baseline.quotas[1].available, true, "MiniMax baseline available")
+  assertEqual(#baseline.quotas[1].quotas, 2, "MiniMax baseline rows normalized")
+
+  h.setNow(1100)
+  assertTrue(h.data:refreshQuotas(), "MiniMax nested error refresh accepted")
+  respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+  respond(pending(quotaUrl), { ok = true, status = 200, body = {
+    plan = "M Plan Pro",
+    quotas = {
+      Credits = { displayName = "Credits", used = 0, total = 25 },
+      ["M Plan windows"] = { name = "M Plan windows", used = 0, total = 0,
+        message = "M Plan upstream secret detail" },
+    },
+  } })
+  local failed = h.data:snapshot()
+  assertEqual(failed.quotas[1].available, true, "nested M Plan error preserves last-known availability")
+  assertEqual(failed.quotas[1].freshness, "stale", "nested M Plan error marks account stale")
+  assertEqual(failed.quotas[1].stale, true, "nested M Plan error sets stale flag")
+  assertEqual(#failed.quotas[1].quotas, 2, "nested M Plan error preserves prior rows")
+  assertEqual(failed.quotas[1].quotas[2].id, "M Plan 5h", "nested M Plan error does not commit error row")
+  assertEqual(failed.quotas[1].quotas[2].used, 20, "nested M Plan error preserves prior window value")
+  assertEqual(failed.quotas_freshness, "stale", "nested M Plan error makes snapshot stale")
+  assertEqual(failed.quota_fetched_at, 1000, "nested M Plan error keeps last success time")
+  assertTrue(failed.quotas_reason ~= nil, "nested M Plan error records failure reason")
+  assertTrue(not contains(failed.quotas_reason or "", "M Plan upstream secret detail"),
+    "nested provider detail is not exposed")
+  assertEqual(failed.reconnecting, true, "nested M Plan error schedules retry reconnecting state")
+
+  h.setNow(1102)
+  h.streamCalls[1].onLine(": ping")
+  h.streamCalls[1].onLine("")
+  h.data:update()
+  assertTrue(pending(providersUrl) ~= nil, "nested M Plan error retries after backoff")
+  respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+  respond(pending(quotaUrl), { ok = true, status = 200, body = {
+    plan = "M Plan Pro",
+    quotas = { Credits = { displayName = "Credits", used = 0, total = 30 } },
+  } })
+  local recovered = h.data:snapshot()
+  assertEqual(recovered.quotas[1].freshness, "fresh", "nested M Plan retry restores freshness")
+  assertEqual(recovered.quotas_freshness, "fresh", "nested M Plan retry restores snapshot")
+  assertEqual(recovered.quotas[1].quotas[1].total, 30, "nested M Plan retry updates rows")
+  assertEqual(recovered.reconnecting, false, "nested M Plan retry clears reconnecting")
+end
+
+-- 21. Quota watchdog finalizes completed account partials, marks unresolved
+-- stale/unavailable, ignores late callbacks, and preserves retry backoff.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local providersUrl = "http://localhost:20128/api/providers"
+  local function quotaUrl(id) return "http://localhost:20128/api/usage/" .. id end
+  local function pending(url)
+    local list = findHttp(h, function(request) return request.url == url end)
+    for index = #list, 1, -1 do
+      if not list[index].call.done then return list[index].call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    call.done = true
+    call.callback(response)
+  end
+  local connections = {
+    connections = {
+      { id = "c1", provider = "openai", name = "C1", isActive = true },
+      { id = "c2", provider = "openai", name = "C2", isActive = true },
+      { id = "c3", provider = "openai", name = "C3", isActive = true },
+    },
+  }
+  local function quotaBody(used)
+    return {
+      plan = "Pro",
+      quotas = { codex = { displayName = "Codex", used = used, total = 100 } },
+    }
+  end
+  respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+  respond(pending(quotaUrl("c1")), { ok = true, status = 200, body = quotaBody(10) })
+  respond(pending(quotaUrl("c2")), { ok = true, status = 200, body = quotaBody(20) })
+  respond(pending(quotaUrl("c3")), { ok = true, status = 200, body = quotaBody(30) })
+  local baseline = h.data:snapshot()
+  assertEqual(baseline.quota_fetched_at, 1000, "watchdog baseline success recorded")
+
+  h.setNow(1100)
+  assertTrue(h.data:refreshQuotas(), "watchdog refresh accepted")
+  respond(pending(providersUrl), { ok = true, status = 200, body = connections })
+  respond(pending(quotaUrl("c1")), { ok = true, status = 200, body = quotaBody(11) })
+  local lostC2 = pending(quotaUrl("c2"))
+  assertTrue(lostC2 ~= nil, "c2 request pending before watchdog")
+  h.setNow(1140)
+  h.data:update()
+  local finalized = h.data:snapshot()
+  assertEqual(#finalized.quotas, 3, "watchdog finalizes all quota accounts")
+  assertEqual(finalized.quotas[1].available, true, "watchdog keeps completed success")
+  assertEqual(finalized.quotas[1].freshness, "fresh", "watchdog keeps completed success fresh")
+  assertEqual(finalized.quotas[1].quotas[1].used, 11, "watchdog keeps completed success value")
+  assertEqual(finalized.quotas[2].available, true, "watchdog preserves unresolved previous data")
+  assertEqual(finalized.quotas[2].freshness, "stale", "watchdog marks unresolved prior row stale")
+  assertEqual(finalized.quotas[2].quotas[1].used, 20, "watchdog preserves unresolved prior value")
+  assertEqual(finalized.quotas[3].freshness, "stale", "watchdog marks all unresolved stale")
+  assertEqual(finalized.quotas_freshness, "stale", "watchdog partial snapshot is stale")
+  assertEqual(finalized.quota_fetched_at, 1000, "watchdog partial snapshot keeps prior success time")
+  assertTrue(finalized.quotas_reason ~= nil, "watchdog records timeout reason")
+  assertEqual(finalized.reconnecting, true, "watchdog enters reconnect backoff")
+
+  lostC2.callback({ ok = true, status = 200, body = quotaBody(99) })
+  local afterLate = h.data:snapshot()
+  assertEqual(afterLate.quotas[2].quotas[1].used, 20, "late callback after watchdog is ignored")
+  assertEqual(afterLate.quotas[2].freshness, "stale", "late callback does not overwrite stale state")
+
+  h.setNow(1142)
+  h.data:update()
+  assertTrue(pending(providersUrl) ~= nil, "watchdog partial failure retries after backoff")
+end
+
+-- 22. Queued usage work keeps FIFO order ahead of quota replenishment.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 2 } })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  -- Leave the initial usage/provider pair physically stuck; refresh starts a
+  -- newer generation while those two physical slots stay occupied.
+  h.data:refresh()
+  local providersUrl = "http://localhost:20128/api/providers"
+  local statsTodayUrl = "http://localhost:20128/api/usage/stats?period=today"
+  local function latestPending(url)
+    for index = #h.httpCalls, 1, -1 do
+      local call = h.httpCalls[index]
+      if call.request.url == url and not call.done then return call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    call.done = true
+    call.callback(response)
+  end
+  -- Complete the current five-period usage cycle so usageCycleActive becomes
+  -- false while retaining its queued-work opportunity.
+  for _, period in ipairs(ObserverData.PERIODS) do
+    local call = latestPending("http://localhost:20128/api/usage/stats?period=" .. period)
+    assertTrue(call ~= nil, "current usage period " .. period .. " pending")
+    respond(call, { ok = true, status = 200, body = {
+      totalRequests = 1, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    } })
+  end
+  local connections = {}
+  for index = 1, 5 do
+    connections[index] = {
+      id = "p" .. tostring(index), provider = "openai",
+      name = "P" .. tostring(index), isActive = true,
+    }
+  end
+  respond(latestPending(providersUrl), { ok = true, status = 200, body = { connections = connections } })
+  -- Two old stuck slots + four parallel quota accounts fill the physical cap;
+  -- quota p5 remains unlaunched.
+  local p1Url = "http://localhost:20128/api/usage/p1"
+  local p1 = latestPending(p1Url)
+  assertTrue(p1 ~= nil, "p1 active in first quota wave")
+  h.setNow(1013)
+  local callsBeforeUpdate = #h.httpCalls
+  h.data:update()
+  assertEqual(#h.httpCalls, callsBeforeUpdate, "usage request is queued while physical cap is full")
+  local callsBefore = #h.httpCalls
+  respond(p1, { ok = true, status = 200, body = {
+    plan = "Pro", quotas = { codex = { displayName = "Codex", used = 5, total = 100 } },
+  } })
+  local usageDispatched, p5Dispatched = false, false
+  for index = callsBefore + 1, #h.httpCalls do
+    local url = h.httpCalls[index].request.url
+    if url == statsTodayUrl then usageDispatched = true end
+    if url == "http://localhost:20128/api/usage/p5" then p5Dispatched = true end
+  end
+  assertTrue(usageDispatched, "queued usage dispatches before replenished quota")
+  assertTrue(not p5Dispatched, "replenished quota waits behind queued usage")
+end
+
+-- 23. A transport failure cancels quota requests that are queued but not yet
+-- started, so their callbacks cannot dispatch later.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.data:refresh()
+  local providersUrl = "http://localhost:20128/api/providers"
+  local function latestPending(url)
+    for index = #h.httpCalls, 1, -1 do
+      local call = h.httpCalls[index]
+      if call.request.url == url and not call.done then return call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    call.done = true
+    call.callback(response)
+  end
+  local connections = {}
+  for index = 1, 4 do
+    connections[index] = {
+      id = "p" .. tostring(index), provider = "openai",
+      name = "P" .. tostring(index), isActive = true,
+    }
+  end
+  respond(latestPending(providersUrl), { ok = true, status = 200, body = { connections = connections } })
+  local function quotaUrl(id) return "http://localhost:20128/api/usage/" .. id end
+  local p1 = latestPending(quotaUrl("p1"))
+  local p2 = latestPending(quotaUrl("p2"))
+  local p3 = latestPending(quotaUrl("p3"))
+  assertTrue(p1 ~= nil and p2 ~= nil and p3 ~= nil, "three quota requests start before cap")
+  assertEqual(latestPending(quotaUrl("p4")), nil, "p4 quota request is queued")
+  respond(p1, { ok = false, status = 0, body = "" })
+  respond(p2, { ok = true, status = 200, body = {
+    plan = "Pro", quotas = { codex = { displayName = "Codex", used = 1, total = 100 } },
+  } })
+  assertEqual(latestPending(quotaUrl("p4")), nil, "transport failure aborts queued p4 dispatch")
+  respond(p3, { ok = true, status = 200, body = {
+    plan = "Pro", quotas = { codex = { displayName = "Codex", used = 2, total = 100 } },
+  } })
+  local state = h.data:snapshot()
+  assertEqual(state.quotas_freshness, "stale", "transport failure completes partial stale snapshot")
+  assertEqual(#state.quotas, 4, "transport failure retains all accounts")
+  assertEqual(state.quotas[1].available, false, "failed transport account unavailable")
+  assertEqual(state.quotas[2].available, true, "active success retained")
+  assertEqual(state.quotas[3].available, true, "second active success retained")
+  assertEqual(state.quotas[4].available, false, "aborted queued account unavailable")
+  assertEqual(latestPending(quotaUrl("p4")), nil, "aborted queued p4 never dispatches after slot frees")
+end
+
 print("observer data tests passed")

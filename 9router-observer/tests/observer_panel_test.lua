@@ -815,4 +815,22 @@ assertTrue(partialNoTimestampText:find("Usage is stale: Invalid usage response",
 assertTrue(partialNoTimestampText:find("last updated " .. wrongActivityClock, 1, true) == nil,
   "usage stale detail never borrows activity last_fetch_at")
 
+resetOutputs()
+local modelsFallbackState = {}
+for key, value in pairs(partialFirstUsageState) do modelsFallbackState[key] = value end
+local todayTime = os.time() - 7200
+local modelsPeriodTime = os.time() - 1800
+modelsFallbackState.period_updated_at = { today = todayTime, ["7d"] = modelsPeriodTime }
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(modelsFallbackState)
+if findButton(rendered, "Models") then click(findButton(rendered, "Models")) end
+click(findButton(rendered, "7d"))
+local modelsFallbackText = allText(rendered)
+local expectedModelsClock = os.date("%H:%M:%S", modelsPeriodTime)
+local wrongOverviewClock = os.date("%H:%M:%S", todayTime)
+assertTrue(modelsFallbackText:find("last updated " .. expectedModelsClock, 1, true) ~= nil,
+  "usage stale banner fallback uses visible Models tab selected period")
+assertTrue(modelsFallbackText:find("last updated " .. wrongOverviewClock, 1, true) == nil,
+  "usage stale banner fallback does not use hidden overview period")
+
 print("observer panel tests passed")

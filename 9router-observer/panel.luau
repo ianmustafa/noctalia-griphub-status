@@ -158,7 +158,8 @@ local function renderFreshnessBanner()
   if usageState == "stale" then
     local usageUpdatedAt = status.usage_updated_at
     if usageUpdatedAt == nil and type(status.period_updated_at) == "table" then
-      usageUpdatedAt = status.period_updated_at[selected_overview_period]
+      local visiblePeriod = selected_tab == "models" and selected_models_period or selected_overview_period
+      usageUpdatedAt = status.period_updated_at[visiblePeriod]
     end
     children[#children + 1] = ui.label({
       text = withLastUpdated(

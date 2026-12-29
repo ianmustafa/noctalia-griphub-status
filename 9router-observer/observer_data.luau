@@ -470,6 +470,32 @@ local function normalizeProviderQuotas(provider, rawQuotas)
   return list
 end
 
+local function recentRowSignature(item)
+  if type(item) ~= "table" then return nil end
+  return table.concat({
+    tostring(item.timestamp or ""),
+    tostring(item.model or ""),
+    tostring(item.provider or ""),
+    tostring(item.status or ""),
+    tostring(item.prompt_tokens or ""),
+    tostring(item.completion_tokens or ""),
+    tostring(item.cached_tokens or ""),
+    tostring(item.cost or ""),
+  }, "|")
+end
+
+local function buildRecentCounts(items)
+  local counts = {}
+  if type(items) ~= "table" then return counts end
+  for index = 1, #items do
+    local signature = recentRowSignature(items[index])
+    if signature ~= nil then
+      counts[signature] = (counts[signature] or 0) + 1
+    end
+  end
+  return counts
+end
+
 function M.new(adapters)
   adapters = adapters or {}
   local host = adapters.host or {}
@@ -502,6 +528,7 @@ function M.new(adapters)
   local quotaCycleActive = false
   local quotaRequestStartedAt = nil
   local quotaCycleHandles = {}
+  local quotaCycleTimeout = nil
   local quotaRetryDelay = 0
   local activeHttpCount = 0
   local activeHttpItems = {}
@@ -510,7 +537,7 @@ function M.new(adapters)
   local quotaActiveHandle = nil
   local lastArrivalAt = nil
   local seenPrimed = false
-  local lastSeenKey = ""
+  local seenRecentCounts = {}
   local streamAwaitingSnapshot = false
   local streamSnapshotSince = nil
   local streamSnapshotSeq = 0
@@ -689,11 +716,8 @@ function M.new(adapters)
       settleLogicalItem(item)
     end
     item.handle = handle
-    if activeHttpCount >= MAX_CONCURRENT_HTTP_REQUESTS then
-      httpQueue[#httpQueue + 1] = item
-    else
-      dispatchHttpItem(item)
-    end
+    httpQueue[#httpQueue + 1] = item
+    pumpHttpQueue()
     return handle
   end
 
@@ -727,6 +751,7 @@ function M.new(adapters)
     end
     usageActiveHandle = nil
     quotaActiveHandle = nil
+    quotaCycleTimeout = nil
     clearQuotaHandles()
   end
 
@@ -761,7 +786,7 @@ function M.new(adapters)
   local function markActivityStale(reason)
     activityEpoch = activityEpoch + 1
     seenPrimed = false
-    lastSeenKey = ""
+    seenRecentCounts = {}
     state.active_requests = {}
     state.active_providers = {}
     lastArrivalAt = nil
@@ -978,6 +1003,7 @@ function M.new(adapters)
       usageRequestStartedAt = nil
       quotaCycleActive = false
       quotaRequestStartedAt = nil
+      quotaCycleTimeout = nil
       invalidateHttpWork()
       changed()
     end
@@ -1009,19 +1035,24 @@ function M.new(adapters)
         if top.model ~= "" then state.last_model = top.model end
         if top.provider ~= "" then state.last_provider = top.provider end
         if top.timestamp ~= "" then state.last_timestamp = top.timestamp end
-        local topKey = tostring(top.timestamp or "") .. "|" .. tostring(top.model or "")
-        if fromStream and validActive then
-          if topKey ~= "" and topKey ~= lastSeenKey then
-            lastSeenKey = topKey
-            if seenPrimed then lastArrivalAt = now() end
+      end
+      if fromStream and validActive then
+        local incomingCounts = buildRecentCounts(state.recent_requests)
+        if not seenPrimed then
+          seenPrimed = true
+          seenRecentCounts = incomingCounts
+          lastArrivalAt = nil
+        else
+          local hasNewCompletion = false
+          for signature, count in pairs(incomingCounts) do
+            if count > (seenRecentCounts[signature] or 0) then
+              hasNewCompletion = true
+              break
+            end
           end
-          if not seenPrimed then
-            seenPrimed = true
-            lastArrivalAt = nil
-          end
+          seenRecentCounts = incomingCounts
+          if hasNewCompletion then lastArrivalAt = now() end
         end
-      elseif fromStream and validActive and not seenPrimed then
-        seenPrimed = true
       end
     end
     if fromStream and not validActive and lastArrivalAt ~= nil then
@@ -1075,6 +1106,25 @@ function M.new(adapters)
       and isKnownUnsupportedQuotaMessage(quotaData.message, provider)
   end
 
+  local function hasNestedQuotaError(quotaData, provider)
+    local normalizedProvider = tostring(provider or ""):lower()
+    if normalizedProvider ~= "minimax-code" and normalizedProvider ~= "minimax-code-global" then
+      return false
+    end
+    if type(quotaData) ~= "table" or type(quotaData.quotas) ~= "table" then return false end
+    for key, row in pairs(quotaData.quotas) do
+      if type(row) == "table" then
+        local keyName = tostring(key or ""):lower()
+        local rowName = type(row.name) == "string" and row.name:lower() or ""
+        if keyName == "m plan windows" or rowName == "m plan windows" then
+          local message = row.message
+          if type(message) == "string" and trim(message) ~= "" then return true end
+        end
+      end
+    end
+    return false
+  end
+
   local function fetchQuotas(gen)
     quotaGeneration = quotaGeneration + 1
     local qgen = quotaGeneration
@@ -1082,6 +1132,7 @@ function M.new(adapters)
     quotaFollowUpPending = false
     quotaActiveHandle = nil
     clearQuotaHandles()
+    quotaCycleTimeout = nil
     if type(http) ~= "function" then
       quotaCycleActive = false
       scheduleQuotasFailure("Unable to start quota request", now())
@@ -1095,14 +1146,31 @@ function M.new(adapters)
     }
     local finished = false
     local providerHandle = nil
+    local function providerTimeout()
+      if finished then return end
+      finished = true
+      quotaCycleActive = false
+      if quotaCycleTimeout == providerTimeout then quotaCycleTimeout = nil end
+      quotaActiveHandle = nil
+      scheduleQuotasFailure("Timed out waiting for quota data", now())
+      changed()
+    end
+    quotaCycleTimeout = providerTimeout
+    local function clearProviderTimeout()
+      if quotaCycleTimeout == providerTimeout then quotaCycleTimeout = nil end
+    end
     local function complete(response)
       if finished then return end
       finished = true
       releaseQuotaHandle(providerHandle)
       quotaActiveHandle = nil
-      if gen ~= generation or qgen ~= quotaGeneration then return end
+      if gen ~= generation or qgen ~= quotaGeneration then
+        clearProviderTimeout()
+        return
+      end
       local code = responseCode(response)
       if code == 401 or code == 403 then
+        clearProviderTimeout()
         quotaCycleActive = false
         notifyUnauthorized(gen, "Session expired")
         return
@@ -1110,6 +1178,7 @@ function M.new(adapters)
       local status = responseStatus(response)
       local decoded = status ~= nil and decodeBody(response) or nil
       if status == nil or type(decoded) ~= "table" or type(decoded.connections) ~= "table" then
+        clearProviderTimeout()
         quotaCycleActive = false
         local reason = status == nil and quotaRequestFailureReason(response)
           or "Invalid quota response"
@@ -1139,6 +1208,7 @@ function M.new(adapters)
 
       local current = now()
       if #work == 0 then
+        clearProviderTimeout()
         quotaCycleActive = false
         state.quotas = {}
         state.quotas_available = true
@@ -1156,12 +1226,15 @@ function M.new(adapters)
       end
 
       local results = {}
+      local resolvedItems = {}
+      local launched = {}
       local nextIndex = 0
       local inFlight = 0
       local aborted = false
       local cycleDone = false
       local failedCount = 0
       local failureReason = nil
+      local timedOut = false
 
       local function baseEntry(item)
         local connection = item.connection
@@ -1197,9 +1270,17 @@ function M.new(adapters)
         if failureReason == nil and reason ~= nil then failureReason = reason end
       end
 
+      local function failItem(item, reason)
+        if resolvedItems[item] then return end
+        resolvedItems[item] = true
+        pushFailedEntry(item, reason)
+      end
+
+      local timeoutAccountCycle
       local function finishQuotasCycle()
         if gen ~= generation or qgen ~= quotaGeneration or cycleDone then return end
         cycleDone = true
+        if quotaCycleTimeout == timeoutAccountCycle then quotaCycleTimeout = nil end
         table.sort(results, function(left, right)
           if left.prov_order ~= right.prov_order then return left.prov_order < right.prov_order end
           return left.order < right.order
@@ -1209,7 +1290,7 @@ function M.new(adapters)
         state.quotas_available = true
         quotaCycleActive = false
         clearQuotaHandles()
-        if failedCount > 0 then
+        if failedCount > 0 or timedOut then
           local anyData = false
           for _, entry in ipairs(results) do
             if entry.available == true then anyData = true break end
@@ -1227,12 +1308,38 @@ function M.new(adapters)
         changed()
       end
 
+      timeoutAccountCycle = function(reason)
+        if gen ~= generation or qgen ~= quotaGeneration or cycleDone then
+          if quotaCycleTimeout == timeoutAccountCycle then quotaCycleTimeout = nil end
+          return
+        end
+        timedOut = true
+        if failureReason == nil then failureReason = reason end
+        for index = 1, #work do
+          local item = work[index]
+          if not resolvedItems[item] then
+            resolvedItems[item] = true
+            pushFailedEntry(item, reason)
+          end
+        end
+        finishQuotasCycle()
+      end
+      quotaCycleTimeout = timeoutAccountCycle
+
       local function abortRemaining(reason)
         if aborted then return end
         aborted = true
         while nextIndex < #work do
           nextIndex = nextIndex + 1
-          pushFailedEntry(work[nextIndex], reason)
+          failItem(work[nextIndex], reason)
+        end
+        for _, record in ipairs(launched) do
+          if not record.delivered and not record.started and record.handle ~= nil then
+            record.delivered = true
+            record.handle.abandon()
+            failItem(record.item, reason)
+            inFlight = inFlight - 1
+          end
         end
       end
 
@@ -1241,14 +1348,13 @@ function M.new(adapters)
         if inFlight == 0 and (aborted or nextIndex >= #work) then
           while nextIndex < #work do
             nextIndex = nextIndex + 1
-            pushFailedEntry(work[nextIndex], failureReason)
+            failItem(work[nextIndex], failureReason)
           end
           finishQuotasCycle()
         end
       end
 
       local launchMore
-
       local function launchAccount(item)
         local id = tostring(item.connection.id)
         local quotaRequest = {
@@ -1256,17 +1362,25 @@ function M.new(adapters)
           method = "GET",
           headers = headers("application/json"),
         }
-        local delivered = false
-        local requestHandle = nil
+        local record = {
+          item = item,
+          handle = nil,
+          started = false,
+          delivered = false,
+        }
+        launched[#launched + 1] = record
         local function quotaComplete(quotaResponse)
-          if delivered then return end
-          delivered = true
-          releaseQuotaHandle(requestHandle)
+          if record.delivered then return end
+          record.delivered = true
+          releaseQuotaHandle(record.handle)
           if gen ~= generation or qgen ~= quotaGeneration or cycleDone then return end
           inFlight = inFlight - 1
           local responseStatusValue = responseStatus(quotaResponse)
           local quotaData = responseStatusValue ~= nil and decodeBody(quotaResponse) or nil
           local succeeded = type(quotaData) == "table" and type(quotaData.quotas) == "table"
+          if succeeded and hasNestedQuotaError(quotaData, item.provider) then
+            succeeded = false
+          end
           if succeeded then
             local entry = baseEntry(item)
             entry.plan = tostring(quotaData.plan or "")
@@ -1275,15 +1389,17 @@ function M.new(adapters)
             entry.stale = false
             entry.quotas = normalizeProviderQuotas(item.provider, quotaData.quotas)
             entry.updated_at = now()
+            resolvedItems[item] = true
             results[#results + 1] = entry
           elseif responseStatusValue ~= nil and isUnsupportedQuotaResponse(quotaData, item.provider) then
             -- Known 9Router 0.6.5 unsupported responses stay local and
             -- unavailable without staling or retrying the whole snapshot.
+            resolvedItems[item] = true
             results[#results + 1] = baseEntry(item)
           else
             local reason = responseStatusValue == nil and quotaRequestFailureReason(quotaResponse)
               or "Invalid quota response"
-            pushFailedEntry(item, reason)
+            failItem(item, reason)
             local transportFailure = responseCode(quotaResponse) == nil
               or (type(quotaResponse) == "table" and quotaResponse.ok == false)
             if transportFailure then abortRemaining(reason) end
@@ -1297,12 +1413,11 @@ function M.new(adapters)
             return gen == generation and qgen == quotaGeneration and not cycleDone
           end,
           function(startedAt, startedHandle)
-            requestHandle = startedHandle
+            record.started = true
+            record.handle = startedHandle
             trackQuotaHandle(startedHandle, startedAt)
           end)
-        if requestHandle == nil and handle ~= nil and type(quotaCycleHandles[handle]) == "number" then
-          requestHandle = handle
-        end
+        if record.handle == nil then record.handle = handle end
       end
 
       launchMore = function()
@@ -1619,7 +1734,7 @@ function M.new(adapters)
     session = { base_url = base_url, headers = headersProvider }
     lastArrivalAt = nil
     seenPrimed = false
-    lastSeenKey = ""
+    seenRecentCounts = {}
     streamReconnecting = false
     streamOutageRefreshRequested = false
     usageFollowUpPending = false
@@ -1633,6 +1748,7 @@ function M.new(adapters)
     usageRequestStartedAt = nil
     quotaCycleActive = false
     quotaRequestStartedAt = nil
+    quotaCycleTimeout = nil
     refreshReconnecting()
     local current = now()
     nextUsageAt = current + pollSeconds()
@@ -1657,6 +1773,7 @@ function M.new(adapters)
     usageRequestStartedAt = nil
     quotaCycleActive = false
     quotaRequestStartedAt = nil
+    quotaCycleTimeout = nil
     session = nil
     nextUsageAt = nil
     nextQuotaAt = nil
@@ -1681,11 +1798,12 @@ function M.new(adapters)
     usageRequestStartedAt = nil
     quotaCycleActive = false
     quotaRequestStartedAt = nil
+    quotaCycleTimeout = nil
     session = nil
     state = freshState()
     lastArrivalAt = nil
     seenPrimed = false
-    lastSeenKey = ""
+    seenRecentCounts = {}
     nextUsageAt = nil
     nextQuotaAt = nil
     nextStreamAt = 0
@@ -1710,6 +1828,7 @@ function M.new(adapters)
     usageRequestStartedAt = nil
     quotaCycleActive = false
     quotaRequestStartedAt = nil
+    quotaCycleTimeout = nil
     markActivityStale("Refreshing activity")
     local current = now()
     nextUsageAt = current + pollSeconds()
@@ -1727,6 +1846,7 @@ function M.new(adapters)
     if session == nil then return false end
     quotaCycleActive = false
     quotaRequestStartedAt = nil
+    quotaCycleTimeout = nil
     quotasRetrying = false
     quotaRetryDelay = 0
     nextQuotaAt = nil
@@ -1805,14 +1925,19 @@ function M.new(adapters)
     end
     if quotaCycleActive and quotaRequestStartedAt ~= nil
       and current - quotaRequestStartedAt > REQUEST_TIMEOUT_SECONDS then
-      quotaGeneration = quotaGeneration + 1
-      quotaCycleActive = false
+      local finalize = quotaCycleTimeout
       local handles = quotaCycleHandles
+      if type(finalize) == "function" then
+        finalize("Timed out waiting for quota data")
+      else
+        quotaGeneration = quotaGeneration + 1
+        quotaCycleActive = false
+        scheduleQuotasFailure("Timed out waiting for quota data", current)
+        changed()
+      end
       clearQuotaHandles()
       quotaActiveHandle = nil
       for handle in pairs(handles) do handle.abandon() end
-      scheduleQuotasFailure("Timed out waiting for quota data", current)
-      changed()
     end
     if not streamActive and nextStreamAt > 0 and current >= nextStreamAt then
       nextStreamAt = 0
