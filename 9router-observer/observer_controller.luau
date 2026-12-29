@@ -1102,6 +1102,23 @@ function M.new(adapters)
       self.pendingAuthAt = nil
       local outcome = type(result) == "table" and result.outcome or "connection_error"
       local function restoreCommittedIdentity()
+        -- Durable guards always win over cached saved identity: never restore
+        -- remembered/saved UI state for a guarded scope.
+        if tombstoneState(loginScope) ~= "absent" then
+          failedEraseScopes[loginScope] = true
+        end
+        if supersededState(loginScope) ~= "absent" then
+          supersededScopes[loginScope] = true
+        end
+        local eraseGuard = failedEraseScopes[loginScope] == true
+        local saveGuard = failedSaveScopes[loginScope] == true
+          or guardWriteFailedScopes[loginScope] == true
+          or supersededScopes[loginScope] == true
+        if eraseGuard or saveGuard then
+          self.credentialStored = false
+          self.remembered = false
+          return false, eraseGuard, saveGuard
+        end
         local activeToken = scopeActiveToken[loginScope]
         if activeToken ~= nil and scopeStoredTokens[loginScope] == activeToken then
           self.credentialStored = true
@@ -1110,7 +1127,9 @@ function M.new(adapters)
           self.storage_warning = nil
           self.saveCleanupPending = false
           self.eraseOnReject = true
+          return true, false, false
         end
+        return false, false, false
       end
       if outcome == "success" and type(result.cookie) == "string" and result.cookie ~= "" then
         local forwardedTrial = self.forwardTrial
@@ -1392,12 +1411,10 @@ function M.new(adapters)
         if type(forwardedTrial) == "table"
           and forwardedTrial.scope == loginScope
           and forwardedTrial.password == password then
-          restoreCommittedIdentity()
-          local eraseGuard = failedEraseScopes[self.base_url] == true
-          local saveGuard = failedSaveScopes[self.base_url] == true
-            or guardWriteFailedScopes[self.base_url] == true
-            or supersededScopes[self.base_url] == true
-          if eraseGuard or saveGuard then
+          local restored, eraseGuard, saveGuard = restoreCommittedIdentity()
+          if not restored and (eraseGuard or saveGuard) then
+            self.credentialStored = false
+            self.remembered = false
             self.storage_status = "failed"
             self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
           end
@@ -1439,12 +1456,10 @@ function M.new(adapters)
             failedSaveScopes[self.base_url] == true or guardWriteFailedScopes[self.base_url] == true, nil)
         end
         if forwardedRejected then
-          restoreCommittedIdentity()
-          local eraseGuard = failedEraseScopes[self.base_url] == true
-          local saveGuard = failedSaveScopes[self.base_url] == true
-            or guardWriteFailedScopes[self.base_url] == true
-            or supersededScopes[self.base_url] == true
-          if eraseGuard or saveGuard then
+          local restored, eraseGuard, saveGuard = restoreCommittedIdentity()
+          if not restored and (eraseGuard or saveGuard) then
+            self.credentialStored = false
+            self.remembered = false
             self.storage_status = "failed"
             self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
           end
