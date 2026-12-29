@@ -454,6 +454,7 @@ do
   assertTrue(#h.emits > emittedBefore, "partial recentRequests frame publishes a state update")
   local published = h.emits[#h.emits]
   assertEqual(#published.active_requests, 0, "published state clears stale active requests")
+  assertEqual(published.busy, false, "published partial frame does not trigger busy hold")
   assertEqual(published.last_model, "partial-model", "published state carries recent-only update")
   assertEqual(#published.recent_requests, 1, "published state carries recent request list")
 end

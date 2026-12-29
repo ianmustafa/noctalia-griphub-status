@@ -510,6 +510,48 @@ do
   assertEqual(state.activity_freshness, "fresh", "empty active list marks activity fresh")
 end
 
+-- 1f. Snapshot array validation is bounded to the retained prefix, accepts
+-- normal 9Router shapes larger than the UI caps, and truncates to those caps.
+do
+  local h = newHarness({ now = 1600, config = { refresh_seconds = 120 } })
+  local active = {}
+  for index = 1, 12 do
+    active[index] = { model = "active-" .. tostring(index), provider = "openai", count = 1 }
+  end
+  local recent = {}
+  for index = 1, 20 do
+    recent[index] = {
+      model = "recent-" .. tostring(index), provider = "openai",
+      timestamp = string.format("2026-12-28T12:%02d:00Z", index),
+    }
+  end
+  h.decoded["normal-large"] = { activeRequests = active, recentRequests = recent }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  sendStreamFrame(h.streamCalls[1], "normal-large")
+  local state = h.data:snapshot()
+  assertEqual(state.activity_reconnecting, false, "normal larger snapshot confirms live activity")
+  assertEqual(state.activity_freshness, "fresh", "normal larger snapshot is fresh")
+  assertEqual(#state.active_requests, 10, "active requests truncate to MAX_ACTIVE")
+  assertEqual(#state.recent_requests, 15, "recent requests truncate to MAX_RECENT")
+  assertEqual(state.active_requests[1].model, "active-1", "first active request retained")
+end
+
+do
+  local h = newHarness({ now = 1700, config = { refresh_seconds = 120 } })
+  local oversized = {}
+  for index = 1, 10 do
+    oversized[index] = { model = "active-" .. tostring(index), provider = "openai", count = 1 }
+  end
+  for index = 11, 1000 do oversized[index] = "ignored-tail" end
+  h.decoded["oversized-active"] = { activeRequests = oversized, recentRequests = {} }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  sendStreamFrame(h.streamCalls[1], "oversized-active")
+  local state = h.data:snapshot()
+  assertEqual(state.activity_reconnecting, false, "oversized array validates only retained prefix")
+  assertEqual(#state.active_requests, 10, "oversized array truncates without full validation scan")
+  assertEqual(state.active_requests[1].model, "active-1", "oversized array keeps retained prefix")
+end
+
 -- 2. Usage freshness is independent, missing callbacks are replaced after the
 -- request watchdog, retries are paced, and superseded responses cannot apply.
 do

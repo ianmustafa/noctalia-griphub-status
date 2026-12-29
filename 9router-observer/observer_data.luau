@@ -270,22 +270,19 @@ local function normRecent(items)
 end
 
 -- Noctalia's json.decode builds JSON arrays and objects as plain Lua tables.
--- Non-empty arrays have contiguous integer keys 1..n and table entries; JSON
--- objects have string keys. Empty [] and {} both decode to the same empty
--- plain table with no marker, so an empty table is accepted as an empty list.
-local function isSnapshotList(value)
+-- Luau's length operator gives the array size for decoded arrays, while JSON
+-- objects with string keys have length 0 and a non-nil next() entry. Empty []
+-- and {} both decode to the same empty plain table with no marker, so an empty
+-- table is accepted as an empty list. Only the retained prefix up to the UI cap
+-- is validated, keeping validation bounded without scanning oversized tails.
+local function isSnapshotList(value, limit)
   if type(value) ~= "table" then return false end
-  local count = 0
-  local maximum = 0
-  for key in pairs(value) do
-    if type(key) ~= "number" or key < 1 or key ~= math.floor(key) then
-      return false
-    end
-    count = count + 1
-    if key > maximum then maximum = key end
+  local length = #value
+  if length == 0 then
+    return next(value) == nil
   end
-  if count ~= maximum then return false end
-  for index = 1, maximum do
+  local checked = math.min(length, limit)
+  for index = 1, checked do
     if type(value[index]) ~= "table" then return false end
   end
   return true
@@ -939,8 +936,8 @@ function M.new(adapters)
     local activeField = data.activeRequests ~= nil
     local recentField = data.recentRequests ~= nil
     if not activeField and not recentField then return false, false end
-    local validActive = isSnapshotList(data.activeRequests)
-    local validRecent = isSnapshotList(data.recentRequests)
+    local validActive = isSnapshotList(data.activeRequests, MAX_ACTIVE)
+    local validRecent = isSnapshotList(data.recentRequests, MAX_RECENT)
     local mutated = false
     if validActive then
       state.active_requests = normActive(data.activeRequests)
@@ -961,7 +958,7 @@ function M.new(adapters)
         if top.provider ~= "" then state.last_provider = top.provider end
         if top.timestamp ~= "" then state.last_timestamp = top.timestamp end
         local topKey = tostring(top.timestamp or "") .. "|" .. tostring(top.model or "")
-        if fromStream then
+        if fromStream and validActive then
           if topKey ~= "" and topKey ~= lastSeenKey then
             lastSeenKey = topKey
             if seenPrimed then lastArrivalAt = now() end
@@ -971,9 +968,14 @@ function M.new(adapters)
             lastArrivalAt = nil
           end
         end
-      elseif fromStream and not seenPrimed then
+      elseif fromStream and validActive and not seenPrimed then
         seenPrimed = true
       end
+    end
+    if fromStream and not validActive and lastArrivalAt ~= nil then
+      -- Unconfirmed partial/malformed frames must not leave a busy hold active.
+      lastArrivalAt = nil
+      mutated = true
     end
     if validActive then
       markActivityFresh()
