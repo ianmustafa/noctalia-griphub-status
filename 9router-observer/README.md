@@ -72,12 +72,14 @@ still continues for the current run. A password save failure never turns a
 valid session into a failed login. Secret-store errors and process output are
 not shown with credential material.
 
-A failed remembered-password lookup is retried automatically while Remember
-password is enabled and Observer remains unconfigured, with the same bounded
-2–20 s paced backoff. This lets a cold boot recover when the plugin service
-starts before the desktop secret service is ready: each failed attempt shows
-the read warning, and a later successful lookup clears it and signs in with
-the stored password. `secret-tool` uses exit code 1 for both a missing entry
+A failed remembered-password lookup is reported as `storage_error`
+(**Storage unavailable**, not fresh setup) and retried automatically while
+Remember password is enabled, with the same bounded 2–20 s paced backoff. This
+lets a cold boot recover when the plugin service starts before the desktop
+secret service is ready: each failed attempt shows the read warning and keeps
+manual sign-in available, and a later successful lookup clears the warning and
+signs in with the stored password. A cleanly missing entry remains
+`unconfigured` (**Setup needed**). `secret-tool` uses exit code 1 for both a missing entry
 and execution errors, so Observer treats exit 1 as a genuine missing entry
 only when both stdout and stderr are empty (verified against libsecret
 0.21.8.2 and local command/D-Bus failure checks); exit 1 with any diagnostic
@@ -137,8 +139,10 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   waiting for Tailscale, DNS or 9Router. A remembered-password login or CLI
   probe that cannot reach the server stays in `connection_error` (never
   `authentication_required`) and retries with 2 s backoff, doubling to 20 s.
-  Once connectivity returns, the same retry establishes the session, stream,
-  usage and quotas automatically.
+  A remembered-password lookup that races a not-yet-ready desktop secret store
+  stays in `storage_error` (never `unconfigured`/Setup needed) with the same
+  paced retry. Once connectivity or the secret store returns, the same retry
+  establishes the session, stream, usage and quotas automatically.
 - **Resume callback where delivered.** The service defines `onSuspend()` and
   `onResume()`. When a host delivers `onResume()`, disconnected or connecting
   auth work retries immediately instead of waiting for its backoff deadline,
@@ -284,6 +288,10 @@ Tailscale). Observer reads the server status from:
   progress.
 - `connection_error`: the server could not be reached or returned a transport
   or server error. This is distinct from rejected credentials.
+- `storage_error`: the remembered-password lookup could not complete against
+  the system secret store (for example while the store is still starting after
+  a cold boot) and an automatic retry is scheduled. Manual password sign-in and
+  Retry remain available, and a cleanly missing entry still uses `unconfigured`.
 - `authentication_required`: the server was reached but rejected the
   credentials (for example HTTP 401) or requires login. Session rejection renews
   automatically when a remembered password is available; an explicit credential
@@ -366,7 +374,7 @@ UI or published state and no secrets are written to disk for this mode.
 ## States and privacy
 
 The widget and panel distinguish unconfigured, connecting, connected,
-connection problem and login-needed states. Failure details stay in the panel
+connection problem, storage-unavailable and login-needed states. Failure details stay in the panel
 and tooltip; the bar stays compact. No password, cookie or CLI token is
 included in rendered UI, published plugin state, logs, tests or diagnostics.
 Observer does not persist the login cookie; a remembered password is optional

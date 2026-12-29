@@ -16,6 +16,7 @@ local translations = {
   ["status.connecting"] = "Connecting…",
   ["status.connected"] = "Connected",
   ["status.connection_error"] = "Connection problem",
+  ["status.storage_error"] = "Storage unavailable",
   ["status.authentication_required"] = "Login needed",
   ["status.unavailable"] = "Unavailable",
   ["status.no_requests"] = "No requests yet",
@@ -25,6 +26,7 @@ local translations = {
   ["tooltip.connecting"] = "Connecting to 9Router…",
   ["tooltip.connected"] = "Connected to 9Router",
   ["tooltip.connection_error"] = "Cannot reach 9Router",
+  ["tooltip.storage_error"] = "Waiting for the system secret store",
   ["tooltip.authentication_required"] = "9Router login needed",
   ["tooltip.details"] = "Details",
   ["tooltip.server"] = "Server",
@@ -214,6 +216,19 @@ assertEqual(offline.glyph, "cloud-off", "connection problem glyph")
 local connecting = apply({ status = "connecting", reason = "Signing in", base_url = "http://localhost:20128" })
 assertEqual(connecting.text, "Connecting…", "connecting text")
 assertEqual(connecting.glyph, "refresh", "connecting glyph")
+local storageError = apply({
+  status = "storage_error",
+  reason = "Waiting for the system secret store",
+  storage_warning = "Could not read the remembered password from the system secret store",
+  base_url = "http://localhost:20128",
+})
+assertEqual(storageError.text, "Storage unavailable", "storage error text is not fresh setup")
+assertEqual(storageError.glyph, "key", "storage error glyph")
+assertEqual(storageError.glyphColor, "error", "storage error accent")
+local storageErrorTip = tooltipText()
+assertTrue(contains(storageErrorTip, "Waiting for the system secret store"), "storage error reason in tooltip")
+assertTrue(contains(storageErrorTip, "Could not read the remembered password"), "storage warning in tooltip")
+assertTrue(not contains(storageErrorTip, "Setup needed"), "storage error tooltip does not ask for fresh setup")
 
 -- 6. Monitor-derived gestures: left panel, right dashboard, middle refresh.
 apply({ status = "connected", base_url = "https://vps.example:20128", busy = false, last_model = "m" })

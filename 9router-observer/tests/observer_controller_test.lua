@@ -301,7 +301,7 @@ do
   })
   h.controller:start()
   local initial = h.controller:getState()
-  assertEqual(initial.status, "unconfigured", "lookup failure leaves fresh setup unconfigured")
+  assertEqual(initial.status, "storage_error", "lookup failure reports storage state")
   assertEqual(initial.storage_status, "failed", "lookup failure is classified")
   assertTrue(initial.storage_warning ~= nil and initial.storage_warning ~= "", "lookup failure warning is visible")
   assertEqual(#h.loginCalls, 0, "lookup failure does not fabricate credentials")
@@ -1182,10 +1182,10 @@ do
   assertEqual(h.controller:getState().status, "connecting", "lookup timeout starts at dispatch, not enqueue")
   h.setNow(263)
   h.controller:tick()
-  assertEqual(h.controller:getState().status, "connection_error", "dispatched lookup times out after dispatch deadline")
+  assertEqual(h.controller:getState().status, "storage_error", "dispatched lookup times out as storage state")
   assertEqual(h.controller:getState().reason, "Remembered password lookup timed out", "lookup timeout reason shown")
   queuedLoadCallback({ ok = true, secret = "late-timed-out-secret" })
-  assertEqual(h.controller:getState().status, "connection_error", "late timed-out lookup result is ignored")
+  assertEqual(h.controller:getState().status, "storage_error", "late timed-out lookup result is ignored")
   assertEqual(#h.loginCalls, 1, "late timed-out lookup cannot submit stale password")
 
   h.setNow(266)
@@ -1284,7 +1284,7 @@ do
   assertEqual(#loadCalls, 1, "lost lookup started")
   h.setNow(113)
   h.controller:tick()
-  assertEqual(h.controller:getState().status, "connection_error", "lost lookup times out after dispatch deadline")
+  assertEqual(h.controller:getState().status, "storage_error", "lost lookup times out after dispatch deadline")
   assertEqual(h.controller:getState().reason, "Remembered password lookup timed out", "lost lookup timeout reason")
 
   h.controller:logout()
@@ -1321,7 +1321,7 @@ do
   assertEqual(#loadCalls, 1, "lost lookup started before rotation")
   h.setNow(113)
   h.controller:tick()
-  assertEqual(h.controller:getState().status, "connection_error", "lost lookup timed out before rotation")
+  assertEqual(h.controller:getState().status, "storage_error", "lost lookup timed out before rotation")
 
   assertTrue(h.controller:login("lost-callback-rotated-secret"), "rotation login starts after lookup timeout")
   assertEqual(#h.loginCalls, 1, "rotation submits login")
@@ -1570,7 +1570,7 @@ do
   assertEqual(#loadCalls, 1, "first physical lookup started")
   h.setNow(113)
   h.controller:tick()
-  assertEqual(h.controller:getState().status, "connection_error", "first lost lookup timed out")
+  assertEqual(h.controller:getState().status, "storage_error", "first lost lookup timed out")
   assertEqual(activePhysicalLoads, 1, "first lost lookup is still physically unconfirmed")
   h.setNow(116)
   h.controller:tick()
@@ -1578,11 +1578,11 @@ do
   assertEqual(activePhysicalLoads, 2, "second lookup occupies second physical slot")
   h.setNow(130)
   h.controller:tick()
-  assertEqual(h.controller:getState().status, "connection_error", "second lost lookup timed out")
+  assertEqual(h.controller:getState().status, "storage_error", "second lost lookup timed out")
   h.setNow(133)
   h.controller:tick()
   assertEqual(#loadCalls, 2, "paced retry waits after second lost lookup")
-  assertEqual(h.controller:getState().status, "connection_error", "paced retry has not fired before 4s backoff")
+  assertEqual(h.controller:getState().status, "storage_error", "paced retry has not fired before 4s backoff")
   h.setNow(134)
   h.controller:tick()
   assertEqual(#loadCalls, 2, "physical cap prevents third lookup after lost callbacks")
@@ -2309,7 +2309,8 @@ do
   h.controller:start()
   assertEqual(#loadCalls, 1, "cold boot attempts remembered lookup once")
   local initial = h.controller:getState()
-  assertEqual(initial.status, "unconfigured", "failed lookup initially asks for setup")
+  assertEqual(initial.status, "storage_error", "failed lookup initially reports storage state")
+  assertEqual(initial.reason, "Waiting for the system secret store", "failed lookup explains retry wait")
   assertEqual(initial.storage_status, "failed", "failed lookup is classified")
   assertTrue(contains(initial.storage_warning, "read the remembered password"), "read warning is visible")
   assertEqual(#h.loginCalls, 0, "failed lookup does not submit credentials")
@@ -2326,7 +2327,7 @@ do
     assertEqual(loadCalls[index + 1].scope, A, "lookup retry stays scoped to configured server")
     if index < #retryTimes then
       local failed = h.controller:getState()
-      assertEqual(failed.status, "unconfigured", "failed retry remains unconfigured")
+      assertEqual(failed.status, "storage_error", "failed retry remains a storage state")
       assertTrue(contains(failed.storage_warning, "read the remembered password"), "warning persists after failed retry")
       assertEqual(failed.storage_status, "failed", "failed retry remains classified")
     else
@@ -2387,7 +2388,7 @@ do
   assertEqual(#loadCalls, 1, "initial lookup starts")
   h.setNow(113)
   h.controller:tick()
-  assertEqual(h.controller:getState().status, "connection_error", "first lost lookup times out")
+  assertEqual(h.controller:getState().status, "storage_error", "first lost lookup times out")
   assertTrue(contains(h.controller:getState().reason or "", "Remembered password lookup timed out"), "timeout reason")
   h.setNow(114)
   h.controller:tick()
@@ -2397,15 +2398,15 @@ do
   assertEqual(#loadCalls, 2, "second lookup starts after 2s backoff")
   h.setNow(128)
   h.controller:tick()
-  assertEqual(h.controller:getState().status, "connection_error", "second lost lookup times out")
+  assertEqual(h.controller:getState().status, "storage_error", "second lost lookup times out")
   h.setNow(130)
   h.controller:tick()
   assertEqual(#loadCalls, 2, "backoff after second timeout is 4s, not reset to 2s")
-  assertEqual(h.controller:getState().status, "connection_error", "second timeout stays in connection error")
+  assertEqual(h.controller:getState().status, "storage_error", "second timeout stays in storage error")
   h.setNow(131)
   h.controller:tick()
   assertEqual(#loadCalls, 2, "backoff still waits at 3s")
-  assertEqual(h.controller:getState().status, "connection_error", "backoff deadline remains 4s")
+  assertEqual(h.controller:getState().status, "storage_error", "backoff deadline remains 4s")
   h.setNow(132)
   h.controller:tick()
   assertEqual(#loadCalls, 2, "retry waits for physical capacity at paced deadline")
@@ -2460,6 +2461,104 @@ do
   assertEqual(h.controller:getState().status, "connecting", "pending manual login reports connecting")
   assertEqual(h.controller:getState().reason, "Signing in", "pending manual login starts after slot release")
   assertSecretsAbsent(h.emits, { "first-manual-secret", "second-manual-secret" }, "reserved manual slot emits")
+end
+
+-- 30. Transient keyring failures are storage states, not fresh setup.
+do
+  local calls = 0
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      calls = calls + 1
+      if calls < 3 then
+        callback({ ok = false, error = "unavailable" })
+      else
+        callback({ ok = true, secret = "storage-state-recovered-secret" })
+      end
+      return true
+    end,
+  })
+  h.controller:start()
+  local failed = h.controller:getState()
+  assertEqual(failed.status, "storage_error", "failed remembered lookup is a storage state")
+  assertEqual(failed.reason, "Waiting for the system secret store", "storage state explains retry wait")
+  assertEqual(failed.storage_status, "failed", "failed remembered lookup is classified")
+  assertTrue(contains(failed.storage_warning, "read the remembered password"), "read warning remains visible")
+  h.setNow(102)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "storage_error", "failed retry remains a storage state")
+  h.setNow(106)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connecting", "successful lookup moves to connecting")
+  assertEqual(h.controller:getState().storage_warning, nil, "recovery clears read warning")
+  assertEqual(h.loginCalls[1].password, "storage-state-recovered-secret", "recovered secret is used")
+  assertEqual(#h.loginCalls, 1, "recovered lookup starts login once")
+end
+
+do
+  local loadCall = nil
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      loadCall = callback
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(h.controller:getState().status, "connecting", "lost lookup starts connecting")
+  h.setNow(113)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "storage_error", "timed-out remembered lookup is a storage state")
+  assertEqual(h.controller:getState().reason, "Remembered password lookup timed out", "timeout reason remains")
+  assertTrue(loadCall ~= nil, "lookup callback remained pending")
+end
+
+do
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = nil },
+  })
+  h.controller:start()
+  assertEqual(h.controller:getState().status, "unconfigured", "missing remembered entry remains fresh setup")
+  assertEqual(h.controller:getState().storage_warning, nil, "missing remembered entry has no warning")
+end
+
+do
+  local calls = 0
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      calls = calls + 1
+      if calls == 1 then callback({ ok = false, error = "unavailable" }) end
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(h.controller:getState().status, "storage_error", "lookup failure before resume")
+  h.setNow(101)
+  h.controller:onResume()
+  assertEqual(calls, 2, "resume retries storage lookup immediately")
+  assertEqual(h.controller:getState().status, "connecting", "resume retry reports connecting")
+
+  local wallCalls = 0
+  local w = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      wallCalls = wallCalls + 1
+      if wallCalls == 1 then callback({ ok = false, error = "unavailable" }) end
+      return true
+    end,
+  })
+  w.controller:start()
+  assertEqual(w.controller:getState().status, "storage_error", "lookup failure before wall-clock wake")
+  w.setNow(200)
+  w.controller:update()
+  assertEqual(wallCalls, 2, "wall-clock wake retries storage lookup immediately")
+  assertEqual(w.controller:getState().status, "connecting", "wake retry reports connecting")
 end
 
 print("observer controller setup and auth state tests passed")

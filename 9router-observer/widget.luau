@@ -49,6 +49,8 @@ local function stateStyle(status)
     return "lock", "error", "error"
   elseif status == "connection_error" then
     return "cloud-off", "error", "on_surface_variant"
+  elseif status == "storage_error" then
+    return "key", "error", "on_surface_variant"
   elseif status == "unconfigured" then
     return "route", "on_surface_variant", "on_surface_variant"
   end

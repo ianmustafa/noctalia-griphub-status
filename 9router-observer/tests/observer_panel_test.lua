@@ -13,6 +13,7 @@ local translations = {
   ["status.connecting"] = "Connecting…",
   ["status.connected"] = "Connected",
   ["status.connection_error"] = "Connection problem",
+  ["status.storage_error"] = "Storage unavailable",
   ["status.authentication_required"] = "Login needed",
   ["status.unavailable"] = "Unavailable",
   ["status.no_requests"] = "No requests yet",
@@ -248,6 +249,33 @@ renderStatus(stateValues["9router-observer.status"])
 assertTrue(allText(rendered):find("Unable to reach 9Router", 1, true) ~= nil, "connection failure reason shown")
 click(findButton(rendered, "Retry"))
 assertEqual(commandSets[1].action, "retry", "retry command sent")
+
+-- 1b. A transient secret-store failure stays distinct from fresh setup and allows manual sign-in.
+resetOutputs()
+stateValues["9router-observer.status"] = {
+  status = "storage_error", reason = "Waiting for the system secret store",
+  storage_warning = "Could not read the remembered password from the system secret store",
+  storage_status = "failed",
+  base_url = "http://localhost:20128", auth_mode = "password",
+  remember_password = true, activity_available = false,
+  period_totals = {}, models_usage = {}, quotas = {}, quotas_available = false,
+}
+renderStatus(stateValues["9router-observer.status"])
+local storageText = allText(rendered)
+assertTrue(storageText:find("Storage unavailable", 1, true) ~= nil, "storage error status shown")
+assertTrue(storageText:find("Waiting for the system secret store", 1, true) ~= nil, "storage error reason shown")
+assertTrue(storageText:find("Could not read the remembered password", 1, true) ~= nil, "storage warning shown")
+assertTrue(storageText:find("Setup needed", 1, true) == nil, "storage error does not claim setup is needed")
+local storageInput = findNode(rendered, function(node)
+  return node.type == "input" and node.opts.password == true
+end)
+assertTrue(storageInput ~= nil and storageInput.opts.enabled == true, "manual password input stays enabled")
+local storageSignIn = findButton(rendered, "Sign in")
+assertTrue(storageSignIn ~= nil and storageSignIn.opts.enabled == true, "manual sign in stays enabled")
+local storageRetry = findButton(rendered, "Retry")
+assertTrue(storageRetry ~= nil, "retry control shown for storage error")
+click(storageRetry)
+assertEqual(commandSets[1].action, "retry", "storage retry command sent")
 
 -- 2. Connected without data shows tabs and explicit unavailable states, not zeros.
 resetOutputs()
