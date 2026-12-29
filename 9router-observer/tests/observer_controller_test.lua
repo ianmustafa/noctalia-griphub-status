@@ -4527,10 +4527,12 @@ do
   assertEqual(stalePolicy.storage_status, "saved", "newer policy denial restores remembered state")
   assertEqual(#stale.secretStoreCalls.erase, 0, "stale policy denial does not erase old stored credential")
 
-  -- Server change prefers B's own saved keyring entry over forwarding A.
+  -- Server change tries remembered A credentials first even when B has its
+  -- own saved keyring entry; a successful trial then saves under B's scope.
   local preferFiles = {}
   local preferStored = { [A] = "server-a-secret", [B] = "server-b-keyring-secret" }
   local preferLoads = {}
+  local preferStores = {}
   local prefer = newHarness({
     config = config({ remember_password = true, base_url = A }),
     now = 400,
@@ -4548,25 +4550,37 @@ do
       callback({ ok = true, secret = preferStored[scope] })
       return true
     end,
+    storeHandler = function(scope, secret, callback)
+      preferStores[#preferStores + 1] = { scope = scope, secret = secret }
+      preferStored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
   })
   prefer.controller:start()
   prefer.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=prefer-a-cookie" })
   prefer.settings.base_url = B
   prefer.controller:onConfigChanged()
-  assertEqual(preferLoads[#preferLoads], B, "server change checks new server keyring")
-  assertEqual(#prefer.loginCalls, 2, "new server own stored credential starts login")
-  assertEqual(prefer.loginCalls[2].base_url, B, "preferred login targets new server")
-  assertEqual(prefer.loginCalls[2].password, "server-b-keyring-secret",
-    "new server keyring preferred over forwarded A credential")
+  assertEqual(#preferLoads, 1, "server change does not consult B keyring before A trial")
+  assertEqual(#prefer.loginCalls, 2, "remembered A trial starts on server change")
+  assertEqual(prefer.loginCalls[2].base_url, B, "trial-first login targets new server")
+  assertEqual(prefer.loginCalls[2].password, "server-a-secret",
+    "trial-first uses remembered A credential, not B keyring entry")
+  assertEqual(preferStored[B], "server-b-keyring-secret",
+    "B stored entry remains unchanged before trial outcome")
   local preferMarkers = 0
   for path in pairs(preferFiles) do
     if path:find(".superseded-", 1, true) or path:find(".erase-pending-", 1, true) then
       preferMarkers = preferMarkers + 1
     end
   end
-  assertEqual(preferMarkers, 0, "preferred B keyring login writes no replacement guard marker")
+  assertEqual(preferMarkers, 0, "trial-first login writes no replacement guard marker")
   prefer.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=prefer-b-cookie" })
-  assertEqual(prefer.controller:getState().storage_status, "saved", "preferred B login stays saved")
+  assertEqual(#preferStores, 1, "successful A trial saves remembered credential under B")
+  assertEqual(preferStores[1].scope, B, "A trial success stores under B scope")
+  assertEqual(preferStores[1].secret, "server-a-secret", "B scope receives A remembered credential")
+  assertEqual(preferStored[B], "server-a-secret", "B entry updated only after trial success")
+  assertEqual(prefer.controller:getState().storage_status, "saved", "trial-first login stays saved")
 
   -- When B has no keyring entry, forwarding A must not write B guards or strand
   -- a later B saved credential on 401/403.
@@ -4614,29 +4628,30 @@ do
     "B saved entry is not stranded after rejected A forward")
 end
 
--- 42. Authorized remembered A->B trial lifetime, guarded pending save return,
--- forwarded 403 discard, and remember-off policy fallback boundaries.
+-- 42. Trial-first server-change lifecycle, remember-off gating, guarded save
+-- return with remembered A, B-keyring preservation, and remember-off policy.
 do
   local A = "http://a.example:20128"
   local B = "http://b.example:20128"
   local C = "http://c.example:20128"
 
-  -- A remembered A->B trial survives transient B lookup failures scoped to B
-  -- and is used only after a clean empty B lookup.
+  -- Trial-first A->B login preserves escalated retry backoff across transient
+  -- connection failures and never consults B's keyring before the trial.
   do
-    local stored = { [A] = "trial-a-secret" }
-    local pendingLoads = {}
+    local stored = { [A] = "trial-a-secret", [B] = "trial-b-keyring-secret" }
+    local loads = {}
     local h = newHarness({
       config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
       now = 100,
       files = {},
       dataDir = "/data/observer-forward-trial-retry-test",
       loadHandler = function(scope, callback)
+        loads[#loads + 1] = scope
         if scope == A then
           callback({ ok = true, secret = stored[A] })
           return true
         end
-        pendingLoads[#pendingLoads + 1] = { scope = scope, callback = callback }
+        callback({ ok = true, secret = stored[scope] })
         return true
       end,
     })
@@ -4645,23 +4660,27 @@ do
     assertEqual(h.controller:getState().storage_status, "saved", "trial source A saved")
     h.settings.base_url = B
     h.controller:onConfigChanged()
-    assertEqual(#pendingLoads, 1, "server change starts B keyring lookup before trial")
-    assertEqual(pendingLoads[1].scope, B, "initial lookup targets B")
-    pendingLoads[1].callback({ ok = false, error = "raw-transient-b-lookup" })
-    assertEqual(h.controller:getState().status, "storage_error", "transient B lookup failure stays storage error")
-    assertEqual(#h.loginCalls, 1, "transient B lookup failure does not forward A immediately")
+    assertEqual(#loads, 1, "server change starts A trial before B keyring lookup")
+    assertEqual(#h.loginCalls, 2, "server change starts A trial login")
+    assertEqual(h.loginCalls[2].base_url, B, "trial login targets B")
+    assertEqual(h.loginCalls[2].password, "trial-a-secret", "trial login uses A credential")
+    h.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+    assertEqual(h.controller:getState().status, "connection_error", "trial transport failure is connection error")
     h.setNow(102)
     h.controller:tick()
-    assertEqual(#pendingLoads, 2, "lookup retry occurs on same B scope")
-    assertEqual(pendingLoads[2].scope, B, "retry still targets B")
-    assertEqual(#h.loginCalls, 1, "lookup retry still consults B before forwarding")
-    pendingLoads[2].callback({ ok = true, secret = nil })
-    assertEqual(#h.loginCalls, 2, "clean empty B lookup forwards retained trial once")
-    assertEqual(h.loginCalls[2].base_url, B, "forwarded trial targets B")
-    assertEqual(h.loginCalls[2].password, "trial-a-secret", "retained A trial password is used")
-    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=trial-b-cookie" })
+    assertEqual(#h.loginCalls, 3, "trial retries at initial backoff")
+    assertEqual(h.loginCalls[3].password, "trial-a-secret", "retry keeps A trial")
+    h.loginCalls[3].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+    h.setNow(104)
+    h.controller:tick()
+    assertEqual(#h.loginCalls, 3, "trial retry waits escalated backoff")
+    h.setNow(106)
+    h.controller:tick()
+    assertEqual(#h.loginCalls, 4, "trial retry resumes after escalated backoff")
+    assertEqual(h.loginCalls[4].password, "trial-a-secret", "escalated retry keeps A trial")
+    h.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=trial-b-cookie" })
     assertEqual(h.controller:getState().status, "connected", "forwarded trial connects")
-    assertSecretsAbsent(h.emits, { "trial-a-secret", "raw-transient-b-lookup" }, "trial retry emits")
+    assertSecretsAbsent(h.emits, { "trial-a-secret", "trial-b-keyring-secret" }, "trial retry emits")
   end
 
   -- Switching away discards the scoped trial permanently, including when later
@@ -4687,25 +4706,26 @@ do
     h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=switch-a-cookie" })
     h.settings.base_url = B
     h.controller:onConfigChanged()
-    assertEqual(pending[#pending].scope, B, "switch to B starts B lookup")
-    local oldBCallback = pending[#pending].callback
+    assertEqual(#pending, 0, "trial-first switch to B does not lookup B keyring")
+    assertEqual(#h.loginCalls, 2, "trial to B starts")
+    local oldBCallback = h.loginCalls[2].callback
     h.settings.base_url = C
     h.controller:onConfigChanged()
     assertEqual(pending[#pending].scope, C, "switch to C discards B trial and starts C lookup")
     pending[#pending].callback({ ok = true, secret = nil })
-    assertEqual(#h.loginCalls, 1, "switching away never forwards A password to C")
+    assertEqual(#h.loginCalls, 2, "switching away never forwards A password to C")
     assertEqual(h.controller:getState().status, "unconfigured", "C has no credential after discarded trial")
-    oldBCallback({ ok = true, secret = nil })
-    assertEqual(#h.loginCalls, 1, "stale B lookup callback cannot resume discarded trial")
+    oldBCallback({ outcome = "success", cookie = "auth_token=stale-b-cookie" })
+    assertEqual(h.controller:getState().status, "unconfigured", "stale B trial callback cannot connect C")
     h.settings.base_url = B
     h.controller:onConfigChanged()
     assertEqual(pending[#pending].scope, B, "returning to B performs fresh B lookup")
     pending[#pending].callback({ ok = true, secret = nil })
-    assertEqual(#h.loginCalls, 1, "returning to B does not resurrect discarded A trial")
+    assertEqual(#h.loginCalls, 2, "returning to B does not resurrect discarded A trial")
     assertEqual(h.controller:getState().status, "unconfigured", "B asks for setup after trial discard")
   end
 
-  -- Manual login and logout each discard a retained trial.
+  -- Manual login and logout each discard a trial.
   do
     local stored = { [A] = "manual-trial-a-secret" }
     local pending = {}
@@ -4727,15 +4747,16 @@ do
     h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=manual-a-cookie" })
     h.settings.base_url = B
     h.controller:onConfigChanged()
-    pending[#pending].callback({ ok = false, error = "raw-lookup-error" })
+    assertEqual(#h.loginCalls, 2, "trial to B starts before manual replacement")
+    h.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
     assertTrue(h.controller:login("manual-b-secret"), "manual login replaces retained trial")
-    assertEqual(h.loginCalls[2].base_url, B, "manual login targets B")
-    assertEqual(h.loginCalls[2].password, "manual-b-secret", "manual login uses entered password")
-    h.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+    assertEqual(h.loginCalls[3].base_url, B, "manual login targets B")
+    assertEqual(h.loginCalls[3].password, "manual-b-secret", "manual login uses entered password")
+    h.loginCalls[3].callback({ outcome = "rejected", reason = "Password rejected" })
     h.controller:retry()
     assertEqual(pending[#pending].scope, B, "post-manual retry consults B keyring")
     pending[#pending].callback({ ok = true, secret = nil })
-    assertEqual(#h.loginCalls, 2, "manual login discards A trial")
+    assertEqual(#h.loginCalls, 3, "manual login discards A trial")
     assertEqual(h.controller:getState().status, "unconfigured", "B awake without forwarded A after manual")
   end
 
@@ -4760,21 +4781,62 @@ do
     h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=logout-a-cookie" })
     h.settings.base_url = B
     h.controller:onConfigChanged()
-    pending[#pending].callback({ ok = false, error = "raw-lookup-error" })
+    assertEqual(#h.loginCalls, 2, "trial to B starts before logout")
+    h.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
     h.controller:logout()
     assertEqual(h.controller:getState().base_url, B, "logout stays scoped to B")
     h.controller:retry()
     assertEqual(pending[#pending].scope, B, "post-logout retry consults B keyring")
     pending[#pending].callback({ ok = true, secret = nil })
-    assertEqual(#h.loginCalls, 1, "logout discards retained A trial")
+    assertEqual(#h.loginCalls, 2, "logout discards retained A trial")
     assertEqual(h.controller:getState().status, "unconfigured", "no A password forwarded after logout")
   end
 
-  -- A pending guarded B save that succeeds after returning to B clears the
-  -- guard and automatically resumes B remembered-password lookup/login.
+  -- Remember-off during a forwarded trial same-server reload must not re-send
+  -- the revoked trial or touch B's own keyring entry.
+  do
+    local stored = { [A] = "gate-trial-a-secret", [B] = "gate-trial-b-keyring-secret" }
+    local loads = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+      now = 450,
+      files = {},
+      dataDir = "/data/observer-forward-trial-remember-off-test",
+      loadHandler = function(scope, callback)
+        loads[#loads + 1] = scope
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=gate-trial-a-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 2, "A trial starts for B before remember changes")
+    assertEqual(h.loginCalls[2].password, "gate-trial-a-secret", "trial uses A credential")
+    h.settings.remember_password = false
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 2, "remember-off same-server reload does not reuse revoked trial")
+    assertEqual(#loads, 1, "remember-off reload does not consult B keyring")
+    local gated = h.controller:getState()
+    assertEqual(gated.status, "unconfigured", "remember-off discards trial and asks for password")
+    assertEqual(gated.remembered, false, "remember-off trial gate has no remembered claim")
+    assertEqual(gated.storage_status, "not_requested", "remember-off trial gate has no saved claim")
+    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=late-trial-cookie" })
+    assertEqual(h.controller:getState().status, "unconfigured", "stale trial callback cannot connect after gate")
+    assertEqual(stored[B], "gate-trial-b-keyring-secret", "B keyring entry untouched by trial and gate")
+    assertEqual(#h.secretStoreCalls.store, 0, "remember-off trial gate stores nothing")
+    assertEqual(#h.secretStoreCalls.erase, 0, "remember-off trial gate erases nothing")
+  end
+
+  -- A pending guarded B save that succeeds after returning to B from a
+  -- remembered A automatically resumes B's guard-blocked lookup/login.
   do
     local files = {}
-    local stored = { [B] = "guarded-return-old-secret" }
+    local stored = {
+      [A] = "guarded-return-a-remembered-secret",
+      [B] = "guarded-return-old-secret",
+    }
     local pendingStore = nil
     local loadScopes = {}
     local h = newHarness({
@@ -4802,22 +4864,29 @@ do
     assertEqual(h.controller:getState().storage_status, "pending", "guarded save pending state")
     h.settings.base_url = A
     h.controller:onConfigChanged()
+    assertEqual(#loadScopes, 2, "switching to A loads remembered A credential")
+    assertEqual(loadScopes[2], A, "A lookup targets A")
+    assertEqual(#h.loginCalls, 3, "remembered A login starts after switch")
+    assertEqual(h.loginCalls[3].password, "guarded-return-a-remembered-secret", "A login uses A credential")
+    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=guarded-return-a-cookie" })
+    assertEqual(h.controller:getState().storage_status, "saved", "remembered A confirmed saved")
     local loadsBeforeReturn = #loadScopes
     h.settings.base_url = B
     h.controller:onConfigChanged()
     local returnState = h.controller:getState()
-    assertEqual(returnState.status, "unconfigured", "guarded return waits for pending B save")
+    assertEqual(returnState.status, "unconfigured", "guarded return with remembered A waits for pending B save")
     assertTrue(contains(returnState.storage_warning or "", "save password"),
       "guarded return shows truthful save warning")
     assertEqual(#loadScopes, loadsBeforeReturn, "guarded return does not start B lookup yet")
+    assertEqual(#h.loginCalls, 3, "guarded return does not forward remembered A trial")
     pendingStore.callback({ ok = true })
-    assertTrue(#loadScopes >= 2, "successful pending save resumes B lookup automatically")
+    assertTrue(#loadScopes > loadsBeforeReturn, "successful pending save resumes B lookup automatically")
     assertEqual(loadScopes[#loadScopes], B, "resumed lookup targets B")
-    assertEqual(#h.loginCalls, 3, "resumed lookup logs in with newly saved B credential")
-    assertEqual(h.loginCalls[3].base_url, B, "resumed login targets B")
-    assertEqual(h.loginCalls[3].password, "guarded-return-new-secret",
+    assertEqual(#h.loginCalls, 4, "resumed lookup logs in with newly saved B credential")
+    assertEqual(h.loginCalls[4].base_url, B, "resumed login targets B")
+    assertEqual(h.loginCalls[4].password, "guarded-return-new-secret",
       "resumed login uses saved replacement password")
-    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=guarded-return-resumed-cookie" })
+    h.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=guarded-return-resumed-cookie" })
     local final = h.controller:getState()
     assertEqual(final.status, "connected", "resumed guarded lookup connects")
     assertEqual(final.storage_status, "saved", "resumed guarded save stays saved")
@@ -4831,10 +4900,13 @@ do
     assertEqual(markerCount, 0, "resumed guarded save removes markers")
   end
 
-  -- A forwarded credential denied by 403 discards the trial; the next retry
-  -- consults B's own keyring instead of retrying A's password.
+  -- A forwarded credential denied by 403 discards the trial while preserving
+  -- B's existing keyring entry; the next retry consults B's keyring.
   do
-    local stored = { [A] = "forward-403-a-secret" }
+    local stored = {
+      [A] = "forward-403-a-secret",
+      [B] = "forward-403-b-keyring-secret",
+    }
     local loadScopes = {}
     local h = newHarness({
       config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
@@ -4851,25 +4923,28 @@ do
     h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=forward-403-a-cookie" })
     h.settings.base_url = B
     h.controller:onConfigChanged()
-    assertEqual(#h.loginCalls, 2, "empty B lookup forwards A trial")
+    assertEqual(#loadScopes, 1, "trial-first 403 scenario does not load B before trial")
+    assertEqual(#h.loginCalls, 2, "trial A credential is sent to B first")
     assertEqual(h.loginCalls[2].password, "forward-403-a-secret", "forwarded trial uses A credential")
     h.loginCalls[2].callback({
       outcome = "policy_denied",
       reason = "Dashboard access through the tunnel is disabled on 9Router",
     })
+    assertEqual(stored[B], "forward-403-b-keyring-secret", "B keyring entry survives trial 403")
+    assertEqual(#h.secretStoreCalls.erase, 0, "trial 403 erases no B keyring entry")
+    assertEqual(#h.secretStoreCalls.store, 0, "trial 403 stores nothing")
     local blocked = h.controller:getState()
     assertEqual(blocked.status, "authentication_required", "forwarded 403 requires attention")
     assertEqual(blocked.remembered, false, "forwarded 403 does not claim remembered")
     assertEqual(blocked.storage_status, "not_requested", "forwarded 403 leaves no saved state")
-    stored[B] = "forward-403-b-keyring-secret"
     h.controller:retry()
     assertEqual(loadScopes[#loadScopes], B, "post-403 retry consults B keyring")
     assertEqual(#h.loginCalls, 3, "post-403 retry starts B saved credential login")
     assertEqual(h.loginCalls[3].base_url, B, "post-403 retry login targets B")
     assertEqual(h.loginCalls[3].password, "forward-403-b-keyring-secret",
-      "post-403 retry uses B keyring credential, not discarded A trial")
+      "post-403 retry uses preserved B keyring credential, not discarded A trial")
     h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=forward-403-b-cookie" })
-    assertEqual(h.controller:getState().storage_status, "saved", "B keyring login saves B state")
+    assertEqual(h.controller:getState().storage_status, "saved", "B keyring login keeps saved state")
   end
 
   -- Turning remember off during a replacement attempt must not restore the

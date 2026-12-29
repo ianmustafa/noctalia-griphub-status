@@ -1589,11 +1589,12 @@ function M.new(adapters)
     end
 
     -- An explicit server-address change authorizes trying the current
-    -- remembered password against the new address only. That authorized trial
-    -- is retained in memory across transient new-server lookup retries scoped
+    -- remembered password against the new address first (issue #21). That
+    -- authorized trial is retained in memory across transient retries scoped
     -- to the same address, and discarded on switch, manual login or logout.
     -- Stored entries remain scoped to their own server and a successful login
-    -- saves separately.
+    -- saves separately; a failed trial never erases or overwrites the new
+    -- server's own saved keyring entry.
     local serverChanged = previousBaseUrl ~= "" and base ~= previousBaseUrl
     local previousConfirmedRemembered = previousRemember and previousCredentialStored == true
       and previousStorageStatus == "saved" and not previousSaveCleanupPending
@@ -1622,116 +1623,28 @@ function M.new(adapters)
     self.forwardTrial = authorizedTrial
     if authorizedTrial ~= nil then
       local trial = authorizedTrial
-      self:clearRetry()
-      local changeScope = self.base_url
-      local function forwardTrialCredential()
-        if generation ~= self.generation then return end
-        if not self.remember_password or self.auth_mode ~= "password" then return end
-        if self.forwardTrial ~= trial or trial.scope ~= self.base_url then return end
-        self.currentPassword = trial.password
-        self.currentPasswordManual = trial.manual == true
-        self.credentialStored = false
-        self.remembered = false
-        self.eraseOnReject = false
-        self.storage_status = "not_requested"
-        self.storage_warning = nil
-        -- No superseded marker/erase guard is written for this trial: a
-        -- rejected or policy-denied forward must leave the new server's own
-        -- stored credential untouched.
-        self:startLogin(trial.password, generation, self.currentPasswordManual)
-      end
       if scopeGuard then
         self.forwardTrial = nil
+        self.guardBlockedLookupScope = self.base_url
         self.storage_status = "failed"
         self.storage_warning = guardedStorageWarning(eraseGuard, displaySaveGuard, self.storage_warning)
         self:setUnconfigured("Enter a password to connect")
         return
       end
-      if type(secretStore.load) == "function" then
-        self:setState("connecting", "Checking remembered password")
-        local op = self:reserveAuthOp("secret", true)
-        if op == nil then
-          self.pendingAuthRestart = true
-          self:setState("connecting", "Waiting to check remembered password")
-          return
-        end
-        self.pendingSecretOp = op
-        local loadGeneration = generation
-        local loadScope = changeScope
-        local function failChangeKeyringLookup()
-          self.remembered = false
-          self.storage_status = "failed"
-          self.storage_warning = READ_FAILURE_WARNING
-          self.lookupRetry = true
-          self:scheduleRetry()
-          self:setState("storage_error", "Waiting for the system secret store")
-        end
-        enqueueSecretOp("load", loadScope, nil, function(result, accepted, skipped)
-          if skipped then
-            self:finishAuthOp(op)
-            if loadGeneration == self.generation and storageBlocked(loadScope) then
-              self.forwardTrial = nil
-              self.storage_status = "failed"
-              local skipEraseGuard = failedEraseScopes[loadScope] == true
-              local skipSaveGuard = failedSaveScopes[loadScope] == true
-                or guardWriteFailedScopes[loadScope] == true
-                or supersededScopes[loadScope] == true
-              self.storage_warning = guardedStorageWarning(skipEraseGuard, skipSaveGuard, self.storage_warning)
-              self:setUnconfigured("Enter a password to connect")
-            else
-              self:maybeRunPendingAuthOp()
-            end
-            return
-          end
-          if op.finished or loadGeneration ~= self.generation then
-            self:finishAuthOp(op)
-            self:maybeRunPendingAuthOp()
-            return
-          end
-          if accepted == false then
-            self:finishAuthOp(op)
-            if loadGeneration == self.generation then failChangeKeyringLookup() end
-            self:maybeRunPendingAuthOp()
-            return
-          end
-          self:finishAuthOp(op)
-          if type(result) == "table" and result.ok then
-            self:clearRetry()
-            local secret = result.secret
-            if type(secret) == "string" and secret ~= "" then
-              self.forwardTrial = nil
-              self.remembered = true
-              self.credentialStored = true
-              self.eraseOnReject = true
-              self.storage_status = "saved"
-              self.currentPassword = secret
-              self.currentPasswordManual = false
-              self:startLogin(secret, generation, false)
-              return
-            end
-            forwardTrialCredential()
-            return
-          end
-          if loadGeneration == self.generation then failChangeKeyringLookup() end
-          self:maybeRunPendingAuthOp()
-        end, {
-          op = op,
-          shouldSkip = function()
-            if op.finished or loadGeneration ~= self.generation then return true end
-            if tombstoneState(loadScope) ~= "absent" then failedEraseScopes[loadScope] = true end
-            if supersededState(loadScope) ~= "absent" then supersededScopes[loadScope] = true end
-            return storageBlocked(loadScope)
-          end,
-          onStart = function()
-            op.startedAt = self:now()
-          end,
-          onSettle = function()
-            self:settleAuthOpPhysical(op)
-          end,
-        })
-        return
-      end
-      forwardTrialCredential()
+      if generation ~= self.generation then return end
+      if not self.remember_password or self.auth_mode ~= "password" then return end
+      if self.forwardTrial ~= trial or trial.scope ~= self.base_url then return end
+      self.currentPassword = trial.password
+      self.currentPasswordManual = trial.manual == true
+      self.credentialStored = false
+      self.remembered = false
+      self.eraseOnReject = false
+      self.storage_status = "not_requested"
+      self.storage_warning = nil
+      -- No superseded marker/erase guard and no new-server keyring lookup are
+      -- used for this trial: the remembered A credential is tried first, and
+      -- failure leaves B's own stored credential safely untouched.
+      self:startLogin(trial.password, generation, self.currentPasswordManual)
       return
     end
 
@@ -1741,10 +1654,15 @@ function M.new(adapters)
     local safeStoredReload = self.remember_password and previousRemember
       and previousCredentialStored and previousStorageStatus == "saved"
       and not scopeGuard and rateDeadline == nil
+    local previousWasForwardTrial = type(previousForwardTrial) == "table"
+      and previousForwardTrial.scope == self.base_url
+      and type(previousPassword) == "string"
+      and previousForwardTrial.password == previousPassword
     local sameServerPassword = previousMode == "password" and mode == "password"
       and previousBaseUrl ~= "" and previousBaseUrl == self.base_url
       and type(previousPassword) == "string" and previousPassword ~= ""
       and not safeStoredReload
+      and not (previousWasForwardTrial and not self.remember_password)
     if sameServerPassword then
       self.currentPassword = previousPassword
       self.currentPasswordManual = previousManual == true

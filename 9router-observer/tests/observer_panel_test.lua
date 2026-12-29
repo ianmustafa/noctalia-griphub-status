@@ -870,6 +870,66 @@ assertTrue(modelsFallbackText:find("last updated " .. expectedModelsClock, 1, tr
 assertTrue(modelsFallbackText:find("last updated " .. wrongOverviewClock, 1, true) == nil,
   "usage stale banner fallback does not use hidden overview period")
 
+-- Simulate Noctalia API 43 queued callback dispatch: events identify a widget
+-- by its rendered node path, and dispatch resolves the latest render's node and
+-- handler at that path. Rekeying a node/container changes the path so a queued
+-- old event cannot resolve to a newer handler.
+local function pathSegment(child, typeCounts)
+  local opts = child.opts or {}
+  if opts.key ~= nil then return "key:" .. tostring(opts.key) end
+  local kind = tostring(child.type)
+  local count = (typeCounts[kind] or 0) + 1
+  typeCounts[kind] = count
+  return "type:" .. kind .. ":" .. tostring(count)
+end
+local function findNodePath(root, predicate)
+  local function walk(node, path)
+    if predicate(node) then return path end
+    local typeCounts = {}
+    for _, child in ipairs(node.children or {}) do
+      local segment = pathSegment(child, typeCounts)
+      local nextPath = {}
+      for index = 1, #path do nextPath[index] = path[index] end
+      nextPath[#nextPath + 1] = segment
+      local found = walk(child, nextPath)
+      if found ~= nil then return found end
+    end
+    return nil
+  end
+  return walk(root, {})
+end
+local function nodeAtPath(root, path)
+  if type(path) ~= "table" then return nil end
+  local node = root
+  for _, target in ipairs(path) do
+    local nextNode = nil
+    local typeCounts = {}
+    for _, child in ipairs(node.children or {}) do
+      local segment = pathSegment(child, typeCounts)
+      if segment == target then
+        nextNode = child
+        break
+      end
+    end
+    if nextNode == nil then return nil end
+    node = nextNode
+  end
+  return node
+end
+local function dispatchQueuedClick(root, path)
+  local target = nodeAtPath(root, path)
+  if target == nil or type(target.opts) ~= "table" then return false end
+  local handler = target.opts.onClick
+  if type(handler) == "function" then
+    handler()
+    return true
+  elseif type(handler) == "string" and type(_G[handler]) == "function" then
+    _G[handler]()
+    return true
+  end
+  return false
+end
+
 -- 5. Any base_url change clears and rekeys the password draft, including
 -- disconnected setup forms, and rejects delayed events from the old form so an
 -- A password cannot be submitted to B.
@@ -899,28 +959,47 @@ stateValues["9router-observer.active_tab"] = "activity"
 renderStatus(disconnectedStatus("http://a.example:20128", "unconfigured"))
 local aInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
 local aSubmit = findButton(rendered, "Sign in")
-assertTrue(aInput ~= nil and aSubmit ~= nil, "disconnected A form rendered")
+local aSubmitPath = findNodePath(rendered, function(node) return node == aSubmit end)
+local aInputPath = findNodePath(rendered, function(node) return node == aInput end)
+local aForm = findNode(rendered, function(node)
+  return node.type == "column" and type(node.opts.key) == "string"
+    and node.opts.key:find("observer-password-form", 1, true) ~= nil
+end)
+assertTrue(aInput ~= nil and aSubmit ~= nil and aForm ~= nil, "disconnected A form rendered")
+assertTrue(aSubmit.opts.key ~= nil, "A submit node carries a rekeyable node key")
 triggerInput(aInput, "server-a-draft-secret")
 renderStatus(disconnectedStatus("http://b.example:20128", "connection_error"))
 local bInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
-assertTrue(bInput ~= nil, "disconnected B form rendered")
+local bSubmit = findButton(rendered, "Sign in")
+local bForm = findNode(rendered, function(node)
+  return node.type == "column" and type(node.opts.key) == "string"
+    and node.opts.key:find("observer-password-form", 1, true) ~= nil
+end)
+assertTrue(bInput ~= nil and bSubmit ~= nil and bForm ~= nil, "disconnected B form rendered")
 assertTrue(bInput.opts.key ~= aInput.opts.key, "base URL change rekeys the password input")
+assertTrue(bSubmit.opts.key ~= nil and bSubmit.opts.key ~= aSubmit.opts.key,
+  "base URL change rekeys the submit node")
+assertTrue(bForm.opts.key ~= aForm.opts.key, "base URL change rekeys the form container")
 assertEqual(bInput.opts.value, "", "base URL change empties the visible draft")
 assertTrue(not allText(rendered):find("server-a-draft-secret", 1, true), "old draft not rendered after base URL change")
--- A delayed change/submit from the old A form must be rejected.
+-- Queued old A input/submit node paths no longer resolve in the latest render.
+local oldInputTarget = nodeAtPath(rendered, aInputPath)
+assertEqual(oldInputTarget, nil, "queued old A input path is invalid after base URL rekey")
 triggerInput(aInput, "old-a-input-event-secret")
-click(aSubmit)
+dispatchQueuedClick(rendered, aSubmitPath)
 assertEqual(#commandSets, 0, "old A submit event is ignored after switching to B")
 click(findButton(rendered, "Sign in"))
 assertEqual(#commandSets, 0, "old A change event did not repopulate the B draft")
 assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= nil,
   "empty B form still reports password required")
 
--- A new B draft is not overwritten or submitted by delayed A events.
+-- A new B draft is not submitted by a queued old A submit path resolving to the
+-- latest render's B submit node.
 triggerInput(bInput, "server-b-draft-secret")
 triggerInput(aInput, "late-a-change-secret")
-click(aSubmit)
-assertEqual(#commandSets, 0, "late A input and old A submit cannot submit B draft")
+assertEqual(dispatchQueuedClick(rendered, aSubmitPath), false,
+  "queued old A submit path does not resolve to the B submit node")
+assertEqual(#commandSets, 0, "late A input and queued old submit cannot submit B draft")
 click(findButton(rendered, "Sign in"))
 assertEqual(#commandSets, 1, "current B form submits once")
 assertEqual(files[panelDataDir .. "/" .. commandSets[1].handoff],
@@ -940,7 +1019,23 @@ local updateA = {
 renderStatus(updateA)
 click(findButton(rendered, "Update sign-in password"))
 local updateInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
+local updateSubmit = findButton(rendered, "Update password")
+local updateSubmitPath = findNodePath(rendered, function(node) return node == updateSubmit end)
+local updateForm = findNode(rendered, function(node)
+  return node.type == "column" and type(node.opts.key) == "string"
+    and node.opts.key:find("observer-update-password-form", 1, true) ~= nil
+end)
+assertTrue(updateSubmit ~= nil and updateSubmit.opts.key ~= nil, "update submit carries node key")
+assertTrue(updateForm ~= nil and updateForm.opts.key ~= nil, "update container carries node key")
 triggerInput(updateInput, "connected-a-draft-secret")
+-- Closing and reopening the update form resets the draft and rekeys its nodes.
+click(findButton(rendered, "Cancel"))
+click(findButton(rendered, "Update sign-in password"))
+assertEqual(nodeAtPath(rendered, updateSubmitPath), nil,
+  "queued old update submit path is invalid after draft reset")
+local reopenedSubmit = findButton(rendered, "Update password")
+assertTrue(reopenedSubmit ~= nil and reopenedSubmit.opts.key ~= updateSubmit.opts.key,
+  "draft reset rekeys update submit node")
 local updateB = {}
 for key, value in pairs(updateA) do updateB[key] = value end
 updateB.base_url = "http://b.example:20128"

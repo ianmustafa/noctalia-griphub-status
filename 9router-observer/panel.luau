@@ -975,6 +975,7 @@ local function renderUpdatePasswordForm()
     }),
     ui.row({ align = "center", gap = 8 }, {
       ui.button({
+        key = "observer-update-password-submit-" .. tostring(passwordKey),
         text = tr("panel.update_password_submit"),
         variant = "primary",
         onClick = function() onLogin(formToken, formBase) end,
@@ -995,7 +996,7 @@ local function renderUpdatePasswordForm()
     children[#children + 1] = ui.label({ text = formError, fontSize = 11, color = "error" })
   end
   return ui.column({
-    key = "observer-update-password-form",
+    key = "observer-update-password-form-" .. tostring(passwordKey),
     fill = "surface_container/0.25",
     border = "on_surface_variant/0.25",
     borderWidth = 1,
@@ -1068,6 +1069,7 @@ function render()
         }),
         ui.row({ align = "center", gap = 8 }, {
           ui.button({
+            key = "observer-password-submit-" .. tostring(passwordKey),
             text = overall == "connecting" and tr("panel.signing_in") or tr("panel.sign_in"),
             variant = "primary",
             enabled = overall ~= "connecting",
@@ -1084,7 +1086,7 @@ function render()
         passwordChildren[#passwordChildren + 1] = ui.label({ text = formError, fontSize = 11, color = "error" })
       end
       content[#content + 1] = ui.column({
-        key = "observer-password-form",
+        key = "observer-password-form-" .. tostring(passwordKey),
         fill = "surface_container/0.25",
         radius = 8,
         padding = 10,
