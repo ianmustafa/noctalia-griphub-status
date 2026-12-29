@@ -6,7 +6,7 @@ local M = {}
 
 local LOGIN_TIMEOUT_MS = 20000
 local LOGIN_TEMP_TTL_SECONDS = (LOGIN_TIMEOUT_MS / 1000) + 1
-local LOGIN_TEMP_SLOTS = 8
+local ORPHAN_AGE_SECONDS = 60
 local CURL_MAX_TIME_SECONDS = "15"
 local MONTHS = {
   Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6,
@@ -187,6 +187,9 @@ function M.new(adapters)
   local writeFile = adapters.writeFile
   local removeFile = adapters.removeFile
   local fileExists = adapters.fileExists
+  local allocateExclusive = adapters.allocateExclusive
+  local listDir = adapters.listDir
+  local fileInfo = adapters.fileInfo
   local dataDir = adapters.dataDir
   local clock = adapters.clock or adapters.now
   local pendingTemps = {}
@@ -247,27 +250,6 @@ function M.new(adapters)
 
   local instanceToken = makeInstanceToken()
 
-  local function legacySlotPath(slot)
-    return dataDir .. "/.login-" .. tostring(slot)
-  end
-
-  local function cleanupLegacySlotFiles()
-    if type(fileExists) ~= "function" then return true end
-    for slot = 1, LOGIN_TEMP_SLOTS do
-      local path = legacySlotPath(slot)
-      if pendingTemps[path] == nil then
-        local ok, exists = pcall(fileExists, path)
-        local present = (not ok) or exists == true
-        if present then
-          local temp = { path = path, expiresAt = now(), removed = false }
-          pendingTemps[path] = temp
-          if not removeTempFile(temp) then return false end
-        end
-      end
-    end
-    return true
-  end
-
   local function allocateUniquePath()
     for _ = 1, 64 do
       counter = counter + 1
@@ -282,6 +264,30 @@ function M.new(adapters)
     return nil
   end
 
+  function self:cleanupOrphans(currentTime)
+    if type(listDir) ~= "function" or type(fileInfo) ~= "function" then return 0 end
+    local current = tonumber(currentTime)
+    if current == nil then current = now() end
+    local okDir, entries = pcall(listDir, dataDir)
+    if not okDir or type(entries) ~= "table" then return 0 end
+    local removed = 0
+    for _, name in ipairs(entries) do
+      if type(name) == "string" and name:sub(1, 7) == ".login-" then
+        local path = dataDir .. "/" .. name
+        if pendingTemps[path] == nil then
+          local okInfo, info = pcall(fileInfo, path)
+          if okInfo and type(info) == "table" and info.isDir ~= true
+            and type(info.mtime) == "number" and current - info.mtime >= ORPHAN_AGE_SECONDS then
+            local temp = { path = path, expiresAt = current, removed = false }
+            pendingTemps[path] = temp
+            if removeTempFile(temp) then removed = removed + 1 end
+          end
+        end
+      end
+    end
+    return removed
+  end
+
   function self:cleanupExpired(currentTime)
     local current = tonumber(currentTime)
     if current == nil then current = now() end
@@ -293,6 +299,7 @@ function M.new(adapters)
     for _, temp in ipairs(pending) do
       if removeTempFile(temp) then removed = removed + 1 end
     end
+    removed = removed + self:cleanupOrphans(current)
     return removed
   end
 
@@ -307,7 +314,10 @@ function M.new(adapters)
   end
 
   function self:login(baseUrl, password, callback)
+    local delivered = false
     local function finish(outcome)
+      if delivered then return end
+      delivered = true
       if type(callback) == "function" then callback(outcome) end
     end
     if type(baseUrl) ~= "string" or baseUrl == "" or type(password) ~= "string" then
@@ -321,60 +331,99 @@ function M.new(adapters)
     end
 
     self:cleanupExpired()
-    if not cleanupLegacySlotFiles() then
-      finish({ outcome = "connection_error", reason = "Could not prepare login request" })
-      return true
-    end
-    local path = allocateUniquePath()
-    if path == nil then
-      finish({ outcome = "connection_error", reason = "Could not prepare login request" })
-      return true
-    end
-    local startedAt = now()
+
     local payload = "{\"password\":" .. jsonString(password) .. "}"
-    local temp = {
-      path = path,
-      expiresAt = startedAt + LOGIN_TEMP_TTL_SECONDS,
-      removed = false,
-    }
-    pendingTemps[path] = temp
-    local writeOk, written = pcall(writeFile, path, payload)
-    if not writeOk or not written then
-      removeTempFile(temp)
-      finish({ outcome = "connection_error", reason = "Could not prepare login request" })
+    local allocationAttempts = 0
+
+    local function launchCurl(path, temp)
+      local function cleanup()
+        removeTempFile(temp)
+      end
+      local argv = {
+        "curl", "--disable", "-s", "-i",
+        "--max-time", CURL_MAX_TIME_SECONDS,
+        "-X", "POST",
+        baseUrl .. "/api/auth/login",
+        "-H", "Content-Type: application/json",
+        "--data-binary", "@" .. path,
+      }
+      local callbackDelivered = false
+      local function onResult(result)
+        if callbackDelivered then return end
+        callbackDelivered = true
+        cleanup()
+        finish(classify(result, now()))
+      end
+      local ok, accepted = pcall(run, argv, onResult, LOGIN_TIMEOUT_MS)
+      if not ok or accepted ~= true then
+        cleanup()
+        if not callbackDelivered then
+          callbackDelivered = true
+          finish({ outcome = "connection_error", reason = "Could not start login request" })
+        end
+        return false
+      end
       return true
     end
 
-    local function cleanup()
-      removeTempFile(temp)
-    end
-
-    local argv = {
-      "curl", "--disable", "-s", "-i",
-      "--max-time", CURL_MAX_TIME_SECONDS,
-      "-X", "POST",
-      baseUrl .. "/api/auth/login",
-      "-H", "Content-Type: application/json",
-      "--data-binary", "@" .. path,
-    }
-
-    local callbackDelivered = false
-    local function onResult(result)
-      if callbackDelivered then return end
-      callbackDelivered = true
-      cleanup()
-      finish(classify(result, now()))
-    end
-
-    local ok, accepted = pcall(run, argv, onResult, LOGIN_TIMEOUT_MS)
-    if not ok or accepted ~= true then
-      cleanup()
-      if not callbackDelivered then
-        callbackDelivered = true
-        finish({ outcome = "connection_error", reason = "Could not start login request" })
+    local function writeAndLaunch(path, temp)
+      pendingTemps[path] = temp
+      local writeOk, written = pcall(writeFile, path, payload)
+      if not writeOk or not written then
+        removeTempFile(temp)
+        finish({ outcome = "connection_error", reason = "Could not prepare login request" })
+        return
       end
-      return false
+      launchCurl(path, temp)
     end
+
+    local tryAllocate
+    tryAllocate = function()
+      allocationAttempts = allocationAttempts + 1
+      if allocationAttempts > 8 then
+        finish({ outcome = "connection_error", reason = "Could not prepare login request" })
+        return
+      end
+      local path = allocateUniquePath()
+      if path == nil then
+        finish({ outcome = "connection_error", reason = "Could not prepare login request" })
+        return
+      end
+      local startedAt = now()
+      local temp = {
+        path = path,
+        expiresAt = startedAt + LOGIN_TEMP_TTL_SECONDS,
+        removed = false,
+      }
+      if type(allocateExclusive) == "function" then
+        local callbackFired = false
+        local okCall, accepted = pcall(allocateExclusive, path, function(result)
+          callbackFired = true
+          local success = result == true
+            or (type(result) == "table" and result.timedOut ~= true and tonumber(result.exitCode) == 0)
+          if success then
+            if delivered then
+              local cleanupTemp = { path = path, expiresAt = now(), removed = false }
+              pendingTemps[path] = cleanupTemp
+              removeTempFile(cleanupTemp)
+            else
+              writeAndLaunch(path, temp)
+            end
+          elseif type(result) == "table" and result.timedOut == true then
+            finish({ outcome = "connection_error", reason = "Could not prepare login request" })
+          else
+            tryAllocate()
+          end
+        end)
+        if (not okCall or accepted == false) and not callbackFired then
+          finish({ outcome = "connection_error", reason = "Could not prepare login request" })
+        end
+        return
+      end
+      writeAndLaunch(path, temp)
+    end
+
+    tryAllocate()
     return true
   end
 

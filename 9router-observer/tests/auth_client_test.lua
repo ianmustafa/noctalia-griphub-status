@@ -429,20 +429,164 @@ do
   end
   assertEqual(#secondCalls, 1, "new instance launched one login")
 
-  -- Legacy deterministic slot leftovers are cleaned separately without reuse.
-  sharedFiles["/data/shared-observer/.login-1"] = "legacy-slot-one-secret"
-  sharedFiles["/data/shared-observer/.login-2"] = "legacy-slot-two-secret"
-  local third, thirdCalls = sharedClient()
-  third:login("http://127.0.0.1:20128", "third-instance-secret", function() end)
-  assertEqual(sharedFiles["/data/shared-observer/.login-1"], nil, "legacy slot one cleaned")
-  assertEqual(sharedFiles["/data/shared-observer/.login-2"], nil, "legacy slot two cleaned")
-  local thirdPath = nil
-  for path, content in pairs(sharedFiles) do
-    if contains(content, "third-instance-secret") then thirdPath = path end
-  end
-  assertTrue(thirdPath ~= nil and thirdPath ~= "/data/shared-observer/.login-1",
-    "new payload uses unique path not legacy slot")
-  assertEqual(#thirdCalls, 1, "third instance launched one login")
+  -- Aged orphan temp files are reclaimed via listDir/fileInfo, while recent
+  -- files and files tracked by this instance are left untouched.
+  local orphanDir = "/data/orphan-observer"
+  local orphanFiles = {
+    [orphanDir .. "/.login-old-legacy"] = "old-legacy-secret",
+    [orphanDir .. "/.login-old-unique"] = "old-unique-secret",
+    [orphanDir .. "/.login-recent-active"] = "recent-active-secret",
+    [orphanDir .. "/.superseded-abc"] = "1",
+  }
+  local orphanTimes = {
+    [orphanDir .. "/.login-old-legacy"] = 800,
+    [orphanDir .. "/.login-old-unique"] = 850,
+    [orphanDir .. "/.login-recent-active"] = 990,
+    [orphanDir .. "/.superseded-abc"] = 100,
+  }
+  local orphanRemoved = {}
+  local orphanClient = AuthClient.new({
+    run = function() return true end,
+    writeFile = function(path, content) orphanFiles[path] = content; return true end,
+    removeFile = function(path)
+      if orphanFiles[path] == nil then return false end
+      orphanFiles[path] = nil
+      orphanRemoved[#orphanRemoved + 1] = path
+      return true
+    end,
+    fileExists = function(path) return orphanFiles[path] ~= nil end,
+    listDir = function(dir)
+      local names = {}
+      for path in pairs(orphanFiles) do
+        if path:sub(1, #dir + 1) == dir .. "/" then names[#names + 1] = path:sub(#dir + 2) end
+      end
+      return names
+    end,
+    fileInfo = function(path)
+      if orphanFiles[path] == nil then return nil end
+      return { size = #orphanFiles[path], mtime = orphanTimes[path] or 1000, isDir = false }
+    end,
+    dataDir = orphanDir,
+    clock = function() return 1000 end,
+  })
+  orphanClient:cleanupExpired(1000)
+  assertEqual(orphanFiles[orphanDir .. "/.login-old-legacy"], nil, "aged legacy orphan cleaned")
+  assertEqual(orphanFiles[orphanDir .. "/.login-old-unique"], nil, "aged unique orphan cleaned")
+  assertEqual(orphanFiles[orphanDir .. "/.login-recent-active"], "recent-active-secret",
+    "recent detached auth file is not disturbed")
+  assertEqual(orphanFiles[orphanDir .. "/.superseded-abc"], "1", "non-login files are ignored")
+
+  -- A tracked pending payload is not reclaimed by orphan age while active.
+  local trackedPath = nil
+  local trackedFiles = {}
+  local trackedClient = AuthClient.new({
+    run = function() return true end,
+    writeFile = function(path, content) trackedPath = path; trackedFiles[path] = content; return true end,
+    removeFile = function(path) trackedFiles[path] = nil; return true end,
+    fileExists = function(path) return trackedFiles[path] ~= nil end,
+    listDir = function()
+      local names = {}
+      for path in pairs(trackedFiles) do names[#names + 1] = path:match("([^/]+)$") end
+      return names
+    end,
+    fileInfo = function() return { size = 10, mtime = 10, isDir = false } end,
+    dataDir = "/data/tracked-observer",
+    clock = function() return 1000 end,
+  })
+  trackedClient:login("http://127.0.0.1:20128", "tracked-active-secret", function() end)
+  assertTrue(trackedPath ~= nil and trackedFiles[trackedPath] ~= nil, "tracked payload written")
+  trackedClient:cleanupExpired(1000)
+  assertEqual(trackedFiles[trackedPath], '{"password":"tracked-active-secret"}',
+    "tracked pending payload is not reclaimed as an orphan while active")
+end
+
+-- 9. OS-backed exclusive allocation retries collisions with fresh unique
+-- paths, waits for async allocation before writing secrets, and fails safely.
+do
+  local allocations, writes, runs, files = {}, {}, {}, {}
+  local client = AuthClient.new({
+    allocateExclusive = function(path, callback)
+      allocations[#allocations + 1] = { path = path, callback = callback }
+      if #allocations == 1 then
+        callback({ exitCode = 1, timedOut = false, stdout = "", stderr = "exists" })
+      else
+        files[path] = ""
+        callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+      end
+      return true
+    end,
+    run = function(argv, callback)
+      runs[#runs + 1] = { argv = argv, callback = callback }
+      return true
+    end,
+    writeFile = function(path, content)
+      writes[#writes + 1] = { path = path, content = content }
+      files[path] = content
+      return true
+    end,
+    removeFile = function(path) files[path] = nil; return true end,
+    dataDir = "/data/exclusive-observer",
+    clock = function() return 1000 end,
+  })
+  local outcome = nil
+  client:login("http://127.0.0.1:20128", "exclusive-login-secret", function(result)
+    outcome = result
+  end)
+  assertEqual(#allocations, 2, "exclusive collision retries with a fresh path")
+  assertTrue(allocations[1].path ~= allocations[2].path, "collision path is not reused")
+  assertEqual(#writes, 1, "secret written only after exclusive allocation succeeds")
+  assertEqual(writes[1].path, allocations[2].path, "secret written to allocated path")
+  assertEqual(files[allocations[1].path], nil, "collision path never written")
+  assertEqual(#runs, 1, "curl launches after exclusive allocation")
+  assertEqual(runs[1].argv[1], "curl", "curl still invoked directly")
+  runs[1].callback({
+    exitCode = 0,
+    timedOut = false,
+    stdout = "HTTP/1.1 200 OK\r\nSet-Cookie: auth_token=exclusive-cookie; Path=/\r\n\r\n{}",
+    stderr = "",
+  })
+  assertEqual(outcome.outcome, "success", "exclusive allocation login succeeds")
+  assertEqual(files[allocations[2].path], nil, "allocated payload cleaned after callback")
+
+  local allocCallback = nil
+  local asyncWrites, asyncRuns = 0, 0
+  local asyncClient = AuthClient.new({
+    allocateExclusive = function(_, callback)
+      allocCallback = callback
+      return true
+    end,
+    run = function() asyncRuns = asyncRuns + 1; return true end,
+    writeFile = function() asyncWrites = asyncWrites + 1; return true end,
+    removeFile = function() return true end,
+    dataDir = "/data/exclusive-async",
+    clock = function() return 1100 end,
+  })
+  asyncClient:login("http://127.0.0.1:20128", "async-exclusive-secret", function() end)
+  assertEqual(asyncWrites, 0, "async allocation does not write before callback")
+  assertEqual(asyncRuns, 0, "async allocation does not launch curl before callback")
+  allocCallback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+  assertEqual(asyncWrites, 1, "async allocation callback writes payload")
+  assertEqual(asyncRuns, 1, "async allocation callback launches curl")
+
+  local failedOutcome = nil
+  local failedWrites, failedRuns = 0, 0
+  local failedClient = AuthClient.new({
+    allocateExclusive = function(_, callback)
+      callback({ exitCode = 1, timedOut = true, stdout = "", stderr = "" })
+      return true
+    end,
+    run = function() failedRuns = failedRuns + 1; return true end,
+    writeFile = function() failedWrites = failedWrites + 1; return true end,
+    removeFile = function() return true end,
+    dataDir = "/data/exclusive-fail",
+    clock = function() return 1200 end,
+  })
+  failedClient:login("http://127.0.0.1:20128", "failed-exclusive-secret", function(result)
+    failedOutcome = result
+  end)
+  assertEqual(failedOutcome.outcome, "connection_error", "timed-out allocation fails safely")
+  assertEqual(failedWrites, 0, "timed-out allocation writes no secret")
+  assertEqual(failedRuns, 0, "timed-out allocation launches no curl")
 end
 
 print("auth client tests passed")

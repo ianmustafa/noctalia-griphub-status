@@ -36,6 +36,19 @@ local authClient = AuthClient.new({
     if type(noctalia.fileExists) ~= "function" then return nil end
     return noctalia.fileExists(path)
   end,
+  allocateExclusive = function(path, callback)
+    return run({
+      "/bin/sh", "-c", 'umask 077; set -C; : > "$1"', "sh", path,
+    }, callback, 5000)
+  end,
+  listDir = function(path)
+    if type(noctalia.listDir) ~= "function" then return nil, "unavailable" end
+    return noctalia.listDir(path)
+  end,
+  fileInfo = function(path)
+    if type(noctalia.fileInfo) ~= "function" then return nil, "unavailable" end
+    return noctalia.fileInfo(path)
+  end,
   dataDir = dataDir,
   clock = function() return os.time() end,
 })

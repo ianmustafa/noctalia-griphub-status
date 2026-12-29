@@ -246,6 +246,8 @@ function M.new(adapters)
   local guardWriteFailedScopes = {}
   local scopeReplacementToken = {}
   local replacementTokenSeq = 0
+  local pendingReplacementLogins = {}
+  local guardFallbackEraseTokens = {}
   local pendingEraseCounts = {}
   local rateLimitedUntil = {}
   local rateLimitReason = {}
@@ -254,6 +256,15 @@ function M.new(adapters)
     replacementTokenSeq = replacementTokenSeq + 1
     scopeReplacementToken[scope] = replacementTokenSeq
     return replacementTokenSeq
+  end
+
+  local function recordRateLimit(scope, untilTime, reason)
+    if type(scope) ~= "string" or scope == "" or untilTime == nil then return end
+    local existing = rateLimitedUntil[scope]
+    if existing == nil or untilTime > existing then
+      rateLimitedUntil[scope] = untilTime
+      rateLimitReason[scope] = reason or rateLimitReason[scope]
+    end
   end
 
   local function incPendingErase(scope)
@@ -537,7 +548,7 @@ function M.new(adapters)
     end
   end
 
-  function self:clearFailedErase(scope, silent, clearSuperseded)
+  function self:clearFailedErase(scope, silent, clearSuperseded, suppressUi)
     if type(scope) ~= "string" or scope == "" then return false end
     removeEraseTombstone(scope)
     local eraseCleared = tombstoneState(scope) == "absent"
@@ -562,7 +573,7 @@ function M.new(adapters)
       guardWriteFailedScopes[scope] = nil
     end
     if not eraseCleared then
-      if self.auth_mode == "password" and self.base_url == scope then
+      if not suppressUi and self.auth_mode == "password" and self.base_url == scope then
         self.storage_status = "failed"
         local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
         self.storage_warning = guardedStorageWarning(true, saveGuard, self.storage_warning)
@@ -571,7 +582,7 @@ function M.new(adapters)
       return false
     end
     local changed = false
-    if self.auth_mode == "password" and self.base_url == scope then
+    if not suppressUi and self.auth_mode == "password" and self.base_url == scope then
       local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
       if saveGuard then
         self.storage_status = "failed"
@@ -598,26 +609,41 @@ function M.new(adapters)
     return eraseCleared and supersededCleared
   end
 
-  function self:ensureSupersededGuard(scope)
+  function self:ensureSupersededGuard(scope, token)
     if type(scope) ~= "string" or scope == "" then return false end
     supersededScopes[scope] = true
+    local currentToken = token
+    if currentToken == nil then
+      currentToken = scopeReplacementToken[scope]
+      if currentToken == nil then currentToken = bumpReplacementToken(scope) end
+    end
     if writeSupersededMarker(scope) then return true end
     guardWriteFailedScopes[scope] = true
-    local erasePending = (pendingEraseCounts[scope] or 0) > 0
+    local eraseToken = currentToken
     if type(secretStore.erase) == "function" then
-      if not erasePending then
+      if guardFallbackEraseTokens[scope] ~= eraseToken then
+        guardFallbackEraseTokens[scope] = eraseToken
         enqueueSecretOp("erase", scope, nil, function(result, accepted, skipped)
+          if guardFallbackEraseTokens[scope] == eraseToken then
+            guardFallbackEraseTokens[scope] = nil
+          end
           if skipped then return end
           if accepted == false then result = { ok = false } end
+          if scopeReplacementToken[scope] ~= eraseToken then return end
           if type(result) == "table" and result.ok == true then
             self:clearFailedErase(scope, true, true)
+            self:resumePendingReplacement(scope, eraseToken)
           else
             failedEraseScopes[scope] = true
             writeEraseTombstone(scope)
             if self.auth_mode == "password" and self.base_url == scope then
               local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
               self.storage_warning = guardedStorageWarning(true, saveGuard, self.storage_warning)
-              self:emit()
+              if pendingReplacementLogins[scope] ~= nil then
+                self:waitForReplacementGuard()
+              else
+                self:emit()
+              end
             end
           end
         end)
@@ -626,18 +652,44 @@ function M.new(adapters)
       failedEraseScopes[scope] = true
       writeEraseTombstone(scope)
     end
+    if not supersededScopes[scope] and guardWriteFailedScopes[scope] ~= true then
+      return true
+    end
     if self.auth_mode == "password" and self.base_url == scope then
       local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
-      self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true, saveGuard, self.storage_warning)
-      self:emit()
+      self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true,
+        saveGuard, self.storage_warning)
     end
     return false
   end
 
   function self:acceptReplacementGuard(scope)
-    if type(scope) ~= "string" or scope == "" then return false end
-    bumpReplacementToken(scope)
-    return self:ensureSupersededGuard(scope)
+    if type(scope) ~= "string" or scope == "" then return false, nil end
+    local token = bumpReplacementToken(scope)
+    local settled = self:ensureSupersededGuard(scope, token)
+    return settled, token
+  end
+
+  function self:waitForReplacementGuard()
+    if failedEraseScopes[self.base_url] == true then
+      self:setState("storage_error", "Could not secure the saved password change")
+    else
+      self:setState("connecting", "Waiting for credential storage")
+    end
+  end
+
+  function self:resumePendingReplacement(scope, token)
+    local pending = pendingReplacementLogins[scope]
+    if pending == nil or pending.token ~= token then return end
+    if scopeReplacementToken[scope] ~= token then
+      pendingReplacementLogins[scope] = nil
+      return
+    end
+    pendingReplacementLogins[scope] = nil
+    if scope ~= self.base_url then return end
+    if self.currentPassword ~= pending.password then return end
+    self.loginInFlight = false
+    self:startLogin(pending.password, self.generation, pending.manual)
   end
 
   function self:dropQueuedSecretLoads()
@@ -840,6 +892,14 @@ function M.new(adapters)
   end
 
   function self:startLogin(password, generation, manual)
+    if pendingReplacementLogins[self.base_url] ~= nil then
+      self.loginInFlight = false
+      self.pendingAuthAt = nil
+      self.pendingAuthRestart = false
+      self.pendingAuthOp = nil
+      self:waitForReplacementGuard()
+      return
+    end
     local rateDeadline = self:rateLimitDeadline(self.base_url)
     if rateDeadline ~= nil then
       self.loginInFlight = false
@@ -883,11 +943,8 @@ function M.new(adapters)
           end
           delay = math.min(delay, 3600)
           local untilTime = self:now() + delay
-          if rateLimitedUntil[loginScope] == nil or untilTime > rateLimitedUntil[loginScope] then
-            rateLimitedUntil[loginScope] = untilTime
-            rateLimitReason[loginScope] = (type(result) == "table" and result.reason)
-              or "Too many login attempts; try again later"
-          end
+          recordRateLimit(loginScope, untilTime, (type(result) == "table" and result.reason)
+            or "Too many login attempts; try again later")
         end
         self:maybeRunPendingAuthOp()
         return
@@ -930,7 +987,7 @@ function M.new(adapters)
           local tokenAtStore = scopeReplacementToken[scope]
           if tokenAtStore == nil then tokenAtStore = bumpReplacementToken(scope) end
           if supersededScopes[scope] then
-            self:ensureSupersededGuard(scope)
+            self:ensureSupersededGuard(scope, tokenAtStore)
           end
           if hadStorageWarning then
             local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
@@ -945,9 +1002,10 @@ function M.new(adapters)
             local function onStored(storeResult)
               if scopeReplacementToken[scope] ~= tokenAtStore then return end
               local isCurrent = scope == self.base_url
+              local canUpdateUI = isCurrent and self.auth_mode == "password" and self.remember_password == true
               if type(storeResult) == "table" and storeResult.ok == true then
-                local cleared = self:clearFailedErase(scope, true, true)
-                if isCurrent then
+                local cleared = self:clearFailedErase(scope, true, true, not canUpdateUI)
+                if canUpdateUI then
                   self.credentialStored = true
                   self.remembered = true
                   if cleared then
@@ -964,7 +1022,7 @@ function M.new(adapters)
                 failedSaveScopes[scope] = true
                 supersededScopes[scope] = true
                 if not writeSupersededMarker(scope) then guardWriteFailedScopes[scope] = true end
-                if isCurrent then
+                if canUpdateUI then
                   local eraseGuard = failedEraseScopes[scope] == true
                   self.credentialStored = false
                   self.remembered = false
@@ -972,13 +1030,17 @@ function M.new(adapters)
                   self.storage_warning = guardedStorageWarning(eraseGuard, true, self.storage_warning)
                 end
               end
-              if isCurrent then self:emit() end
+              if canUpdateUI then self:emit() end
             end
             enqueueSecretOp("store", scope, password, function(storeResult, accepted, skipped)
               if skipped then return end
               if accepted == false then storeResult = { ok = false } end
               onStored(storeResult)
-            end)
+            end, {
+              shouldSkip = function()
+                return scopeReplacementToken[scope] ~= tokenAtStore
+              end,
+            })
           else
             failedSaveScopes[scope] = true
             supersededScopes[scope] = true
@@ -1020,10 +1082,12 @@ function M.new(adapters)
         end
         if shouldErase then
           local scope = self.base_url
+          local eraseToken = scopeReplacementToken[scope]
           writeEraseTombstone(scope)
           enqueueSecretOp("erase", scope, nil, function(eraseResult, accepted, skipped)
             if skipped then return end
             if accepted == false then eraseResult = { ok = false } end
+            if scopeReplacementToken[scope] ~= eraseToken then return end
             if type(eraseResult) == "table" and eraseResult.ok == true then
               self:clearFailedErase(scope, nil, true)
             else
@@ -1037,8 +1101,11 @@ function M.new(adapters)
         self:setState("connection_error", reason)
         self:scheduleRetry(retryAfter)
         if rateLimited and self.retry_at ~= nil and self.retry_at > self:now() then
-          rateLimitedUntil[loginScope] = self.retry_at
-          rateLimitReason[loginScope] = reason
+          recordRateLimit(loginScope, self.retry_at, reason)
+          local longest = rateLimitedUntil[loginScope]
+          if loginScope == self.base_url and longest ~= nil and longest > self.retry_at then
+            self.retry_at = longest
+          end
         end
       end
     end
@@ -1247,8 +1314,18 @@ function M.new(adapters)
       self.currentPassword = previousPassword
       self.currentPasswordManual = previousManual == true
       self.storage_status = "not_requested"
-      self:acceptReplacementGuard(self.base_url)
-      self:startLogin(previousPassword, generation, self.currentPasswordManual)
+      local settled, guardToken = self:acceptReplacementGuard(self.base_url)
+      if settled then
+        pendingReplacementLogins[self.base_url] = nil
+        self:startLogin(previousPassword, generation, self.currentPasswordManual)
+      else
+        pendingReplacementLogins[self.base_url] = {
+          password = previousPassword,
+          manual = self.currentPasswordManual,
+          token = guardToken,
+        }
+        self:waitForReplacementGuard()
+      end
       return
     end
 
@@ -1309,7 +1386,26 @@ function M.new(adapters)
         self.storage_warning = nil
       end
       self:clearRetry()
-      self:startLogin(self.currentPassword, generation, self.currentPasswordManual)
+      local guardToken = scopeReplacementToken[self.base_url]
+      local needsGuardSettlement = supersededScopes[self.base_url] == true
+        or markerGuard or guardWriteFailedScopes[self.base_url] == true
+        or failedEraseScopes[self.base_url] == true
+      local settled = true
+      if needsGuardSettlement then
+        if guardToken == nil then guardToken = bumpReplacementToken(self.base_url) end
+        settled = self:ensureSupersededGuard(self.base_url, guardToken)
+      end
+      if settled then
+        pendingReplacementLogins[self.base_url] = nil
+        self:startLogin(self.currentPassword, generation, self.currentPasswordManual)
+      else
+        pendingReplacementLogins[self.base_url] = {
+          password = self.currentPassword,
+          manual = self.currentPasswordManual,
+          token = guardToken,
+        }
+        self:waitForReplacementGuard()
+      end
       return
     end
 
@@ -1461,8 +1557,20 @@ function M.new(adapters)
     else
       self.storage_warning = nil
     end
-    self:acceptReplacementGuard(self.base_url)
-    self:startLogin(password, generation, true)
+    local settled, guardToken = self:acceptReplacementGuard(self.base_url)
+    if settled then
+      pendingReplacementLogins[self.base_url] = nil
+      self:startLogin(password, generation, true)
+    else
+      pendingReplacementLogins[self.base_url] = {
+        password = password,
+        manual = true,
+        token = guardToken,
+      }
+      self.loginInFlight = false
+      self.pendingAuthAt = nil
+      self:waitForReplacementGuard()
+    end
     return true
   end
 
@@ -1666,6 +1774,7 @@ function M.new(adapters)
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
     bumpReplacementToken(self.base_url)
+    pendingReplacementLogins[self.base_url] = nil
     self:clearRetry()
     self.cliToken = nil
     self.remembered = false
@@ -1694,10 +1803,12 @@ function M.new(adapters)
       self:emit()
     end
     if shouldErase then
+      local eraseToken = scopeReplacementToken[scope]
       writeEraseTombstone(scope)
       enqueueSecretOp("erase", scope, nil, function(result, accepted, skipped)
         if skipped then return end
         if accepted == false then result = { ok = false } end
+        if scopeReplacementToken[scope] ~= eraseToken then return end
         if type(result) == "table" and result.ok == true then
           self:clearFailedErase(scope, nil, true)
         else
@@ -1761,6 +1872,7 @@ function M.new(adapters)
 
   function self:stop()
     self.generation = self.generation + 1
+    pendingReplacementLogins[self.base_url] = nil
     self:dropQueuedSecretLoads()
     self.credential_epoch = self.credential_epoch + 1
     self.loginInFlight = false

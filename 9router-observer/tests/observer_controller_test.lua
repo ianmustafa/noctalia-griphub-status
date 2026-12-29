@@ -2736,8 +2736,8 @@ do
   assertEqual(#writeFail.loadCalls, 1, "in-memory superseded guard blocks same-run keyring reload")
   assertEqual(writeFail.loginCalls[3].password, "superseded-write-fail-new-secret",
     "replacement preserved even when marker write fails")
-  assertTrue(contains(writeFail.controller:getState().storage_warning, "save password"),
-    "in-memory guard keeps save warning visible")
+  assertEqual(writeFail.controller:getState().storage_warning, nil,
+    "confirmed old erasure clears stale save warning on recovery")
   assertSecretsAbsent(writeFail.emits, {
     "superseded-write-fail-old-secret", "superseded-write-fail-new-secret",
     "raw-superseded-write-fail", "auth_token=write-fail-old-cookie", "auth_token=write-fail-new-cookie",
@@ -3298,6 +3298,311 @@ do
   assertEqual(bAfterStore.storage_warning, bBeforeStore.storage_warning, "A store success does not update B warning")
   assertEqual(bAfterStore.remembered, bBeforeStore.remembered, "A store success does not update B remembered state")
   assertEqual(bAfterStore.updated_at, bBeforeStore.updated_at, "A store success does not emit a B state update")
+end
+
+-- 36. Guard settlement tokens and gating for fallback erases/queued stores,
+-- remember-off late stores, maximum cooldowns, and truthful guard failures.
+do
+  local A = "http://a.example:20128"
+
+  -- Fallback erase for B must not clear a newer C guard, and a queued B store
+  -- must skip once C has become the latest replacement for that scope.
+  local files = {}
+  local dataDir = "/data/observer-token-guard-test"
+  local stored = { [A] = "token-old-stored-secret" }
+  local storeCalls = {}
+  local eraseCallbacks = {}
+  local writeFailuresLeft = 1
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = dataDir,
+    writeFile = function(path, content)
+      if writeFailuresLeft > 0 then
+        writeFailuresLeft = writeFailuresLeft - 1
+        return false
+      end
+      files[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path)
+      files[path] = nil
+      return true
+    end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=token-old-cookie" })
+  -- B marker write fails -> fallback erase B remains pending and gates B login.
+  assertTrue(h.controller:login("token-b-replacement"), "B replacement accepted")
+  assertEqual(#eraseCallbacks, 1, "B fallback erase queued")
+  assertEqual(#h.loginCalls, 1, "B login gated while guard erase pending")
+  assertEqual(h.controller:getState().status, "connecting", "B gated waiting state")
+  -- C accepted while B fallback erase still pending; marker write now succeeds.
+  assertTrue(h.controller:login("token-c-replacement"), "C replacement accepted during B guard erase")
+  assertEqual(#h.loginCalls, 2, "C login starts after durable C marker")
+  assertEqual(h.loginCalls[2].password, "token-c-replacement", "C login uses C password")
+  local function markerCount()
+    local count = 0
+    for path in pairs(files) do
+      if path:find(".superseded-", 1, true) then count = count + 1 end
+    end
+    return count
+  end
+  assertEqual(markerCount(), 1, "C durable guard marker present")
+  eraseCallbacks[1].callback({ ok = true })
+  assertEqual(markerCount(), 1, "stale B fallback erase does not clear newer C guard")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=token-c-cookie" })
+  assertEqual(#storeCalls, 1, "C store runs")
+  assertEqual(storeCalls[1].secret, "token-c-replacement", "only C store dispatched, stale B skipped")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(markerCount(), 0, "confirmed C store clears C guard")
+
+  -- Queued B store behind an active erase is skipped after C becomes latest,
+  -- and the stale erase cannot clear C's guard.
+  local files2 = {}
+  local dataDir2 = "/data/observer-skip-stale-store-test"
+  local stored2 = { [A] = "skip-old-secret" }
+  local storeCalls2 = {}
+  local eraseCallbacks2 = {}
+  local h2 = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 200,
+    files = files2,
+    dataDir = dataDir2,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = stored2[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls2[#storeCalls2 + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCallbacks2[#eraseCallbacks2 + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h2.controller:start()
+  h2.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=skip-old-cookie" })
+  h2.controller:logout()
+  assertEqual(#eraseCallbacks2, 1, "logout erase active")
+  assertTrue(h2.controller:login("skip-b-secret"), "B replacement accepted during logout erase")
+  h2.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=skip-b-cookie" })
+  assertEqual(#storeCalls2, 0, "B store queued behind active erase")
+  assertTrue(h2.controller:login("skip-c-secret"), "C replacement accepted while B store queued")
+  assertEqual(#h2.loginCalls, 3, "C login dispatched")
+  eraseCallbacks2[1].callback({ ok = true })
+  assertEqual(#storeCalls2, 0, "queued stale B store skipped once C is latest")
+  h2.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=skip-c-cookie" })
+  assertEqual(#storeCalls2, 1, "C store dispatched")
+  assertEqual(storeCalls2[1].secret, "skip-c-secret", "C store uses C credential")
+  local markerCount2 = 0
+  for path in pairs(files2) do
+    if path:find(".superseded-", 1, true) then markerCount2 = markerCount2 + 1 end
+  end
+  assertEqual(markerCount2, 1, "stale logout erase does not clear C guard")
+  storeCalls2[1].callback({ ok = true })
+  local markersAfterC = 0
+  for path in pairs(files2) do
+    if path:find(".superseded-", 1, true) then markersAfterC = markersAfterC + 1 end
+  end
+  assertEqual(markersAfterC, 0, "C store clears C guard")
+
+  -- Marker failure gates replacement while fallback erase is pending; confirmed
+  -- erase resumes the preserved replacement login. Failed erase surfaces a
+  -- truthful persistent warning and remains gated.
+  local gatedFiles = {}
+  local gatedDir = "/data/observer-guard-gated-test"
+  local gatedStored = { [A] = "gated-old-secret" }
+  local gatedEraseCallbacks = {}
+  local gated = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 300,
+    files = gatedFiles,
+    dataDir = gatedDir,
+    writeFile = function() return false end,
+    readFile = function(path)
+      if gatedFiles[path] == nil then return nil, "not found" end
+      return gatedFiles[path]
+    end,
+    fileExists = function(path) return gatedFiles[path] ~= nil end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = gatedStored[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      gatedStored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      gatedEraseCallbacks[#gatedEraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  gated.controller:start()
+  gated.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=gated-old-cookie" })
+  assertTrue(gated.controller:login("gated-replacement-secret"), "gated replacement accepted")
+  assertEqual(#gated.loginCalls, 1, "replacement login waits for guard confirmation")
+  assertEqual(#gatedEraseCallbacks, 1, "fallback erase started")
+  local gatedState = gated.controller:getState()
+  assertEqual(gatedState.status, "connecting", "pending guard reports connecting wait")
+  assertTrue(contains(gatedState.storage_warning or "", "save password"), "pending guard warning visible")
+  gated.controller:onResume()
+  gated.controller:refresh()
+  assertEqual(#gated.loginCalls, 1, "wake and refresh cannot bypass pending guard gate")
+  gatedStored[A] = nil
+  gatedEraseCallbacks[1].callback({ ok = true })
+  assertEqual(#gated.loginCalls, 2, "confirmed erase resumes preserved replacement login")
+  assertEqual(gated.loginCalls[2].password, "gated-replacement-secret", "resumed login uses replacement")
+  gated.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=gated-new-cookie" })
+  assertEqual(gated.controller:getState().status, "connected", "resumed replacement connects")
+
+  local failFiles = {}
+  local failStored = { [A] = "guard-fail-old-secret" }
+  local failEraseCallback = nil
+  local failWrites = true
+  local failH = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 400,
+    files = failFiles,
+    dataDir = "/data/observer-guard-fail-gated-test",
+    writeFile = function(path, content)
+      if failWrites then return false end
+      failFiles[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if failFiles[path] == nil then return nil, "not found" end
+      return failFiles[path]
+    end,
+    fileExists = function(path) return failFiles[path] ~= nil end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = failStored[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      failStored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+    eraseHandler = function(_, callback)
+      failEraseCallback = callback
+      return true
+    end,
+  })
+  failH.controller:start()
+  failH.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=fail-old-cookie" })
+  failH.controller:login("guard-fail-replacement")
+  assertEqual(#failH.loginCalls, 1, "failed guard blocks replacement login")
+  failEraseCallback({ ok = false, error = "raw-guard-erase-fail" })
+  local failedGuardState = failH.controller:getState()
+  assertEqual(failedGuardState.status, "storage_error", "impossible guard reports storage error")
+  assertTrue(contains(failedGuardState.storage_warning or "", "save password"),
+    "impossible guard warning includes save failure")
+  assertTrue(contains(failedGuardState.storage_warning or "", "remove the remembered password"),
+    "impossible guard warning includes erase failure")
+  assertTrue(not contains(failedGuardState.storage_warning or "", "raw-guard-erase-fail"),
+    "impossible guard warning hides adapter detail")
+  assertEqual(#failH.loginCalls, 1, "failed guard does not submit replacement")
+  failWrites = false
+  failH.settings.refresh_seconds = 30
+  failH.controller:onConfigChanged()
+  assertEqual(#failH.loginCalls, 2, "durable marker retry unblocks preserved replacement login")
+  assertEqual(failH.loginCalls[2].password, "guard-fail-replacement", "unblocked login uses replacement")
+
+  -- Late store success after remember is turned off settles the scope guard but
+  -- does not update current UI state as remembered/saved.
+  local uiFiles = {}
+  local uiStoreCallback = nil
+  local ui = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 500,
+    files = uiFiles,
+    dataDir = "/data/observer-late-store-ui-test",
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = "late-ui-old-secret" })
+      return true
+    end,
+    storeHandler = function(_, _, callback)
+      uiStoreCallback = callback
+      return true
+    end,
+  })
+  ui.controller:start()
+  ui.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=late-ui-old-cookie" })
+  ui.controller:login("late-ui-replacement-secret")
+  ui.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=late-ui-pending-cookie" })
+  assertTrue(uiStoreCallback ~= nil, "late-ui store pending")
+  ui.settings.remember_password = false
+  ui.controller:onConfigChanged()
+  if #ui.loginCalls >= 3 then
+    ui.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=late-ui-off-cookie" })
+  end
+  local beforeLateStore = ui.controller:getState()
+  local emitsBefore = #ui.emits
+  uiStoreCallback({ ok = true })
+  local afterLateStore = ui.controller:getState()
+  local uiMarkerCount = 0
+  for path in pairs(uiFiles) do
+    if path:find(".superseded-", 1, true) then uiMarkerCount = uiMarkerCount + 1 end
+  end
+  assertEqual(uiMarkerCount, 0, "late store still settles scope guard with remember off")
+  assertEqual(afterLateStore.remembered, beforeLateStore.remembered, "late store does not mark remembered with remember off")
+  assertEqual(afterLateStore.storage_status, beforeLateStore.storage_status, "late store does not update storage status with remember off")
+  assertEqual(afterLateStore.storage_warning, beforeLateStore.storage_warning, "late store does not update warning with remember off")
+  assertEqual(afterLateStore.updated_at, beforeLateStore.updated_at, "late store does not emit B/settings UI update")
+  assertEqual(#ui.emits, emitsBefore, "late store with gated UI emits no state update")
+
+  -- Current 429 cannot shorten a longer cooldown recorded from a stale callback.
+  local rateSettings = config({ remember_password = true, base_url = A, refresh_seconds = 5 })
+  local rateH = newHarness({
+    config = rateSettings,
+    now = 100,
+    loadResult = { ok = true, secret = "max-cooldown-secret" },
+  })
+  rateH.controller:start()
+  assertEqual(#rateH.loginCalls, 1, "first rate-limit login dispatched")
+  rateSettings.refresh_seconds = 30
+  rateH.controller:onConfigChanged()
+  assertEqual(#rateH.loginCalls, 2, "reinit dispatches second login")
+  rateH.loginCalls[1].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 120,
+  })
+  rateH.loginCalls[2].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 30,
+  })
+  assertEqual(rateH.controller:getState().status, "connection_error", "shorter current 429 stays limited")
+  rateH.setNow(150)
+  rateH.controller:tick()
+  assertEqual(#rateH.loginCalls, 2, "current shorter 429 does not overwrite longer stale cooldown")
+  rateH.setNow(220)
+  rateH.controller:tick()
+  assertEqual(#rateH.loginCalls, 3, "retry starts at longest recorded cooldown")
 end
 
 print("observer controller setup and auth state tests passed")

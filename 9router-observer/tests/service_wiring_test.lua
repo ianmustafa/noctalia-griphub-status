@@ -69,7 +69,10 @@ noctalia = {
   runAsync = function(argv, callback, timeoutMs)
     runCalls[#runCalls + 1] = { argv = argv, timeout = timeoutMs }
     if type(callback) ~= "function" then return true end
-    if argv[1] == "curl" then
+    if argv[1] == "/bin/sh" and argv[2] == "-c" then
+      if type(argv[5]) == "string" then files[argv[5]] = "" end
+      callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+    elseif argv[1] == "curl" then
       callback({
         exitCode = 0,
         timedOut = false,
@@ -95,11 +98,15 @@ assertEqual(initial.reason, "Enter a password to connect", "initial reason")
 noctalia.state.set("9router-observer.command", { action = "login", password = "wiring-secret-password" })
 local final = state["9router-observer.status"]
 assertEqual(final.status, "connected", "service handles panel login command")
-assertEqual(#runCalls, 1, "service runs one login process")
-assertEqual(runCalls[1].argv[1], "curl", "service launches curl")
-assertTrue(runCalls[1].timeout ~= nil, "service passes a bounded timeout")
-assertTrue(not contains(table.concat(runCalls[1].argv, " "), "wiring-secret-password"), "password absent from argv")
-assertTrue(not contains(table.concat(runCalls[1].argv, " "), "wired-cookie"), "cookie absent from argv")
+assertEqual(#runCalls, 2, "service runs exclusive allocation then one login process")
+assertEqual(runCalls[1].argv[1], "/bin/sh", "service allocates temp file with shell noclobber")
+assertTrue(contains(runCalls[1].argv[3] or "", "set -C"), "allocation uses no-clobber exclusive create")
+assertEqual(runCalls[2].argv[1], "curl", "service launches curl")
+assertTrue(runCalls[2].timeout ~= nil, "service passes a bounded timeout")
+for _, call in ipairs(runCalls) do
+  assertTrue(not contains(table.concat(call.argv, " "), "wiring-secret-password"), "password absent from argv")
+  assertTrue(not contains(table.concat(call.argv, " "), "wired-cookie"), "cookie absent from argv")
+end
 assertEqual(state["9router-observer.command"].action, "idle", "login command is consumed")
 local published = table.concat({
   final.status or "",

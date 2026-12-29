@@ -65,7 +65,10 @@ noctalia = {
   },
   runAsync = function(argv, callback, timeoutMs)
     runCalls[#runCalls + 1] = { argv = argv, timeout = timeoutMs }
-    if argv[1] == "secret-tool" and argv[2] == "lookup" then
+    if argv[1] == "/bin/sh" and argv[2] == "-c" then
+      if type(argv[5]) == "string" then files[argv[5]] = "" end
+      callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+    elseif argv[1] == "secret-tool" and argv[2] == "lookup" then
       callback({ exitCode = 0, timedOut = false, stdout = storedPassword .. "\n", stderr = "" })
     elseif argv[1] == "curl" then
       curlCount = curlCount + 1
@@ -104,7 +107,7 @@ local connected = state["9router-observer.status"]
 assertEqual(connected.status, "connected", "periodic update recovers remembered login")
 assertEqual(connected.storage_status, "saved", "stored password remains saved")
 assertEqual(connected.remembered, true, "remembered remains set")
-assertEqual(#runCalls, 3, "lookup plus two login attempts only")
+assertEqual(#runCalls, 5, "lookup plus allocation and curl for two login attempts")
 for _, call in ipairs(runCalls) do
   assertTrue(not (call.argv[1] == "secret-tool" and call.argv[2] == "store"), "remembered password is not saved again")
   assertTrue(not contains(table.concat(call.argv, " "), storedPassword), "stored password never in argv")
