@@ -557,6 +557,8 @@ function M.new(adapters)
   local streamSnapshotSince = nil
   local streamSnapshotSeq = 0
   local providerEventSeq = 0
+  local providerRemovedAt = {}
+  local activityReconcileNotBefore = nil
   local activityEpoch = 0
   local streamOutageRefreshRequested = false
   local usageFollowUpPending = false
@@ -915,11 +917,19 @@ function M.new(adapters)
 
   local function requestUsageReconciliation()
     if session == nil then return end
+    local current = now()
+    -- Ambiguous provider/REST ordering schedules at most one reconciliation
+    -- per polling interval so a burst of named events cannot force a fresh
+    -- five-period stats cycle on every update tick.
+    if activityReconcileNotBefore ~= nil
+      and current < activityReconcileNotBefore then
+      return
+    end
+    activityReconcileNotBefore = current + pollSeconds()
     if usageCycleActive then
       usageFollowUpPending = true
-    else
-      local current = now()
-      if nextUsageAt == nil or nextUsageAt > current then nextUsageAt = current end
+    elseif nextUsageAt == nil or nextUsageAt > current then
+      nextUsageAt = current
     end
   end
 
@@ -1081,7 +1091,7 @@ function M.new(adapters)
   -- providers the event removed must not be resurrected. Unknown/blank
   -- providers stay conservative because 9Router omits falsy providers from
   -- its activity event.
-  local function filteredActivitySnapshot(data, providers)
+  local function filteredActivitySnapshot(data, providers, providerSeqAtDispatch)
     if type(data) ~= "table" then return nil end
     local filtered = {}
     if data.activeRequests ~= nil then
@@ -1101,7 +1111,15 @@ function M.new(adapters)
           local row = items[index]
           local provider = tostring(row.provider or "")
           local normalized = provider:lower()
-          if provider == "" or normalized == "unknown" or activeSet[normalized] then
+          -- A provider removed and re-added after this REST request
+          -- dispatched is ambiguous: its older REST model row could belong to
+          -- a finished request from before the removal. Wait for fresh
+          -- reconciliation instead of resurrecting that old model.
+          local removedSinceDispatch = providerSeqAtDispatch ~= nil
+            and providerRemovedAt[normalized] ~= nil
+            and providerRemovedAt[normalized] > providerSeqAtDispatch
+          if (provider == "" or normalized == "unknown" or activeSet[normalized])
+            and not removedSinceDispatch then
             rows[#rows + 1] = row
           end
         end
@@ -1683,6 +1701,7 @@ function M.new(adapters)
       local activitySeqAtDispatch = nil
       local providerSeqAtDispatch = nil
       local activityEpochAtDispatch = nil
+      local requestStartedAt = nil
       local request = {
         url = state.base_url .. "/api/usage/stats?period=" .. period,
         method = "GET",
@@ -1693,6 +1712,20 @@ function M.new(adapters)
         if finished then return end
         finished = true
         if gen ~= generation or sgen ~= statsGeneration then return end
+        if requestStartedAt ~= nil
+          and now() - requestStartedAt > REQUEST_TIMEOUT_SECONDS then
+          -- A callback arriving after its own 35 s deadline but before the
+          -- update watchdog tick is still a timeout: never apply fresh totals
+          -- or a stale 401/403 session loss from the expired request.
+          statsGeneration = statsGeneration + 1
+          usageCycleActive = false
+          usageRequestStartedAt = nil
+          usageActiveHandle = nil
+          usageRetryDelay = 0
+          scheduleUsageFailure("Timed out waiting for usage data", true, now())
+          changed()
+          return
+        end
         usageRequestStartedAt = nil
         usageActiveHandle = nil
         local code = responseCode(response)
@@ -1742,7 +1775,8 @@ function M.new(adapters)
             -- active rows for the remaining providers, discard its older
             -- recent-feed view conservatively, and schedule a fresh REST
             -- reconciliation so the detail ordering becomes unambiguous.
-            applyActivitySnapshot(filteredActivitySnapshot(decoded, state.active_providers), false)
+            applyActivitySnapshot(filteredActivitySnapshot(decoded, state.active_providers,
+              providerSeqAtDispatch), false)
             requestUsageReconciliation()
           else
             applyActivitySnapshot(decoded, false)
@@ -1757,6 +1791,7 @@ function M.new(adapters)
           return gen == generation and sgen == statsGeneration and not stopped
         end,
         function(startedAt, handle)
+          requestStartedAt = startedAt
           usageRequestStartedAt = startedAt
           usageActiveHandle = handle
           activitySeqAtDispatch = streamSnapshotSeq
@@ -1853,9 +1888,26 @@ function M.new(adapters)
             kept[#kept + 1] = request
           end
         end
+        local previousKnown = {}
+        for _, provider in ipairs(state.active_providers) do
+          if type(provider) == "string" and provider ~= "" then
+            previousKnown[provider:lower()] = true
+          end
+        end
+        for _, request in ipairs(state.active_requests) do
+          local provider = tostring(request.provider or ""):lower()
+          if provider ~= "" and provider ~= "unknown" then
+            previousKnown[provider] = true
+          end
+        end
+        providerEventSeq = providerEventSeq + 1
+        for normalized in pairs(previousKnown) do
+          if not activeSet[normalized] then
+            providerRemovedAt[normalized] = providerEventSeq
+          end
+        end
         state.active_requests = kept
         state.active_providers = providers
-        providerEventSeq = providerEventSeq + 1
         changed()
         return
       end
@@ -1972,6 +2024,7 @@ function M.new(adapters)
     streamOutageRefreshRequested = false
     usageFollowUpPending = false
     quotaFollowUpPending = false
+    activityReconcileNotBefore = nil
     streamRetryDelay = 0
     usageRetrying = false
     quotasRetrying = false
@@ -2001,6 +2054,7 @@ function M.new(adapters)
     quotasRetrying = false
     usageFollowUpPending = false
     quotaFollowUpPending = false
+    activityReconcileNotBefore = nil
     usageCycleActive = false
     usageRequestStartedAt = nil
     quotaCycleActive = false
@@ -2020,6 +2074,7 @@ function M.new(adapters)
     streamOutageRefreshRequested = false
     usageFollowUpPending = false
     quotaFollowUpPending = false
+    activityReconcileNotBefore = nil
     streamRetryDelay = 0
     usageRetrying = false
     quotasRetrying = false
@@ -2052,6 +2107,7 @@ function M.new(adapters)
     streamOutageRefreshRequested = false
     usageFollowUpPending = false
     quotaFollowUpPending = false
+    activityReconcileNotBefore = nil
     streamRetryDelay = 0
     usageRetrying = false
     quotasRetrying = false

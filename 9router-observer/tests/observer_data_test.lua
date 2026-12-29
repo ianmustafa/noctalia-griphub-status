@@ -2801,4 +2801,221 @@ do
     "ambiguous provider/REST ordering schedules a fresh REST reconciliation")
 end
 
+-- 41. A provider removed then re-added between REST dispatch and response must
+-- not restore an older finished-model row from that ambiguous REST response;
+-- a fresh reconciliation response can restore the new remaining model.
+do
+  local h = newHarness({ now = 1300, config = { refresh_seconds = 2, busy_hold_seconds = 12 } })
+  local oldRow = { model = "removed-then-readded-old", provider = "openai", count = 1 }
+  local freshRow = { model = "fresh-readded-model", provider = "openai", count = 1 }
+  h.decoded["remove-readd-full"] = { activeRequests = { oldRow }, recentRequests = {} }
+  h.decoded["remove-readd-back"] = { "openai" }
+  h.decoded["remove-readd-gone"] = {}
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function sendStream(key, eventName)
+    if eventName ~= nil then stream.onLine("event: " .. eventName) end
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  local function body(total, active)
+    return {
+      totalRequests = total, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = active or {}, recentRequests = {}, byModel = {},
+    }
+  end
+  local function pending(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      if not calls[index].call.done then return calls[index].call end
+    end
+    return nil
+  end
+  local function respondAll(active, total)
+    for _, period in ipairs(ObserverData.PERIODS) do
+      local call = pending(period)
+      assertTrue(call ~= nil, "pending initial stats period " .. period)
+      call.done = true
+      call.callback({ ok = true, status = 200, body = body(total, active) })
+    end
+  end
+  respondAll({ oldRow }, 1)
+  sendStream("remove-readd-full")
+  sendStream("remove-readd-back", "activity")
+  local baseline = h.data:snapshot()
+  assertEqual(#baseline.active_requests, 1, "baseline provider row active")
+  assertEqual(baseline.active_requests[1].model, "removed-then-readded-old", "baseline model recorded")
+
+  h.setNow(1312)
+  h.data:update()
+  local todayCall = pending("today")
+  assertTrue(todayCall ~= nil, "next REST request dispatched before provider churn")
+  sendStream("remove-readd-gone", "activity")
+  local removed = h.data:snapshot()
+  assertEqual(#removed.active_requests, 0, "removing provider clears active row")
+  sendStream("remove-readd-back", "activity")
+  assertEqual(#h.data:snapshot().active_requests, 0, "re-adding provider does not resurrect cleared row by itself")
+
+  todayCall.done = true
+  todayCall.callback({ ok = true, status = 200, body = body(7, { oldRow }) })
+  local afterAmbiguous = h.data:snapshot()
+  assertEqual(afterAmbiguous.period_totals.today.requests, 7, "REST totals still update")
+  assertEqual(#afterAmbiguous.active_requests, 0,
+    "provider removed and re-added since dispatch excludes stale REST model row")
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do
+    local call = pending(period)
+    assertTrue(call ~= nil, "remaining stats period " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = body(8, {}) })
+  end
+  h.setNow(1313)
+  h.data:update()
+  local freshCall = pending("today")
+  assertTrue(freshCall ~= nil, "fresh reconciliation request starts after ambiguous restore")
+  freshCall.done = true
+  freshCall.callback({ ok = true, status = 200, body = body(9, { freshRow }) })
+  local recovered = h.data:snapshot()
+  assertEqual(#recovered.active_requests, 1, "fresh reconciliation restores active detail")
+  assertEqual(recovered.active_requests[1].model, "fresh-readded-model",
+    "fresh detail supersedes stale model once provider is stable")
+end
+
+-- 42. Repeated named-event churn during reconciliation is paced to the polling
+-- interval instead of launching a fresh five-period stats cycle every tick.
+do
+  local h = newHarness({ now = 3000, config = { refresh_seconds = 120 } })
+  local stream = nil
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  stream = h.streamCalls[1]
+  local function body(total)
+    return {
+      totalRequests = total, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    }
+  end
+  local function pending(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      if not calls[index].call.done then return calls[index].call end
+    end
+    return nil
+  end
+  local function respondCycle(total)
+    for _, period in ipairs(ObserverData.PERIODS) do
+      local call = pending(period)
+      if call == nil then return false end
+      call.done = true
+      call.callback({ ok = true, status = 200, body = body(total) })
+    end
+    return true
+  end
+  local function sendActivity(providers)
+    h.decoded["storm-" .. tostring(providers[1] or "none")] = providers
+    stream.onLine("event: activity")
+    stream.onLine("data: storm-" .. tostring(providers[1] or "none"))
+    stream.onLine("")
+  end
+  -- Prime an ambiguous initial stats cycle: dispatch first, then provider event.
+  assertTrue(respondCycle(1), "initial stats cycle responded")
+  sendActivity({ "openai" })
+  -- Trigger first ambiguity on an in-flight request via refresh.
+  assertTrue(h.data:refresh(), "refresh starts in-flight stats for event storm")
+  stream = h.streamCalls[#h.streamCalls]
+  sendActivity({ "antigravity" })
+  assertTrue(respondCycle(2), "ambiguous cycle responded once")
+  local statsBeforeStorm = #findHttp(h, function(request)
+    return request.url:find("/api/usage/stats?period=", 1, true) ~= nil
+  end)
+  for tick = 3001, 3006 do
+    h.setNow(tick)
+    h.data:update()
+    local today = pending("today")
+    if today ~= nil then
+      sendActivity(tick % 2 == 0 and { "openai" } or { "antigravity" })
+      assertTrue(respondCycle(3), "forced reconciliation cycle responded")
+    end
+  end
+  local statsAfterStorm = #findHttp(h, function(request)
+    return request.url:find("/api/usage/stats?period=", 1, true) ~= nil
+  end)
+  local added = statsAfterStorm - statsBeforeStorm
+  assertTrue(added <= 5, "event storm adds at most one five-period reconciliation in interval, added "
+    .. tostring(added))
+  local todayCalls = #findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end)
+  assertTrue(todayCalls <= 3, "event storm does not launch a today cycle every tick, got "
+    .. tostring(todayCalls))
+end
+
+-- 43. Usage response callbacks arriving after their own 35 s deadline but before
+-- the update watchdog tick are rejected as timeouts: a late 200 cannot commit
+-- fresh success and a late 401 cannot invalidate the session.
+do
+  local h = newHarness({ now = 5000 })
+  local unauthorized = {}
+  h.data:setOnUnauthorized(function(reason) unauthorized[#unauthorized + 1] = reason end)
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local lateSuccess = findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end)[1].call
+  h.setNow(5036)
+  lateSuccess.callback({ ok = true, status = 200, body = {
+    totalRequests = 9, totalCost = 0.9, totalPromptTokens = 90,
+    totalCompletionTokens = 45, totalCachedTokens = 0,
+    activeRequests = {}, recentRequests = {}, byModel = {},
+  } })
+  local lateState = h.data:snapshot()
+  assertNil(lateState.period_totals.today, "late usage 200 does not commit fresh totals")
+  assertEqual(lateState.usage_freshness, "unavailable", "late usage 200 leaves usage unavailable")
+  assertTrue(contains(lateState.usage_reason or "", "Timed out"), "late usage 200 records timeout reason")
+  assertEqual(lateState.reconnecting, true, "late usage 200 reports reconnecting")
+  assertEqual(#unauthorized, 0, "late usage 200 does not notify auth loss")
+  h.setNow(5038)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end), 2, "late usage timeout retries after initial backoff")
+
+  local authH = newHarness({ now = 6000 })
+  local authUnauthorized = {}
+  authH.data:setOnUnauthorized(function(reason) authUnauthorized[#authUnauthorized + 1] = reason end)
+  authH.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local late401 = findHttp(authH, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end)[1].call
+  authH.setNow(6036)
+  late401.callback({ ok = true, status = 401, body = "denied" })
+  local lateAuthState = authH.data:snapshot()
+  assertEqual(#authUnauthorized, 0, "late usage 401 does not notify stale session loss")
+  assertEqual(lateAuthState.usage_freshness, "unavailable", "late usage 401 classified as timeout")
+  assertTrue(contains(lateAuthState.usage_reason or "", "Timed out"),
+    "late usage 401 records timeout rather than auth reason")
+  authH.setNow(6038)
+  authH.data:update()
+  assertEqual(#findHttp(authH, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end), 2, "late 401 session remains active and retries usage")
+
+  local boundary = newHarness({ now = 7000 })
+  boundary.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local atDeadline = findHttp(boundary, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end)[1].call
+  boundary.setNow(7035)
+  atDeadline.callback({ ok = true, status = 200, body = {
+    totalRequests = 3, totalCost = 0.3, totalPromptTokens = 30,
+    totalCompletionTokens = 15, totalCachedTokens = 0,
+    activeRequests = {}, recentRequests = {}, byModel = {},
+  } })
+  local boundaryState = boundary.data:snapshot()
+  assertEqual(boundaryState.period_totals.today.requests, 3, "callback at exact 35 s deadline is accepted")
+  assertEqual(boundaryState.period_freshness.today, "fresh", "deadline-boundary today period becomes fresh")
+  assertNil(boundaryState.usage_reason, "deadline-boundary callback is not classified as timeout")
+end
+
 print("observer data tests passed")
