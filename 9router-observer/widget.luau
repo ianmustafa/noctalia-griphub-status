@@ -87,8 +87,10 @@ local function apply(status)
 
   if overall == "connected" then
     busy = currentStatus.busy == true and not notLive
-    if type(currentStatus.display_model) == "string" and currentStatus.display_model ~= "" then
-      rawModel = currentStatus.display_model
+    local preferredModel = currentStatus.display_model
+    if notLive then preferredModel = currentStatus.last_model end
+    if type(preferredModel) == "string" and preferredModel ~= "" then
+      rawModel = preferredModel
     elseif type(currentStatus.last_model) == "string" and currentStatus.last_model ~= "" then
       rawModel = currentStatus.last_model
     end

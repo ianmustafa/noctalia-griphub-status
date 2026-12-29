@@ -550,6 +550,34 @@ assertTrue(reconnectingFreshText:find("Request in flight", 1, true) == nil,
 assertTrue(reconnectingFreshText:find("ACTIVE NOW", 1, true) == nil,
   "reconnecting panel hides active request list")
 
+-- Masked REST fallback active display_model must not leak into the hero.
+resetOutputs()
+local maskedFallbackState = {
+  status = "connected", base_url = "https://vps.example:20128",
+  auth_mode = "password", remember_password = false, show_model_label = true,
+  busy = true, display_model = "fallback-active-model",
+  last_model = "vendor/genuine-last-model", last_provider = "vendor",
+  last_timestamp = recentIso, last_fetch_at = os.time(),
+  activity_available = true, activity_freshness = "fresh",
+  activity_reconnecting = true,
+  active_requests = {
+    { model = "fallback-active-model", provider = "vendor", account = "work", count = 1 },
+  },
+  recent_requests = {},
+  period_totals = {}, models_usage = {},
+  usage_freshness = "fresh",
+  quotas_available = false, quotas_freshness = "unavailable", quotas = {},
+  reconnecting = true,
+}
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(maskedFallbackState)
+if findButton(rendered, "Activity") then click(findButton(rendered, "Activity")) end
+local maskedFallbackText = allText(rendered)
+assertTrue(maskedFallbackText:find("vendor/genuine-last-model", 1, true) ~= nil,
+  "masked panel hero uses genuine last model")
+assertTrue(maskedFallbackText:find("fallback-active-model", 1, true) == nil,
+  "masked panel hero does not leak fallback display model")
+
 -- Usage/quota retries with a healthy stream keep live activity in the panel.
 resetOutputs()
 local quotaOnlyRetryState = {

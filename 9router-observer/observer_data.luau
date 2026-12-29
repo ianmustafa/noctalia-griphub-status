@@ -511,6 +511,7 @@ function M.new(adapters)
   local lastSeenKey = ""
   local streamHasSnapshot = false
   local streamAwaitingSnapshot = false
+  local streamSnapshotSince = nil
   local streamEventName = nil
   local streamDataLines = {}
 
@@ -826,6 +827,7 @@ function M.new(adapters)
     streamStartedAt = nil
     streamLastLineAt = nil
     streamAwaitingSnapshot = false
+    streamSnapshotSince = nil
   end
 
   function self:snapshot()
@@ -1350,6 +1352,7 @@ function M.new(adapters)
     streamStartedAt = now()
     streamLastLineAt = nil
     streamAwaitingSnapshot = true
+    streamSnapshotSince = streamStartedAt
     streamEventName = nil
     streamDataLines = {}
     local ended = false
@@ -1382,17 +1385,27 @@ function M.new(adapters)
         return
       end
       if eventName == nil or eventName == "" or eventName == "message" then
-        if type(decoded) ~= "table" or decoded[1] ~= nil then return end
-        local mutated, confirmed = applyActivitySnapshot(decoded, true)
+        local confirmed = false
+        if type(decoded) == "table" and decoded[1] == nil then
+          local _, isConfirmed = applyActivitySnapshot(decoded, true)
+          confirmed = isConfirmed
+        end
         if confirmed then
           streamReconnecting = false
           streamRetryDelay = 0
           streamAwaitingSnapshot = false
+          streamSnapshotSince = nil
           streamHasSnapshot = true
           state.last_fetch_at = now()
           refreshReconnecting()
           changed()
-        elseif mutated then
+        else
+          if not streamAwaitingSnapshot or streamSnapshotSince == nil then
+            streamAwaitingSnapshot = true
+            streamSnapshotSince = now()
+          end
+          streamReconnecting = true
+          markActivityStale("Activity snapshot incomplete")
           changed()
         end
       end
@@ -1433,6 +1446,7 @@ function M.new(adapters)
       streamStartedAt = nil
       streamLastLineAt = nil
       streamAwaitingSnapshot = false
+      streamSnapshotSince = nil
       local code = type(result) == "table" and tonumber(result.status) or nil
       if code == 401 or code == 403 then
         markActivityStale("Session expired")
@@ -1451,6 +1465,7 @@ function M.new(adapters)
       streamStartedAt = nil
       streamLastLineAt = nil
       streamAwaitingSnapshot = false
+      streamSnapshotSince = nil
       scheduleStreamReconnect("Unable to open activity stream")
       changed()
       return
@@ -1626,8 +1641,8 @@ function M.new(adapters)
       local timeout = streamLastLineAt ~= nil and STREAM_LINE_TIMEOUT_SECONDS
         or STREAM_START_TIMEOUT_SECONDS
       local lineStalled = anchor ~= nil and current - anchor > timeout
-      local snapshotStalled = streamAwaitingSnapshot and streamStartedAt ~= nil
-        and current - streamStartedAt > STREAM_SNAPSHOT_TIMEOUT_SECONDS
+      local snapshotStalled = streamAwaitingSnapshot and streamSnapshotSince ~= nil
+        and current - streamSnapshotSince > STREAM_SNAPSHOT_TIMEOUT_SECONDS
       if lineStalled or snapshotStalled then
         stopStreamHandle()
         local reason = lineStalled and "Activity stream stalled"

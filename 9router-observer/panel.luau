@@ -378,8 +378,9 @@ local function renderActivityView()
   local activityAvailable = status.activity_available == true
 
   local displayModel = ""
-  if type(status.display_model) == "string" and status.display_model ~= "" then
-    displayModel = status.display_model
+  local liveModel = liveActivity and status.display_model or nil
+  if type(liveModel) == "string" and liveModel ~= "" then
+    displayModel = liveModel
   elseif type(status.last_model) == "string" and status.last_model ~= "" then
     displayModel = status.last_model
   end

@@ -441,7 +441,7 @@ do
   assertEqual(partial.reconnecting, true, "recent-only snapshot does not clear reconnecting")
   assertEqual(#partial.active_requests, 0, "recent-only snapshot clears stale active requests")
   assertEqual(partial.busy, false, "recent-only snapshot does not show stale active activity")
-  assertEqual(partial.activity_freshness, "fresh", "partial snapshot leaves prior freshness unchanged")
+  assertEqual(partial.activity_freshness, "stale", "unconfirmed partial snapshot marks activity stale")
   assertTrue(h.getChangeCount() > recentChanges, "recent-only snapshot publishes its state changes")
   assertEqual(partial.last_model, "recent-partial", "recent-only snapshot updates retained recent model")
 
@@ -550,6 +550,98 @@ do
   assertEqual(state.activity_reconnecting, false, "oversized array validates only retained prefix")
   assertEqual(#state.active_requests, 10, "oversized array truncates without full validation scan")
   assertEqual(state.active_requests[1].model, "active-1", "oversized array keeps retained prefix")
+end
+
+-- 1g. Unconfirmed partial or malformed snapshots after a previously healthy
+-- stream mark activity stale and restart a bounded valid-snapshot deadline.
+do
+  local h = newHarness({ now = 2000, config = { refresh_seconds = 120 } })
+  h.decoded["healthy"] = {
+    activeRequests = { { model = "live-model", provider = "openai", count = 1 } },
+    recentRequests = {
+      { model = "live-model", provider = "openai", timestamp = "2026-12-28T12:30:00Z" },
+    },
+  }
+  h.decoded["partial"] = {
+    recentRequests = {
+      { model = "partial-model", provider = "openai", timestamp = "2026-12-28T12:31:00Z" },
+    },
+  }
+  h.decoded["malformed"] = {
+    activeRequests = {
+      unexpected = { model = "bad-model", provider = "openai", count = 1 },
+    },
+  }
+  h.decoded["recovered"] = {
+    activeRequests = { { model = "recovered-model", provider = "openai", count = 1 } },
+    recentRequests = {
+      { model = "recovered-model", provider = "openai", timestamp = "2026-12-28T12:32:00Z" },
+    },
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  respondStatsCycle(h, usagePayload(1))
+  respondEmptyQuotas(h)
+  local first = h.streamCalls[1]
+  sendStreamFrame(first, "healthy")
+  local healthy = h.data:snapshot()
+  assertEqual(healthy.activity_freshness, "fresh", "baseline healthy stream fresh")
+  assertEqual(healthy.reconnecting, false, "baseline healthy stream not reconnecting")
+
+  -- Partial recentRequests-only snapshot after healthy stream must not stay fresh.
+  h.setNow(2010)
+  sendStreamFrame(first, "partial")
+  local partial = h.data:snapshot()
+  assertEqual(partial.activity_freshness, "stale", "partial after healthy marks activity stale")
+  assertEqual(partial.activity_reconnecting, true, "partial after healthy marks activity reconnecting")
+  assertEqual(partial.reconnecting, true, "partial after healthy reports reconnecting")
+  assertEqual(#partial.active_requests, 0, "partial after healthy clears active requests")
+  assertEqual(partial.busy, false, "partial after healthy is not busy")
+  h.setNow(2035)
+  first.onLine(": ping")
+  first.onLine("")
+  h.data:update()
+  assertEqual(#h.streamCalls, 1, "heartbeat during restarted snapshot deadline keeps stream")
+  h.setNow(2045)
+  h.data:update()
+  assertEqual(first.stopped, false, "restarted snapshot deadline is inclusive")
+  h.setNow(2046)
+  h.data:update()
+  assertEqual(first.stopped, true, "restarted snapshot deadline replaces unhealthy stream")
+  h.setNow(2048)
+  h.data:update()
+  assertEqual(#h.streamCalls, 2, "replacement starts after bounded retry")
+  local second = h.streamCalls[2]
+  sendStreamFrame(second, "recovered")
+  local recovered = h.data:snapshot()
+  assertEqual(recovered.activity_freshness, "fresh", "valid snapshot restores freshness")
+  assertEqual(recovered.reconnecting, false, "valid snapshot clears reconnecting")
+
+  -- Malformed activeRequests object after a healthy stream behaves the same.
+  h.setNow(2058)
+  sendStreamFrame(second, "malformed")
+  local malformed = h.data:snapshot()
+  assertEqual(malformed.activity_freshness, "stale", "malformed after healthy marks activity stale")
+  assertEqual(malformed.activity_reconnecting, true, "malformed after healthy marks activity reconnecting")
+  assertEqual(malformed.reconnecting, true, "malformed after healthy reports reconnecting")
+  assertEqual(malformed.busy, false, "malformed after healthy is not busy")
+  h.setNow(2083)
+  second.onLine(": ping")
+  second.onLine("")
+  h.data:update()
+  assertEqual(#h.streamCalls, 2, "heartbeat during malformed snapshot deadline keeps stream")
+  h.setNow(2093)
+  h.data:update()
+  assertEqual(second.stopped, false, "malformed snapshot deadline restarted and inclusive")
+  h.setNow(2094)
+  h.data:update()
+  assertEqual(second.stopped, true, "malformed snapshot deadline replaces stream")
+  h.setNow(2096)
+  h.data:update()
+  assertEqual(#h.streamCalls, 3, "malformed snapshot replacement starts after retry")
+  sendStreamFrame(h.streamCalls[3], "recovered")
+  local final = h.data:snapshot()
+  assertEqual(final.activity_freshness, "fresh", "valid snapshot after malformed restores freshness")
+  assertEqual(final.reconnecting, false, "valid snapshot after malformed clears reconnecting")
 end
 
 -- 2. Usage freshness is independent, missing callbacks are replaced after the

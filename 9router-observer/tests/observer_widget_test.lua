@@ -254,7 +254,7 @@ assertEqual(stale.glyph, "cloud-off", "stale/reconnecting activity glyph is not 
 assertEqual(stale.color, "on_surface_variant", "stale bar text is muted")
 assertEqual(stale.text, "Reconnecting…", "reconnecting bar shows compact indicator instead of last model")
 local staleTip = tooltipText()
-assertTrue(contains(staleTip, "Last model: claude-sonnet"), "tooltip keeps last model during outage")
+assertTrue(contains(staleTip, "Last model: antigravity/claude-sonnet"), "tooltip keeps genuine last model during outage")
 assertTrue(contains(staleTip, "Reconnecting…"), "tooltip shows reconnecting status")
 assertTrue(contains(staleTip, "Stale: Activity stream stalled"), "tooltip shows activity stale reason")
 assertTrue(contains(staleTip, "12 reqs · $0.500 (stale)"), "stale usage marked stale")
@@ -287,6 +287,31 @@ assertTrue(contains(reconnectingFreshTip, "Status: Reconnecting…"), "reconnect
 assertTrue(contains(reconnectingFreshTip, "Last model: openai/gpt-5"), "reconnecting tooltip keeps last model")
 assertTrue(not contains(reconnectingFreshTip, "Request in flight"),
   "reconnecting tooltip does not present busy activity as live")
+
+-- Masked REST fallback active display_model must not replace genuine last_model.
+local maskedFallback = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = true,
+  display_model = "fallback-active-model",
+  last_model = "vendor/genuine-last-model",
+  last_provider = "vendor",
+  active_requests = { { model = "fallback-active-model", provider = "vendor", count = 1 } },
+  recent_requests = {},
+  activity_available = true,
+  activity_freshness = "fresh",
+  activity_reconnecting = true,
+  reconnecting = true,
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+})
+assertEqual(maskedFallback.text, "Reconnecting…", "masked fallback keeps compact outage label")
+local maskedFallbackTip = tooltipText()
+assertTrue(contains(maskedFallbackTip, "Last model: vendor/genuine-last-model"),
+  "masked tooltip uses genuine last model")
+assertTrue(not contains(maskedFallbackTip, "fallback-active-model"),
+  "masked tooltip does not leak fallback display model")
 
 -- 8b. Quota/usage retries on a healthy stream keep live activity visible.
 local quotaOnlyRetry = apply({
