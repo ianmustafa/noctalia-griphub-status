@@ -111,27 +111,28 @@ or exposed. A genuine missing lookup entry is not a failure and is not retried. 
 rejection, or a pending erase guard supersedes the lookup retry; Observer does
 not bypass the guard to reload an old credential.
 
-Fresh setup keeps credentials scoped to the configured server URL. An explicit
-server-address change first tries the newly configured server's own stored
-entry. Only when that lookup cleanly finds no entry does it forward the
-previous password as a trial, and only when the previous credential was
-remembered and confirmed saved; a session-only credential, failed save or
-failed new-server lookup is not forwarded and does not overwrite the new
-server's stored entry. A forwarded trial writes no superseded marker or erase
-guard for the new server, so a rejected or policy-denied forwarded credential
-cannot erase or strand a later new-server saved entry; a successful forwarded
-login saves normally under the new server's scope. The authorized trial is
-retained in memory across transient new-server keyring-lookup failures and
-retries scoped to that same server, then discarded on server switch, manual
-login, logout, rejection, success, policy denial or turning remember off. If a
-forwarded credential receives a 403 policy denial, the trial is discarded so
-the next retry consults the new server's own keyring instead of retrying the
-old server's password. Login redirects and discovered addresses are never
-followed or given credentials. Stored
-credentials remain separately scoped: success saves the password under the new
-server's own keyring entry when remembering is enabled, and the old server's
-entry is left untouched. Without a current remembered password, only the new
-server's own stored entry is loaded. Login uses `curl` with `--disable` and
+Fresh setup keeps credentials scoped to the configured server URL. On an
+explicit server-address change, Observer tries the current remembered
+credentials against the newly configured server first (issue #21), before
+consulting any keyring entry belonging to the new server. Only a remembered and
+confirmed-saved credential is forwarded; a session-only credential or one whose
+save failed is not forwarded. The trial writes no superseded marker or erase
+guard for the new server and never erases or overwrites the new server's own
+stored entry on failure; failures preserve that entry safely. Transient
+connection failures retry the trial with the normal escalating backoff, while a
+successful trial remembers the credentials under the new server's own scope
+when remembering is enabled. The authorized trial is retained in memory across
+transient retries scoped to that same server, and discarded on server switch,
+manual login, logout, rejection, success, policy denial or turning remember off.
+Turning remember off during a trial also gates same-server reload reuse so the
+revoked trial password is never re-sent. If a forwarded credential receives a
+403 policy denial, the trial is discarded so the next retry consults the new
+server's preserved own keyring entry instead of retrying the old server's
+password. Login redirects and discovered addresses are never followed or given
+credentials. Stored credentials remain separately scoped: success saves the
+password under the new server's own keyring entry when remembering is enabled,
+and the old server's entry is left untouched. Without a current remembered
+password, only the new server's own stored entry is loaded. Login uses `curl` with `--disable` and
 `--globoff` as its first options so the user's default curl configuration
 cannot inject redirects/options and URL globbing cannot expand one login URL
 into multiple endpoints; both configured and direct login URLs are validated
@@ -234,7 +235,9 @@ without updating the current server's UI; a late store after remember is turned
 off or auth mode changes also settles only the scope guard and never updates
 current UI state. If the user returns to a server whose guarded save is still
 pending, the guard-blocked lookup resumes automatically after that pending
-store succeeds and marker cleanup is confirmed. Save attempts are tracked independently from warning/display
+store succeeds and marker cleanup is confirmed, including when returning from
+another server with remembered credentials: the guard defers the trial and the
+successful B store still restores B's own lookup/login. Save attempts are tracked independently from warning/display
 status and scoped to the replacement token: a same-server reload with an
 existing erase warning still attempts to save a successful replacement login,
 a prior credential's failed save is not conflated with a newer replacement, and
@@ -350,7 +353,11 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   leaking in-flight state. A
   completion callback that arrives after its own 35 s deadline but before the
   next update tick is rejected as timed out and its physical slot is released
-  by the callback path. Expired physical requests remain counted until the host
+  by the callback path. A usage stats callback that arrives after its own 35 s deadline but before
+  the update watchdog tick is likewise rejected as a timeout before processing
+  its status: a late success cannot commit fresh totals and a late 401/403
+  cannot trigger stale session loss, and the timed-out cycle retries with the
+  initial delay. Expired physical requests remain counted until the host
   callback releases their slot, preserving the concurrency cap. The provider
   list request has the same 35 s queue-wait and post-dispatch deadline checks:
   expiry fails the quota cycle without dispatching an expired queued provider
@@ -396,10 +403,15 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   separate provider ordering sequence. When a named provider event arrives
   after a REST request was dispatched, REST active details for providers still
   listed are applied (retaining valid remaining-model details), rows for known
-  providers no longer listed and the ambiguous older recent-feed view are not
-  resurrected, and a fresh REST reconciliation refresh is scheduled; a stream
-  outage advances an activity epoch so a pre-outage REST callback can still
-  apply usage totals but cannot restore stale activity.
+  providers no longer listed are not resurrected, and a provider removed since
+  the REST request dispatched is excluded even if it was later re-added so a
+  finished old model cannot come back from the ambiguous response. The
+  ambiguous older recent-feed view is conservatively discarded and a fresh
+  REST reconciliation refresh is scheduled, paced to at most one reconciliation
+  per polling interval so a named-event storm cannot launch a five-period stats
+  cycle every update tick; a stream outage advances an activity epoch so a
+  pre-outage REST callback can still apply usage totals but cannot restore stale
+  activity.
   The first confirmed replacement stream snapshot after an outage re-primes the
   recent-request baseline so a historical completion does not create a false
   busy hold, while a non-empty active request list still marks the bar busy.
@@ -691,10 +703,13 @@ included in rendered UI, published plugin state, logs, tests or diagnostics.
 Observer does not persist the login cookie; a remembered password is optional
 and lives only in the system secret store outside Monitor's keyring entries.
 The panel clears and rekeys the visible password/update draft on any configured
-`base_url` change, including disconnected setup states, and invalidates the
-event token captured by old rendered inputs/submits so a delayed A-form event
-cannot populate or submit a B draft. A draft also records the server it belongs
-to, preventing an A password from being bound to B. The password entered in the
+`base_url` change, including disconnected setup states, and on every draft
+reset. Because Noctalia API 43 dispatches queued callbacks by node path against
+the latest render, the input, submit button and form container node keys are
+all rekeyed together and old closures carry a form token; a delayed A-form
+input/submit event therefore cannot resolve to the latest render, populate a B
+draft, or submit one server's draft to another. A draft also records the
+server it belongs to, preventing an A password from being bound to B. The password entered in the
 panel is not placed in `noctalia.state`: entries
 exchange only plain JSON state, so the panel instead writes it to a unique
 owner-only handoff file (`.login-handoff-*`) in Noctalia's mode-0700
@@ -873,7 +888,9 @@ including 20-to-19-to-20 short windows, ambiguous strictly older recent-feed
 timestamps (displayed late-published coverage with conservative quiet busy),
 OpenRouter transient 200 classification, exact Antigravity 403 quota messages,
 named-activity stale-row clearing, separate provider/full REST ordering with
-remaining-model preservation/reconciliation and no stale resurrection, and
+remaining-model preservation, removed-then-readded provider exclusion from
+stale REST detail, paced reconciliation under a repeated event storm, late
+usage-callback deadline rejection for both fresh success and stale 401, and
 removed-account display timestamp isolation from never-fetched quota
 availability), nonzero 2 s-latency all-kind recovery at the one-minute boundary
 and after request-watchdog timeout, paced retry
@@ -891,14 +908,15 @@ overlapping-success cooldown retention, token-scoped save attempts, marker
 cleanup retry without password rewrite, durable guard rechecks, and save-attempt
 tracking, 403 policy denial preservation only when fallback erase/cleanup
 conditions hold and not after remember-off, per-attempt fallback across
-transient retries and stale callbacks, authenticated A->B trial retention
-across transient B lookup retries and discard on switch/manual/logout/403,
-guarded pending-save return auto-resume, forwarded 403 trial discard followed
-by B keyring retry, server-change new-server keyring preference and
-no-stranding forwarded fallback, guard-cleanup reload continuation, panel
-password draft clearing/rekeying on any base URL change with stale input-event
-rejection, lossless piped secret-tool lookup frames, URL authority validation
-with `--globoff`, and server-bound one-shot password handoffs that discard
-stale-server races. External commands
+transient retries and stale callbacks, trial-first remembered A->B login before
+new-server keyring preference with B entry preservation on failure,
+remember-off same-server trial reuse gating, trial backoff retention,
+authenticated trial discard on switch/manual/logout/403, guarded pending-save
+return auto-resume even from a remembered A server, forwarded 403 trial discard
+followed by B keyring retry, guard-cleanup reload continuation, panel password
+draft clearing and input/submit/container node rekeying on any base URL or
+draft reset with real node-path stale-event rejection, lossless piped
+secret-tool lookup frames, URL authority validation with `--globoff`, and
+server-bound one-shot password handoffs that discard stale-server races. External commands
 declared in `plugin.toml` are `curl`, `secret-tool`, `gdbus` and `xdg-open`;
 `secret-tool` is optional at runtime.
