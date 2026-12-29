@@ -1202,8 +1202,14 @@ end
 
 noctalia.state.watch(STATUS_KEY, function(value)
   if type(value) == "table" then
+    local wasConnected = status.status == "connected"
     status = value
     if status.status ~= "connected" then
+      if updatePasswordOpen or wasConnected then
+        password = ""
+        passwordKey = passwordKey + 1
+        formError = ""
+      end
       updatePasswordOpen = false
     end
     render()

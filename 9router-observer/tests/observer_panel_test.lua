@@ -413,6 +413,39 @@ cliConnected.auth_mode = "cli_token"
 renderStatus(cliConnected)
 assertTrue(findButton(rendered, "Update sign-in password") == nil,
   "CLI token mode does not offer password update")
+
+-- 3c. A status transition hiding the update form clears its secret, input key and error.
+resetOutputs()
+renderStatus(updateState)
+click(findButton(rendered, "Update sign-in password"))
+onPasswordChange("hidden-transition-secret")
+local transitionInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
+local keyBeforeTransition = tonumber(tostring(transitionInput.opts.key):match("(%d+)$"))
+local connectionErrorState = {}
+for key, value in pairs(updateState) do connectionErrorState[key] = value end
+connectionErrorState.status = "connection_error"
+connectionErrorState.reason = "Unable to reach 9Router"
+renderStatus(connectionErrorState)
+local setupInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
+assertTrue(setupInput ~= nil, "setup form shown after connected state transition")
+local keyAfterTransition = tonumber(tostring(setupInput.opts.key):match("(%d+)$"))
+assertTrue(keyAfterTransition ~= keyBeforeTransition, "password input key bumps on status transition")
+assertEqual(setupInput.opts.value, "", "setup input starts empty after transition")
+assertTrue(not allText(rendered):find("hidden-transition-secret", 1, true), "hidden transition secret is not rendered")
+click(findButton(rendered, "Sign in"))
+assertEqual(#commandSets, 0, "hidden transition secret is not submitted")
+assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= nil,
+  "empty visible setup field reports password requirement")
+
+resetOutputs()
+renderStatus(updateState)
+click(findButton(rendered, "Update sign-in password"))
+click(findButton(rendered, "Update password"))
+assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= nil,
+  "empty update form shows its error")
+renderStatus(connectionErrorState)
+assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) == nil,
+  "status transition clears stale update form error")
 renderStatus(fullState)
 
 -- 4. Models tab renders model breakdown and switches periods, distinguishing unavailable.

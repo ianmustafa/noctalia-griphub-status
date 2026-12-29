@@ -101,17 +101,17 @@ function M.new(adapters)
     return result
   end
 
-  -- Mutating the keyring entry is serialized per server scope so an async
-  -- logout erase cannot race a later credential store, and a pending save
-  -- cannot land after logout's erase. Loads and non-mutating reads are not
-  -- queued.
-  local secretMutationQueues = {}
+  -- Secret-store operations are serialized per server scope so an async
+  -- logout or rejection erase cannot race a later credential store or a
+  -- same-scope remembered-password load, and a pending save cannot land
+  -- after erase.
+  local secretQueues = {}
 
   local function drainSecretQueue(scope, queue)
     if queue.active then return end
     local item = table.remove(queue.items, 1)
     if item == nil then
-      secretMutationQueues[scope] = nil
+      secretQueues[scope] = nil
       return
     end
     queue.active = true
@@ -131,6 +131,10 @@ function M.new(adapters)
         accepted = callSecret("store", scope, item.secret, function(result)
           complete(result, true)
         end)
+      elseif item.kind == "load" then
+        accepted = callSecret("load", scope, function(result)
+          complete(result, true)
+        end)
       else
         accepted = callSecret("erase", scope, function(result)
           complete(result, true)
@@ -142,11 +146,11 @@ function M.new(adapters)
     end
   end
 
-  local function enqueueSecretMutation(kind, scope, secret, onComplete)
-    local queue = secretMutationQueues[scope]
+  local function enqueueSecretOp(kind, scope, secret, onComplete)
+    local queue = secretQueues[scope]
     if queue == nil then
       queue = { active = false, items = {} }
-      secretMutationQueues[scope] = queue
+      secretQueues[scope] = queue
     end
     queue.items[#queue.items + 1] = {
       kind = kind,
@@ -407,7 +411,7 @@ function M.new(adapters)
               end
               self:emit()
             end
-            enqueueSecretMutation("store", scope, password, function(storeResult, accepted)
+            enqueueSecretOp("store", scope, password, function(storeResult, accepted)
               if accepted == false then storeResult = { ok = false } end
               onStored(storeResult)
             end)
@@ -430,11 +434,27 @@ function M.new(adapters)
         self.storage_status = "not_requested"
         self.storage_warning = nil
         self:clearRetry()
-        if self.remember_password and self.eraseOnReject and type(secretStore.erase) == "function" then
-          enqueueSecretMutation("erase", self.base_url, nil, function() end)
-        end
+        local shouldErase = self.remember_password and self.eraseOnReject
+          and type(secretStore.erase) == "function"
         self.eraseOnReject = false
         self:setState("authentication_required", result.reason or "Authentication required")
+        if shouldErase then
+          local rejectGeneration = self.generation
+          local rejectEpoch = self.credential_epoch
+          local scope = self.base_url
+          enqueueSecretOp("erase", scope, nil, function(eraseResult, accepted)
+            if accepted == false then eraseResult = { ok = false } end
+            if rejectGeneration ~= self.generation or rejectEpoch ~= self.credential_epoch
+              or scope ~= self.base_url then
+              return
+            end
+            if not (type(eraseResult) == "table" and eraseResult.ok == true) then
+              self.storage_status = "failed"
+              self.storage_warning = "Could not remove the remembered password from the system secret store"
+              self:emit()
+            end
+          end)
+        end
       else
         self.sessionCookie = nil
         self:setState("connection_error", result and result.reason or "Unable to reach 9Router")
@@ -608,9 +628,7 @@ function M.new(adapters)
           return
         end
         self.pendingSecretOp = op
-        local delivered = false
         local function onLoaded(result)
-          delivered = true
           self:finishAuthOp(op)
           if generation ~= self.generation then
             self:maybeRunPendingAuthOp()
@@ -634,17 +652,24 @@ function M.new(adapters)
           self.storage_warning = "Could not read the remembered password from the system secret store"
           self:setUnconfigured("Enter a password to connect")
         end
-        local accepted = callSecret("load", self.base_url, onLoaded)
-        if accepted == false and not delivered then
-          self:finishAuthOp(op)
-          if generation == self.generation then
-            self.remembered = false
-            self.storage_status = "failed"
-            self.storage_warning = "Could not read the remembered password from the system secret store"
-            self:setUnconfigured("Enter a password to connect")
+        enqueueSecretOp("load", self.base_url, nil, function(result, accepted)
+          if op.finished then
+            self:maybeRunPendingAuthOp()
+            return
           end
-          self:maybeRunPendingAuthOp()
-        end
+          if accepted == false then
+            self:finishAuthOp(op)
+            if generation == self.generation then
+              self.remembered = false
+              self.storage_status = "failed"
+              self.storage_warning = "Could not read the remembered password from the system secret store"
+              self:setUnconfigured("Enter a password to connect")
+            end
+            self:maybeRunPendingAuthOp()
+            return
+          end
+          onLoaded(result)
+        end)
       else
         self:setUnconfigured("Enter a password to connect")
       end
@@ -893,7 +918,7 @@ function M.new(adapters)
           self:emit()
         end
       end
-      enqueueSecretMutation("erase", scope, nil, function(result, accepted)
+      enqueueSecretOp("erase", scope, nil, function(result, accepted)
         if accepted == false then result = { ok = false } end
         onErased(result)
       end)

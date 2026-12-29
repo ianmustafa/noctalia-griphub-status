@@ -350,11 +350,13 @@ included in rendered UI, published plugin state, logs, tests or diagnostics.
 Observer does not persist the login cookie; a remembered password is optional
 and lives only in the system secret store outside Monitor's keyring entries.
 Logging out clears the in-memory session and the remembered password for the
-configured server when present. Secret-store writes and erases are serialized
-per server scope, so an asynchronous logout erase completes before a later
-credential save and a pending save cannot land after logout. If the host never
-delivers a callback for a secret-store mutation, later mutations for that scope
-wait rather than racing.
+configured server when present. Secret-store operations, including
+remembered-password loads, are serialized per server scope, so an asynchronous
+logout or rejection erase completes before a later credential save or same-scope
+remembered-password lookup, and a pending save cannot land after logout. A
+rejected replacement whose stored-credential erase fails shows the generic
+storage warning. If the host never delivers a callback for a secret-store
+operation, later operations for that scope wait rather than racing.
 
 HTTP and HTTPS are both accepted without a security-trade-off warning. Observer
 does not use `secret = true` settings because that requires plugin API 47 and

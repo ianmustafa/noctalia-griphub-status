@@ -937,6 +937,171 @@ do
   assertSecretsAbsent(h.emits, { "failed-erase-old-secret", "failed-erase-new-secret", "failed-erase-old-cookie", "failed-erase-new-cookie", "keyring locked" }, "failed erase queue emits")
 end
 
+-- 21f. Same-scope loads wait behind a pending logout erase on reload and switch-back.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+  local function newDelayedLogout()
+    local stored = { [A] = "logout-stale-secret" }
+    local settings = config({ remember_password = true, base_url = A })
+    local loadCalls = {}
+    local eraseCalls = {}
+    local h = newHarness({
+      config = settings,
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      eraseHandler = function(scope, callback)
+        eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=logout-stale-cookie" })
+    assertEqual(h.controller:getState().status, "connected", "logout load race setup connected")
+    h.controller:logout()
+    assertEqual(#eraseCalls, 1, "logout starts delayed erase")
+    return h, settings, stored, loadCalls, eraseCalls
+  end
+
+  local h, _, stored, loadCalls, eraseCalls = newDelayedLogout()
+  h.controller:onConfigChanged()
+  assertEqual(h.controller:getState().status, "connecting", "reload reports password check")
+  assertEqual(#loadCalls, 1, "same-scope reload load waits behind pending logout erase")
+  assertEqual(#h.loginCalls, 1, "reload does not submit stale password")
+  stored[A] = nil
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#loadCalls, 2, "reload load starts after logout erase completes")
+  assertEqual(h.controller:getState().status, "unconfigured", "reload finds no stale credential")
+  assertEqual(#h.loginCalls, 1, "reload never re-submits stale password")
+  assertSecretsAbsent(h.emits, { "logout-stale-secret", "auth_token=logout-stale-cookie" }, "logout reload race emits")
+
+  local h2, settings2, stored2, loadCalls2, eraseCalls2 = newDelayedLogout()
+  settings2.base_url = B
+  h2.controller:onConfigChanged()
+  assertEqual(#loadCalls2, 2, "switching away loads new server scope")
+  assertEqual(loadCalls2[2].scope, B, "switching away load targets new server")
+  assertEqual(h2.controller:getState().status, "unconfigured", "new server has no credential")
+  settings2.base_url = A
+  h2.controller:onConfigChanged()
+  assertEqual(#loadCalls2, 2, "switching back waits behind pending old-scope erase")
+  assertEqual(#h2.loginCalls, 1, "switching back does not submit stale password")
+  stored2[A] = nil
+  eraseCalls2[1].callback({ ok = true })
+  assertEqual(#loadCalls2, 3, "switching back load starts after erase completes")
+  assertEqual(loadCalls2[3].scope, A, "switching back load targets original server")
+  assertEqual(h2.controller:getState().status, "unconfigured", "switching back finds no stale credential")
+  assertEqual(#h2.loginCalls, 1, "switching back never re-submits stale password")
+  assertSecretsAbsent(h2.emits, { "logout-stale-secret", "auth_token=logout-stale-cookie" }, "logout switch race emits")
+end
+
+-- 21g. Same-scope loads wait behind a pending rejection erase on reload and switch-back.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+  local function newDelayedRejection()
+    local stored = { [A] = "rejection-stale-secret" }
+    local settings = config({ remember_password = true, base_url = A })
+    local loadCalls = {}
+    local eraseCalls = {}
+    local h = newHarness({
+      config = settings,
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      eraseHandler = function(scope, callback)
+        eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=rejection-old-cookie" })
+    assertEqual(h.controller:login("rejection-wrong-secret"), true, "rejected replacement starts")
+    h.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+    assertEqual(h.controller:getState().status, "authentication_required", "rejected replacement requires correction")
+    assertEqual(#eraseCalls, 1, "rejected replacement starts delayed erase")
+    return h, settings, stored, loadCalls, eraseCalls
+  end
+
+  local h, _, stored, loadCalls, eraseCalls = newDelayedRejection()
+  h.controller:onConfigChanged()
+  assertEqual(h.controller:getState().status, "connecting", "rejection reload reports password check")
+  assertEqual(#loadCalls, 1, "rejection reload load waits behind pending erase")
+  assertEqual(#h.loginCalls, 2, "rejection reload does not submit stale password")
+  stored[A] = nil
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#loadCalls, 2, "rejection reload load starts after erase completes")
+  assertEqual(h.controller:getState().status, "unconfigured", "rejection reload finds no stale credential")
+  assertEqual(#h.loginCalls, 2, "rejection reload never re-submits stale password")
+  assertSecretsAbsent(h.emits, { "rejection-stale-secret", "rejection-wrong-secret", "auth_token=rejection-old-cookie" }, "rejection reload race emits")
+
+  local h2, settings2, stored2, loadCalls2, eraseCalls2 = newDelayedRejection()
+  settings2.base_url = B
+  h2.controller:onConfigChanged()
+  assertEqual(#loadCalls2, 2, "rejection switching away loads new server scope")
+  assertEqual(loadCalls2[2].scope, B, "rejection switching away load targets new server")
+  settings2.base_url = A
+  h2.controller:onConfigChanged()
+  assertEqual(#loadCalls2, 2, "rejection switching back waits behind pending erase")
+  assertEqual(#h2.loginCalls, 2, "rejection switching back does not submit stale password")
+  stored2[A] = nil
+  eraseCalls2[1].callback({ ok = true })
+  assertEqual(#loadCalls2, 3, "rejection switching back load starts after erase completes")
+  assertEqual(loadCalls2[3].scope, A, "rejection switching back load targets original server")
+  assertEqual(h2.controller:getState().status, "unconfigured", "rejection switching back finds no stale credential")
+  assertEqual(#h2.loginCalls, 2, "rejection switching back never re-submits stale password")
+  assertSecretsAbsent(h2.emits, { "rejection-stale-secret", "rejection-wrong-secret", "auth_token=rejection-old-cookie" }, "rejection switch race emits")
+end
+
+-- 21h. Rejection erase failure is visible as a generic warning for callback and immediate failures.
+do
+  local function rejectedWithEraseHandler(eraseHandler)
+    local h = newHarness({
+      config = config({ remember_password = true }),
+      loadResult = { ok = true, secret = "rejection-failure-old-secret" },
+      eraseHandler = eraseHandler,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=rejection-failure-old-cookie" })
+    h.controller:login("rejection-failure-wrong-secret")
+    h.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+    return h
+  end
+
+  local callbackFailure = rejectedWithEraseHandler(function(scope, callback)
+    callback({ ok = false, error = "raw-keyring-callback-detail" })
+    return true
+  end)
+  local callbackState = callbackFailure.controller:getState()
+  assertEqual(callbackState.status, "authentication_required", "callback erase failure keeps rejection state")
+  assertEqual(callbackState.storage_status, "failed", "callback erase failure is classified")
+  assertTrue(callbackState.storage_warning ~= nil and callbackState.storage_warning ~= "",
+    "callback erase failure shows warning")
+  assertTrue(not contains(callbackState.storage_warning, "raw-keyring-callback-detail"),
+    "callback erase warning is generic")
+  assertSecretsAbsent(callbackFailure.emits, {
+    "rejection-failure-old-secret", "rejection-failure-wrong-secret",
+    "auth_token=rejection-failure-old-cookie", "raw-keyring-callback-detail",
+  }, "rejection callback erase failure emits")
+
+  local immediateFailure = rejectedWithEraseHandler(function(scope, callback)
+    return false
+  end)
+  local immediateState = immediateFailure.controller:getState()
+  assertEqual(immediateState.status, "authentication_required", "immediate erase failure keeps rejection state")
+  assertEqual(immediateState.storage_status, "failed", "immediate erase failure is classified")
+  assertTrue(immediateState.storage_warning ~= nil and immediateState.storage_warning ~= "",
+    "immediate erase failure shows warning")
+  assertSecretsAbsent(immediateFailure.emits, {
+    "rejection-failure-old-secret", "rejection-failure-wrong-secret",
+    "auth_token=rejection-failure-old-cookie",
+  }, "rejection immediate erase failure emits")
+end
+
 -- 22. Server changes retry when unreachable, stop on rejection, and never follow redirects.
 do
   local function changedServer(loadSecret)
