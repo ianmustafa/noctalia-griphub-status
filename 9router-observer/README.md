@@ -120,8 +120,14 @@ failed new-server lookup is not forwarded and does not overwrite the new
 server's stored entry. A forwarded trial writes no superseded marker or erase
 guard for the new server, so a rejected or policy-denied forwarded credential
 cannot erase or strand a later new-server saved entry; a successful forwarded
-login saves normally under the new server's scope. Login redirects and
-discovered addresses are never followed or given credentials. Stored
+login saves normally under the new server's scope. The authorized trial is
+retained in memory across transient new-server keyring-lookup failures and
+retries scoped to that same server, then discarded on server switch, manual
+login, logout, rejection, success, policy denial or turning remember off. If a
+forwarded credential receives a 403 policy denial, the trial is discarded so
+the next retry consults the new server's own keyring instead of retrying the
+old server's password. Login redirects and discovered addresses are never
+followed or given credentials. Stored
 credentials remain separately scoped: success saves the password under the new
 server's own keyring entry when remembering is enabled, and the old server's
 entry is left untouched. Without a current remembered password, only the new
@@ -184,7 +190,9 @@ only when the old stored entry survived any fallback erase and superseded-marker
 cleanup is confirmed. If the old entry was already erased or cleanup is
 unconfirmed, the old credential is not reported as saved/remembered and the
 truthful storage failure/warning persists. Rejected and successful terminal
-outcomes clear that fallback. Transport failures are treated as connection problems: the
+outcomes clear that fallback, and turning remember off during an attempt
+discards it so a later 403 cannot restore remembered/saved fallback state.
+Transport failures are treated as connection problems: the
 session stays in `connection_error` rather than `authentication_required`, and periodic service
 updates retry with short bounded backoff (2 seconds initially, doubling and
 capped at 20 seconds). Connected sessions are not retried. A 9Router `429` login
@@ -224,7 +232,9 @@ guard. A successful store for its latest replacement
 scope settles that scope's guard even after switching to another server,
 without updating the current server's UI; a late store after remember is turned
 off or auth mode changes also settles only the scope guard and never updates
-current UI state. Save attempts are tracked independently from warning/display
+current UI state. If the user returns to a server whose guarded save is still
+pending, the guard-blocked lookup resumes automatically after that pending
+store succeeds and marker cleanup is confirmed. Save attempts are tracked independently from warning/display
 status and scoped to the replacement token: a same-server reload with an
 existing erase warning still attempts to save a successful replacement login,
 a prior credential's failed save is not conflated with a newer replacement, and
@@ -309,8 +319,11 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   unavailable, Observer reports reconnecting and keeps using periodic REST
   polls.
 - **Requests have watchdogs and real concurrency bounds.** Usage and quota HTTP
-  requests are abandoned logically after 35 s without a callback and retried
-  with the same 2–20 s paced backoff. Usage periods run sequentially, while
+  requests are abandoned logically after 35 s without a callback. Immediate
+  transport failures retry with the same 2–20 s paced backoff, while a request
+  actually abandoned by the 35 s watchdog resets that kind's retry delay to the
+  initial 2 s because the watchdog already paced the attempt, avoiding a capped
+  backoff stacked on top of the timeout. Usage periods run sequentially, while
   active quota accounts are fetched with bounded parallelism of 4 (within the
   existing physical cap of 6) so 12 accounts with 2 s latency still finish
   inside the one-minute target; generation checks ignore stale callbacks and
@@ -330,7 +343,11 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   expire without touching blocked slots and any completed partial results still
   publish. The queue deadline is also checked immediately before dispatch when
   a physical slot opens, so an expired queued account is rejected without
-  starting and remaining queued accounts for that cycle are cancelled. A
+  starting and remaining queued accounts for that cycle are cancelled. If an
+  older queued account expires during a synchronous submission pump, the
+  dispatch predicate rejects work after the cycle aborts and the just-submitted
+  account is safely settled so the cycle finalizes and retries instead of
+  leaking in-flight state. A
   completion callback that arrives after its own 35 s deadline but before the
   next update tick is rejected as timed out and its physical slot is released
   by the callback path. Expired physical requests remain counted until the host
@@ -373,13 +390,16 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   independently by REST polling, so one failing kind does not hide or stale the
   others. REST stats snapshots also reconcile live activity even after the
   stream has delivered a snapshot, clearing a dropped stream completion event
-  and stale busy state; sequence numbers captured at each individual REST
-  request dispatch prevent an older REST response from overwriting a newer
-  stream snapshot, and named activity frames also advance that stream sequence
-  so an older REST response can still update usage totals without restoring
-  stale active rows or busy state; a stream outage advances an activity epoch
-  so a pre-outage REST callback can still apply usage totals but cannot restore
-  stale activity.
+  and stale busy state; full snapshot sequence numbers captured at each
+  individual REST request dispatch prevent an older REST response from
+  overwriting a newer stream full snapshot, while named provider events use a
+  separate provider ordering sequence. When a named provider event arrives
+  after a REST request was dispatched, REST active details for providers still
+  listed are applied (retaining valid remaining-model details), rows for known
+  providers no longer listed and the ambiguous older recent-feed view are not
+  resurrected, and a fresh REST reconciliation refresh is scheduled; a stream
+  outage advances an activity epoch so a pre-outage REST callback can still
+  apply usage totals but cannot restore stale activity.
   The first confirmed replacement stream snapshot after an outage re-primes the
   recent-request baseline so a historical completion does not create a false
   busy hold, while a non-empty active request list still marks the bar busy.
@@ -387,10 +407,12 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   entry (tracked as a multiset across the bounded supported 20-entry server
   feed, separate from the 15 displayed rows), not merely a changed first row,
   so same-millisecond historical row reordering across the display cutoff does
-  not create false busy. An unseen row with a strictly older timestamp than the
-  feed's latest timestamp is rejected as historical reordering even in an
-  unsaturated feed, while same-millisecond new rows in an unsaturated feed
-  still count as completions. When the 20-row window is saturated, a
+  not create false busy. A strictly older unseen row can be either historical
+  reordering/window shifting or a genuine completion published late; because
+  the feed alone cannot distinguish those cases, Observer conservatively avoids
+  a false busy hold even in an unsaturated feed while still displaying the row
+  and recording it in seen coverage so repeats remain quiet. Same-millisecond
+  new rows in an unsaturated feed still count as completions. When the 20-row window is saturated, a
   same-timestamp unseen row can also be a historical window shift between
   0.6.5 full-stats and lightweight snapshot orderings; detection is
   conservative in that ambiguity and only treats strictly newer timestamps as
@@ -468,6 +490,14 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   30 s transport timeout normally does); a host that never completes or calls
   back an HTTP request cannot be cancelled or timed out by the plugin and will
   block queued HTTP work once the six physical slots are occupied.
+- Request-watchdog abandonment already waited 35 s, so timeout retry resets to
+  the initial 2 s delay rather than stacking a capped 20 s backoff. The
+  controlled nonzero-latency all-kind regression covers a stalled usage period
+  across reachability followed by five sequential 2 s period responses plus
+  delayed activity snapshot and quota-provider responses: 35 s watchdog + 1 s
+  update tick + 2 s timeout retry + 5 x 2 s stats latency = 48 s, inside one
+  minute. Slower external response latency can still exceed one minute; that is
+  an external condition rather than a tightened guarantee.
 - Silent-stream liveness is 35 s plus the initial 2 s reconnect delay = 37 s
   from the last line, or at most 38 s including the 1 s update tick; this leaves
   room for sequential nonzero-latency usage and bounded-parallel quota requests
@@ -494,8 +524,10 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   a silent initial stream start and a silent stream after a capped reconnect
   wait scheduled just before reachability (including a nonzero 2 s
   HTTP/snapshot-latency scenario where all three kinds become fresh at the
-  60 s boundary), and cover wake recovery with `onResume()` and with no resume
-  callback at all. They account for the 1 s update tick in the watchdog and
+  60 s boundary), a request-watchdog stall with nonzero 2 s HTTP/snapshot
+  latency (all three kinds fresh after reachability including delayed activity
+  and quota responses), and cover wake recovery with `onResume()` and with no
+  resume callback at all. They account for the 1 s update tick in the watchdog and
   deadline budgets and also assert the physical HTTP concurrency cap while
   watchdogs and repeated refreshes run.
 
@@ -658,7 +690,12 @@ and tooltip; the bar stays compact. No password, cookie or CLI token is
 included in rendered UI, published plugin state, logs, tests or diagnostics.
 Observer does not persist the login cookie; a remembered password is optional
 and lives only in the system secret store outside Monitor's keyring entries.
-The password entered in the panel is not placed in `noctalia.state`: entries
+The panel clears and rekeys the visible password/update draft on any configured
+`base_url` change, including disconnected setup states, and invalidates the
+event token captured by old rendered inputs/submits so a delayed A-form event
+cannot populate or submit a B draft. A draft also records the server it belongs
+to, preventing an A password from being bound to B. The password entered in the
+panel is not placed in `noctalia.state`: entries
 exchange only plain JSON state, so the panel instead writes it to a unique
 owner-only handoff file (`.login-handoff-*`) in Noctalia's mode-0700
 `pluginDataDir` (new files mode 0600) and sends only filename/issued/expiry
@@ -829,14 +866,17 @@ queued work, transport abort of queued quota requests, fresh-dispatch usage
 activity capture, 20-entry recent-feed cutoff reordering, MiniMax nested
 M Plan error rows, per-request quota request expiry with newer in-flight success,
 queued quota-account wait bounds with all physical slots blocked including
-dispatch-time expiry, queued provider-list timeout bounds and late
-provider-completion rejection, late quota-completion rejection, saturated
-equal-timestamp recent-window ambiguity including 20-to-19-to-20 short windows,
-strictly older unsaturated recent-feed timestamps, OpenRouter transient 200
-classification, exact Antigravity 403 quota messages, named-activity stale-row
-clearing and activity-sequence guarding of REST totals, and removed-account
-display timestamp isolation from never-fetched quota availability), nonzero
-2 s-latency all-kind recovery at the one-minute boundary, paced retry
+dispatch-time expiry and synchronous-pump abort settlement, queued
+provider-list timeout bounds and late provider-completion rejection, late
+quota-completion rejection, saturated equal-timestamp recent-window ambiguity
+including 20-to-19-to-20 short windows, ambiguous strictly older recent-feed
+timestamps (displayed late-published coverage with conservative quiet busy),
+OpenRouter transient 200 classification, exact Antigravity 403 quota messages,
+named-activity stale-row clearing, separate provider/full REST ordering with
+remaining-model preservation/reconciliation and no stale resurrection, and
+removed-account display timestamp isolation from never-fetched quota
+availability), nonzero 2 s-latency all-kind recovery at the one-minute boundary
+and after request-watchdog timeout, paced retry
 backoff, failed remembered-password
 lookup recovery when secret storage becomes available after cold boot,
 `secret-tool` exit-1 service-error retries and clean missing-entry non-retry,
@@ -850,10 +890,15 @@ late rate-limit preservation/ordering, dispatch-time cooldown deferral,
 overlapping-success cooldown retention, token-scoped save attempts, marker
 cleanup retry without password rewrite, durable guard rechecks, and save-attempt
 tracking, 403 policy denial preservation only when fallback erase/cleanup
-conditions hold, per-attempt fallback across transient retries and stale
-callbacks, server-change new-server keyring preference and no-stranding
-forwarded fallback, guard-cleanup reload continuation, lossless piped
-secret-tool lookup frames, URL authority validation with `--globoff`, and
-server-bound one-shot password handoffs that discard stale-server races. External commands
+conditions hold and not after remember-off, per-attempt fallback across
+transient retries and stale callbacks, authenticated A->B trial retention
+across transient B lookup retries and discard on switch/manual/logout/403,
+guarded pending-save return auto-resume, forwarded 403 trial discard followed
+by B keyring retry, server-change new-server keyring preference and
+no-stranding forwarded fallback, guard-cleanup reload continuation, panel
+password draft clearing/rekeying on any base URL change with stale input-event
+rejection, lossless piped secret-tool lookup frames, URL authority validation
+with `--globoff`, and server-bound one-shot password handoffs that discard
+stale-server races. External commands
 declared in `plugin.toml` are `curl`, `secret-tool`, `gdbus` and `xdg-open`;
 `secret-tool` is optional at runtime.
