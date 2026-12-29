@@ -266,10 +266,12 @@ UI or published state and no secrets are written to disk for this mode.
 ## Bar and panel
 
 - **Bar pill**: shows live activity with an accent while a request is in flight
-  and the last/active model (shortened after the provider prefix). Right-click
-  opens the 9Router dashboard, middle-click requests a refresh, and left-click
-  toggles the panel. Turning off **Show model name in bar** keeps the glyph-only
-  pill with the full tooltip.
+  and the last/active model (shortened after the provider prefix) while data is
+  fresh. During an interruption the bar replaces the model text with a compact
+  **Reconnecting…** or **Stale** indicator; the last model remains in the
+  tooltip and panel. Right-click opens the 9Router dashboard, middle-click
+  requests a refresh, and left-click toggles the panel. Turning off **Show model
+  name in bar** keeps the glyph-only pill with the full tooltip.
 - **Panel tabs**: **Activity** has the live hero status, Overview totals with a
   `today`, `24h`, `7d`, `30d`, `60d` period selector, active in-flight requests,
   recent requests and Open dashboard / Refresh / Log out controls. **Models**
@@ -293,8 +295,9 @@ UI or published state and no secrets are written to disk for this mode.
   from periodic REST snapshots. Heartbeats (`: ping`) keep the stream alive
   without being mistaken for activity, and named `event: activity` frames are
   parsed separately rather than overwriting stats. During a stream or request
-  outage, previously fetched values remain visible but are labelled stale, and
-  the panel shows reconnecting details and failure reasons.
+  outage, the bar shows its compact reconnecting or stale indicator, previously
+  fetched values in the tooltip and panel remain visible but are labelled
+  stale, and the panel shows reconnecting details and failure reasons.
 
 ## States and privacy
 
