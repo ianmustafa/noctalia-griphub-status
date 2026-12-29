@@ -1581,6 +1581,10 @@ do
   assertEqual(h.controller:getState().status, "connection_error", "second lost lookup timed out")
   h.setNow(133)
   h.controller:tick()
+  assertEqual(#loadCalls, 2, "paced retry waits after second lost lookup")
+  assertEqual(h.controller:getState().status, "connection_error", "paced retry has not fired before 4s backoff")
+  h.setNow(134)
+  h.controller:tick()
   assertEqual(#loadCalls, 2, "physical cap prevents third lookup after lost callbacks")
   assertEqual(h.controller:getState().status, "connecting", "retry waits for physical auth capacity")
   for _ = 1, 4 do
@@ -1590,16 +1594,16 @@ do
   end
   assertEqual(#loadCalls, 2, "repeated retries cannot exceed physical operation cap")
   assertTrue(maxPhysicalLoads <= 2, "physical lookup concurrency stays bounded at 2")
-  assertTrue(h.controller:login("physical-cap-manual-secret"), "manual login is queued while physical cap is full")
-  assertEqual(#h.loginCalls, 0, "manual login cannot exceed physical auth cap before callback")
-  assertEqual(h.controller:getState().status, "connecting", "manual login waits for physical slot")
+  assertTrue(h.controller:login("physical-cap-manual-secret"), "manual login accepted while background slots are occupied")
+  assertEqual(#h.loginCalls, 1, "manual login uses the reserved auth slot")
+  assertEqual(h.controller:getState().status, "connecting", "manual login reports connecting")
+  assertEqual(h.controller:getState().reason, "Signing in", "manual login starts despite unconfirmed lookups")
 
   loadCalls[1].respond({ ok = true, secret = "physical-late-stale-secret" })
   assertEqual(activePhysicalLoads, 1, "late callback releases one physical slot")
-  assertEqual(#h.loginCalls, 1, "manual login starts once physical slot is confirmed free")
+  assertEqual(#h.loginCalls, 1, "manual login remains the single active login")
   assertEqual(h.loginCalls[1].password, "physical-cap-manual-secret", "manual login uses entered password")
-  assertEqual(h.controller:getState().status, "connecting", "manual login reports connecting after slot release")
-  assertEqual(h.controller:getState().reason, "Signing in", "manual login started rather than waiting")
+  assertEqual(h.controller:getState().reason, "Signing in", "late stale lookup does not disturb manual login")
   assertEqual(#loadCalls, 2, "late stale lookup does not start another lookup")
   assertSecretsAbsent(h.emits, { "physical-late-stale-secret", "physical-cap-manual-secret" }, "physical cap emits")
 end
@@ -2280,6 +2284,182 @@ do
   assertEqual(manual.controller:getState().status, "connecting", "old login ignored after manual refresh")
   manual.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=manual-new-cookie" })
   assertEqual(manual.controller:getState().status, "connected", "manual refreshed login connects")
+end
+
+-- 26. Failed remembered-password lookups retry with paced backoff and recover
+-- when the secret store becomes available after cold boot.
+do
+  local A = "http://a.example:20128"
+  local loadCalls = {}
+  local attempt = 0
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      attempt = attempt + 1
+      loadCalls[#loadCalls + 1] = { scope = scope }
+      if attempt < 7 then
+        callback({ ok = false, error = "raw-cold-boot-keyring-detail" })
+      else
+        callback({ ok = true, secret = "cold-boot-remembered-secret" })
+      end
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "cold boot attempts remembered lookup once")
+  local initial = h.controller:getState()
+  assertEqual(initial.status, "unconfigured", "failed lookup initially asks for setup")
+  assertEqual(initial.storage_status, "failed", "failed lookup is classified")
+  assertTrue(contains(initial.storage_warning, "read the remembered password"), "read warning is visible")
+  assertEqual(#h.loginCalls, 0, "failed lookup does not submit credentials")
+
+  local retryTimes = { 102, 106, 114, 130, 150, 170 }
+  local lastAttempt = 100
+  for index, retryAt in ipairs(retryTimes) do
+    h.setNow(retryAt - 1)
+    h.controller:tick()
+    assertEqual(#loadCalls, index, "lookup retry waits for backoff before " .. tostring(retryAt))
+    h.setNow(retryAt)
+    h.controller:tick()
+    assertEqual(#loadCalls, index + 1, "lookup retries at paced deadline " .. tostring(retryAt))
+    assertEqual(loadCalls[index + 1].scope, A, "lookup retry stays scoped to configured server")
+    if index < #retryTimes then
+      local failed = h.controller:getState()
+      assertEqual(failed.status, "unconfigured", "failed retry remains unconfigured")
+      assertTrue(contains(failed.storage_warning, "read the remembered password"), "warning persists after failed retry")
+      assertEqual(failed.storage_status, "failed", "failed retry remains classified")
+    else
+      lastAttempt = h.controller:getState().updated_at
+    end
+  end
+  assertEqual(#h.loginCalls, 1, "recovered remembered credential starts login")
+  assertEqual(h.loginCalls[1].password, "cold-boot-remembered-secret", "recovered password used")
+  assertEqual(h.controller:getState().status, "connecting", "recovered login reports connecting")
+  assertEqual(h.controller:getState().storage_warning, nil, "recovered lookup clears read warning")
+  h.setNow(lastAttempt + 1)
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=cold-boot-cookie" })
+  local connected = h.controller:getState()
+  assertEqual(connected.status, "connected", "recovered remembered login connects")
+  assertEqual(connected.remembered, true, "recovered credential is remembered")
+  assertEqual(connected.storage_status, "saved", "recovered credential remains saved")
+  assertEqual(connected.storage_warning, nil, "recovered connection has no warning")
+  h.setNow(lastAttempt + 30)
+  h.controller:tick()
+  assertEqual(#loadCalls, 7, "connected session stops lookup retries")
+  assertSecretsAbsent(h.emits, {
+    "cold-boot-remembered-secret", "auth_token=cold-boot-cookie", "raw-cold-boot-keyring-detail",
+  }, "cold boot lookup retry emits")
+end
+
+-- 27. A manual login cancels a pending failed-lookup retry.
+do
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadResult = { ok = false, error = "unavailable" },
+  })
+  h.controller:start()
+  assertTrue(contains(h.controller:getState().storage_warning, "read the remembered password"), "lookup failure warns")
+  assertTrue(h.controller:login("manual-cancel-secret"), "manual login starts after lookup failure")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=manual-cancel-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "manual login connects")
+  h.setNow(200)
+  h.controller:tick()
+  assertEqual(#h.secretStoreCalls.load, 1, "manual login cancels pending lookup retry")
+  assertEqual(h.controller:getState().status, "connected", "cancelled lookup retry does not disturb session")
+  assertSecretsAbsent(h.emits, { "manual-cancel-secret", "auth_token=manual-cancel-cookie" }, "manual cancel emits")
+end
+
+-- 28. Lost remembered-lookup timeouts preserve paced backoff across retries.
+do
+  local A = "http://a.example:20128"
+  local loadCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "initial lookup starts")
+  h.setNow(113)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "first lost lookup times out")
+  assertTrue(contains(h.controller:getState().reason or "", "Remembered password lookup timed out"), "timeout reason")
+  h.setNow(114)
+  h.controller:tick()
+  assertEqual(#loadCalls, 1, "first lookup retry waits for initial backoff")
+  h.setNow(115)
+  h.controller:tick()
+  assertEqual(#loadCalls, 2, "second lookup starts after 2s backoff")
+  h.setNow(128)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "second lost lookup times out")
+  h.setNow(130)
+  h.controller:tick()
+  assertEqual(#loadCalls, 2, "backoff after second timeout is 4s, not reset to 2s")
+  assertEqual(h.controller:getState().status, "connection_error", "second timeout stays in connection error")
+  h.setNow(131)
+  h.controller:tick()
+  assertEqual(#loadCalls, 2, "backoff still waits at 3s")
+  assertEqual(h.controller:getState().status, "connection_error", "backoff deadline remains 4s")
+  h.setNow(132)
+  h.controller:tick()
+  assertEqual(#loadCalls, 2, "retry waits for physical capacity at paced deadline")
+  assertEqual(h.controller:getState().status, "connecting", "retry enters waiting state at 4s deadline")
+  loadCalls[1].callback({ ok = true, secret = "late-timeout-stale-secret" })
+  assertEqual(#loadCalls, 3, "late callback frees slot for the queued lookup")
+  assertEqual(#h.loginCalls, 0, "late stale lookup result is never submitted")
+  assertSecretsAbsent(h.emits, { "late-timeout-stale-secret" }, "lost timeout backoff emits")
+end
+
+-- 29. The reserved manual-login slot is itself bounded and frees on a late callback.
+do
+  local A = "http://a.example:20128"
+  local loadCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.setNow(113)
+  h.controller:tick()
+  h.setNow(115)
+  h.controller:tick()
+  h.setNow(128)
+  h.controller:tick()
+  assertEqual(#loadCalls, 2, "two lookups occupy the normal auth cap")
+  h.setNow(129)
+  h.controller:tick()
+  assertTrue(h.controller:login("first-manual-secret"), "first manual login accepted")
+  assertEqual(#h.loginCalls, 1, "manual login starts in reserved slot")
+  h.setNow(165)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "lost manual login times out")
+  assertTrue(contains(h.controller:getState().reason or "", "Login request timed out"), "manual login timeout reason")
+  assertTrue(h.controller:login("second-manual-secret"), "replacement manual login accepted after timeout")
+  assertEqual(#h.loginCalls, 1, "lost manual callback keeps reserved slot occupied")
+  assertEqual(h.controller:getState().status, "connecting", "replacement manual login waits")
+  assertEqual(h.controller:getState().reason, "Waiting to retry sign in", "waiting state is reported")
+  h.setNow(200)
+  h.controller:tick()
+  h.controller:refresh()
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 1, "ticks and refresh cannot bypass the three-operation bound")
+  assertEqual(#loadCalls, 2, "ticks and refresh launch no extra lookup or login work")
+  h.loginCalls[1].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  assertEqual(#h.loginCalls, 2, "late callback frees reserved slot for pending manual login")
+  assertEqual(h.loginCalls[2].password, "second-manual-secret", "pending manual login uses newest password")
+  assertEqual(h.controller:getState().status, "connecting", "pending manual login reports connecting")
+  assertEqual(h.controller:getState().reason, "Signing in", "pending manual login starts after slot release")
+  assertSecretsAbsent(h.emits, { "first-manual-secret", "second-manual-secret" }, "reserved manual slot emits")
 end
 
 print("observer controller setup and auth state tests passed")

@@ -72,6 +72,23 @@ still continues for the current run. A password save failure never turns a
 valid session into a failed login. Secret-store errors and process output are
 not shown with credential material.
 
+A failed remembered-password lookup is retried automatically while Remember
+password is enabled and Observer remains unconfigured, with the same bounded
+2–20 s paced backoff. This lets a cold boot recover when the plugin service
+starts before the desktop secret service is ready: each failed attempt shows
+the read warning, and a later successful lookup clears it and signs in with
+the stored password. `secret-tool` uses exit code 1 for both a missing entry
+and execution errors, so Observer treats exit 1 as a genuine missing entry
+only when both stdout and stderr are empty (verified against libsecret
+0.21.8.2 and local command/D-Bus failure checks); exit 1 with any diagnostic
+output, a D-Bus/bus failure, or a timeout is a storage failure that retries
+without exposing stderr. An abnormal environment with no session bus at all
+can make libsecret 0.21.8.2 exit 1 without output, which is not distinguishable
+from absence from the command result alone. A genuine missing entry is not a
+failure and is not retried. Manual login, configuration changes, logout, explicit credential
+rejection, or a pending erase guard supersedes the lookup retry; Observer does
+not bypass the guard to reload an old credential.
+
 Fresh setup keeps credentials scoped to the configured server URL. An explicit
 server-address change authorizes trying the current remembered password against
 the newly configured address; login redirects and discovered addresses are
@@ -180,13 +197,18 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   detail rather than a documented plugin API guarantee. If a host adapter never
   calls back, the remaining slots stay occupied and newer HTTP work waits
   rather than exceeding the physical concurrency cap; that is a stated
-  limitation, not silently bypassed. Auth operations (password login,
-  CLI-token probe and remembered-password lookup) are capped at 2 real
+  limitation, not silently bypassed. Automatic auth operations (password
+  login, CLI-token probe and remembered-password lookup) are capped at 2 real
   operations with the latest refresh queued, so repeated refreshes or wakes
-  cannot accumulate ignored login processes. Replacing a stream always stops
-  the previous handle first, leaving at most one active stream. A manual
-  Refresh restarts stuck stream, usage, quota or auth work immediately without
-  exceeding these caps.
+  cannot accumulate ignored login processes. One additional slot, reserved for
+  an explicit password login entered by the user (and retries or renewals of
+  that manual credential), is allowed only when the two normal slots are
+  occupied and no login operation is active or already using the reserved
+  slot; total real auth operations never exceed 3. The reserved slot is not
+  available to remembered-password logins, probes, or concurrent refresh
+  replacements. Replacing a stream always stops the previous handle first,
+  leaving at most one active stream. A manual Refresh restarts stuck stream,
+  usage, quota or auth work immediately without exceeding these caps.
 - **Supported 0.6.5 frames are reconciled.** Unnamed `data:` frames overlay only
   live `activeRequests`/`recentRequests` fields; stream all-period totals never
   overwrite period REST totals. `event: activity` provider arrays are parsed
@@ -396,13 +418,22 @@ delivering a `timedOut` result (`src/scripting/luau_host.cpp` and the process
 runner). The plugin API returns only whether the command was accepted and
 exposes no cancellation handle or PID. Observer passes host timeouts for
 `secret-tool` (lookup 5 s, store 10 s, erase 5 s); the 12 s controller lookup
-deadline is only a fallback beyond the host's 5 s lookup timeout. A timed-out
-lookup releases its queue slot so it cannot block logout or replacement saves,
-and any late callback is ignored, but because termination is not confirmed the
-unconfirmed physical operation keeps counting against the 2-operation auth cap
-until that callback arrives (or remains occupied if it never does). This bounds
-real authentication subprocesses to 2 at the cost that lost callbacks can
-permanently consume a slot. Mutations are never logically abandoned on timeout
+deadline is only a fallback beyond the host's 5 s lookup timeout. Noctalia's
+documented contract calls the `runAsync` callback once, and the v5.8.0 process
+runner kills the child process group at its timeout before the worker thread
+reports its result. However the worker enqueues that result onto the plugin
+runtime's script event queue, which can drop completed async results if the
+runtime is marked unhealthy, is reloading/stopping, or the queue is full; the
+plugin therefore cannot prove that an unconfirmed operation's callback will
+arrive. A timed-out lookup releases its queue slot so it cannot block logout
+or replacement saves, and any late callback is ignored, but the unconfirmed
+physical operation keeps counting against the auth cap until a callback
+arrives. The one reserved explicit-manual-login slot lets the user recover
+when the two normal slots are held by lost background callbacks, while still
+bounding total real auth operations to 3. If the reserved slot's callback is
+also lost, further auth work waits for a callback or a plugin reload rather
+than launching unbounded processes; that is an unavoidable limitation without
+host cancellation or PID access. Mutations are never logically abandoned on timeout
 because doing so could reorder keyring writes; the store helper removes its
 temporary secret file on shell exit/signal as well as callback cleanup, but a
 completely lost host/kernel failure can still leave cleanup to OS process
@@ -457,16 +488,21 @@ lua tests/auth_client_test.lua
 lua tests/secret_store_test.lua
 lua tests/service_wiring_test.lua
 lua tests/service_auth_wiring_test.lua
+lua tests/service_lookup_retry_test.lua
 python3 tests/plugin_metadata_test.py
 ```
 
 Tests use injected HTTP, subprocess, stream, clock and secret-store adapters
 and checked-in fixtures. Recovery and lifecycle tests cover idle heartbeats,
 silent stream stalls, request watchdogs, late/superseded responses, partial
-usage and quota failures, paced retry backoff, supported stream frames,
-delayed boot connectivity, onResume-driven checks, wall-clock no-resume wake
-fallback, wakes, network interruptions and capped-backoff recovery across
-reachability against the one-minute fresh-status target including update-tick
-granularity, and repeated refreshes with bounded real HTTP/auth concurrency.
+usage and quota failures, paced retry backoff, failed remembered-password
+lookup recovery when secret storage becomes available after cold boot,
+`secret-tool` exit-1 service-error retries and clean missing-entry non-retry,
+lost lookup-callback timeout backoff and reserved manual-login capacity
+bounds, supported stream frames, delayed boot connectivity, onResume-driven checks,
+wall-clock no-resume wake fallback, wakes, network interruptions and
+capped-backoff recovery across reachability against the one-minute
+fresh-status target including update-tick granularity, and repeated refreshes
+with bounded real HTTP/auth concurrency.
 External commands declared in `plugin.toml` are `curl`, `secret-tool` and
 `xdg-open`; `secret-tool` is optional at runtime.
