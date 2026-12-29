@@ -17,9 +17,12 @@ state or keyring entries.
   `/api/usage/stats?period=...` for period usage and model breakdowns,
   `/api/providers` plus `/api/usage/<connectionId>` for provider quotas.
   Older 9Router versions are best-effort only, not a release requirement.
-  Compatibility has been checked against source and offline fixtures, not yet
-  against a live VPS. The stream liveness and reconciliation details below
-  follow the documented 0.6.5 `: ping` heartbeat (25 s) and unnamed stats
+  Source and offline acceptance checks exist, and issue #33 records live
+  checks on Noctalia 5.8.0 / 9Router 0.6.5 over Tailscale. Those live checks
+  do not establish that all acceptance criteria passed: issue #33 remains
+  open with pending checks, including measured server-reachability-to-recovery
+  timing. The stream liveness and reconciliation details below follow the
+  documented 0.6.5 `: ping` heartbeat (25 s) and unnamed stats
   snapshots, named `event: activity` frames, and REST usage/quota routes.
 - **Noctalia v5.4.0** or newer is required by `plugin_api = 43`. This is the
   target baseline, not a silent raise to API 47/48. Password input uses the
@@ -266,8 +269,7 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   can still prevent any line or snapshot from arriving on every attempt;
   configure `proxy_buffering off` and treat that as an external limitation
   rather than weakening the deadlines or claiming a guarantee for abnormal
-  external conditions. Live VPS/Tailscale validation is tracked separately and
-  has not been performed in this offline environment.
+  external conditions.
 - Automated controlled-clock checks assert fresh status within 60 s of
   reachability for delayed boot connectivity, sustained outage retry, silent
   stream replacement, a silent initial stream start and a silent stream after
@@ -275,6 +277,62 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   recovery with `onResume()` and with no resume callback at all. They account
   for the 1 s update tick in the watchdog and deadline budgets and also assert
   the physical HTTP concurrency cap while watchdogs and repeated refreshes run.
+
+### Recorded live checks
+
+Issue #33 records live checks on a VPS over Tailscale with Noctalia 5.8.0 and
+9Router 0.6.5. They do not establish that all acceptance criteria passed:
+issue #33 remains open for remaining acceptance checks. Measured
+server-reachability-to-recovery timing against the one-minute target remains
+unmeasured/pending.
+
+- **Suspend/resume.** After Tailscale/9Router reconnection and resuming a
+  session, the bar, Activity and Models behaved correctly; request
+  start/finish/model updates were observed within about 1 s once activity was
+  flowing. That is event propagation latency, not the time from network
+  reachability to recovery. Recovery timing against the one-minute target was
+  not measured in this run, and no claim is made about quota/usage freshness
+  or accuracy after interruption.
+- **Tailscale disconnect/reconnect.** After the outage-indicator/activity
+  recovery fixes, a connection outage showed `Reconnecting…`. Once Tailscale
+  reconnected, active models returned about 10 s later, and a follow-up
+  confirmed usage and quotas were current, with no manual refresh or Noctalia
+  restart. An earlier test had a last-model outage-indicator issue; the retest
+  covered that fix. The ~10 s was measured from Tailscale reconnection, not
+  independently verified server reachability, so this remains open pending
+  measured server-reachability-to-recovery timing and remaining acceptance
+  checks.
+- **Password rotation.** After rotating the dashboard password, the existing
+  Observer session stayed connected until the Observer service was
+  hot-reloaded for a fix. After the hot reload, Observer displayed
+  `Login needed`; entering the new password brought it back up. A Noctalia
+  restart was not reported, and the existing session staying connected until hot
+  reload does not demonstrate automatic session rejection. Session storage
+  persistence and usage/quotas/warnings were not verified; password rotation
+  and session recovery remain pending full verification.
+- **Cold boot.** After a reboot, Observer connected automatically without
+  manual refresh or an additional Noctalia restart, and usage and quotas
+  became current after recovery; the last active model was observed in the
+  UI. The user's approximate estimate was ~20 s, while sanitized logs showed
+  secret-service readiness ~25 s after Observer startup and a successful
+  login around ~30 s. These are reconstructed approximate timings, not a
+  measured server-reachability-to-freshness recovery time. The status-wording
+  fix `f85d677` was hot-reloaded after this boot, so live boot behavior of the
+  updated label has not been retested.
+- **Automatic session recovery after HTTP 401 (injected test).** With user
+  approval, a temporary Observer-only test hook in a patched build corrupted
+  the in-memory session to simulate an expired session; the hook was removed
+  afterward and the restored offline tests pass. This was not natural password
+  expiry or server-side session revocation. On the next normal scheduled
+  request, a genuine HTTP 401 was received; Observer automatically logged in
+  with the remembered credential and returned connected with fresh activity,
+  usage and quotas, without manual refresh, Noctalia restart or password
+  entry. Reported timings were ~0.38 s from 401 to fresh data, ~3.1 s for the
+  full quota/data cycle, and ~14.8 s from hook injection to fresh data
+  (including waiting for the scheduled poll). These timings reflect this
+  injected failure path, not natural expiry or server revocation; the ~14.8 s
+  includes scheduled-poll wait rather than pure recovery, and does not by
+  itself establish measured server-reachability-to-recovery timing.
 
 ## Authentication modes
 
