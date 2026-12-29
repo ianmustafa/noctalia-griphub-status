@@ -267,8 +267,9 @@ assertEqual(commandSets[#commandSets].password, nil, "password absent from share
 assertTrue(type(commandSets[#commandSets].handoff) == "string", "handoff filename passed in command")
 assertTrue(commandSets[#commandSets].expires_at > commandSets[#commandSets].issued_at,
   "handoff command carries bounded expiry")
-assertEqual(files[panelDataDir .. "/" .. commandSets[#commandSets].handoff], "panel-password-secret",
-  "password stored in one-shot handoff file")
+assertEqual(files[panelDataDir .. "/" .. commandSets[#commandSets].handoff],
+  "http://localhost:20128\npanel-password-secret",
+  "password stored in one-shot handoff file bound to shown server")
 assertTrue(not allText(rendered):find("panel-password-secret", 1, true), "password not rendered")
 
 resetOutputs()
@@ -455,8 +456,9 @@ onPasswordChange(replacementSecret)
 click(findButton(rendered, "Update password"))
 assertEqual(commandSets[#commandSets].action, "login", "update uses existing login command")
 assertEqual(commandSets[#commandSets].password, nil, "update keeps password out of shared state")
-assertEqual(files[panelDataDir .. "/" .. commandSets[#commandSets].handoff], replacementSecret,
-  "update writes replacement password to handoff file")
+assertEqual(files[panelDataDir .. "/" .. commandSets[#commandSets].handoff],
+  "https://vps.example:20128\n" .. replacementSecret,
+  "update writes replacement password bound to shown server")
 assertEqual(#commandSets, 1, "update never sends logout")
 assertTrue(not allText(rendered):find(replacementSecret, 1, true), "replacement password not rendered")
 assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) == nil,

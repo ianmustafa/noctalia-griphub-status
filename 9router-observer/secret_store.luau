@@ -113,9 +113,8 @@ function M.new(adapters)
         return
       end
       local secret = rawSecret
-      -- Strip only the single newline secret-tool itself appends; any trailing
-      -- newlines/CR that belong to the stored password remain intact.
-      if secret:sub(-1) == "\n" then secret = secret:sub(1, -2) end
+      -- secret-tool writes the stored bytes verbatim when stdout is a pipe
+      -- (no synthetic trailing LF); preserve every decoded byte exactly.
       if secret == "" then
         deliver({ ok = true, secret = nil })
         return

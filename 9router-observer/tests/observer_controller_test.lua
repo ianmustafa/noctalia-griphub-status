@@ -2115,7 +2115,14 @@ do
     local settings = config({ remember_password = true, base_url = "http://first.example:20128" })
     local h = newHarness({
       config = settings,
-      loadResult = { ok = true, secret = loadSecret },
+      loadHandler = function(scope, callback)
+        if scope == "http://first.example:20128" then
+          callback({ ok = true, secret = loadSecret })
+        else
+          callback({ ok = true, secret = nil })
+        end
+        return true
+      end,
     })
     h.controller:start()
     h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=first-cookie" })
@@ -4339,6 +4346,272 @@ do
     "auth_token=cleanup-reload-old-cookie", "auth_token=cleanup-reload-new-cookie",
     "auth_token=cleanup-reload-reinit-cookie",
   }, "cleanup reload emits")
+end
+
+-- 41. Policy restoration guards, transient/stale replacement fallback, and
+-- server-change keyring preference/rollback safety.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+
+  -- Fallback erase succeeded before a 403 policy denial: old entry is gone, so
+  -- do not restore it as remembered/saved.
+  local eraseFiles = {}
+  local erasedStored = { [A] = "policy-fallback-old-secret" }
+  local eraseCallbacks = {}
+  local fallbackErase = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = eraseFiles,
+    dataDir = "/data/observer-policy-fallback-erased-test",
+    writeFile = function(path, content)
+      if path:find(".superseded-", 1, true) then return false end
+      eraseFiles[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if eraseFiles[path] == nil then return nil, "not found" end
+      return eraseFiles[path]
+    end,
+    fileExists = function(path) return eraseFiles[path] ~= nil end,
+    removeFile = function(path) eraseFiles[path] = nil; return true end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = erasedStored[scope] })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      erasedStored[scope] = nil
+      callback({ ok = true })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      erasedStored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+  })
+  fallbackErase.controller:start()
+  fallbackErase.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=policy-fallback-old-cookie" })
+  assertTrue(fallbackErase.controller:login("policy-fallback-replacement"), "fallback policy login accepted")
+  assertEqual(#eraseCallbacks, 1, "fallback erase ran for policy replacement")
+  assertEqual(#fallbackErase.loginCalls, 2, "replacement login resumed after fallback erase")
+  fallbackErase.loginCalls[2].callback({
+    outcome = "policy_denied",
+    reason = "Dashboard access through the tunnel is disabled on 9Router",
+  })
+  local erasedPolicy = fallbackErase.controller:getState()
+  assertEqual(erasedPolicy.status, "authentication_required", "policy denial after erased old entry requires action")
+  assertEqual(erasedPolicy.remembered, false, "erased old entry is not restored as remembered")
+  assertEqual(erasedPolicy.storage_status, "not_requested", "erased old entry is not restored as saved")
+  assertEqual(#fallbackErase.secretStoreCalls.erase, 1, "only fallback erase touched keyring")
+  local markerAfterErasedPolicy = 0
+  for path in pairs(eraseFiles) do
+    if path:find(".superseded-", 1, true) then markerAfterErasedPolicy = markerAfterErasedPolicy + 1 end
+  end
+  assertEqual(markerAfterErasedPolicy, 0, "policy denial leaves no replacement guard marker")
+
+  -- Marker cleanup failure during policy denial must not report the old entry
+  -- as restored/saved.
+  local cleanupFiles = {}
+  local cleanupFail = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 150,
+    files = cleanupFiles,
+    dataDir = "/data/observer-policy-cleanup-fail-test",
+    writeFile = function(path, content) cleanupFiles[path] = content; return true end,
+    readFile = function(path)
+      if cleanupFiles[path] == nil then return nil, "not found" end
+      return cleanupFiles[path]
+    end,
+    fileExists = function(path) return cleanupFiles[path] ~= nil end,
+    removeFile = function(path)
+      if path:find(".superseded-", 1, true) then return false end
+      cleanupFiles[path] = nil
+      return true
+    end,
+    loadResult = { ok = true, secret = "policy-cleanup-old-secret" },
+  })
+  cleanupFail.controller:start()
+  cleanupFail.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=policy-cleanup-old-cookie" })
+  cleanupFail.controller:login("policy-cleanup-replacement")
+  cleanupFail.loginCalls[2].callback({
+    outcome = "policy_denied",
+    reason = "Login blocked by 9Router policy",
+  })
+  local unconfirmedPolicy = cleanupFail.controller:getState()
+  assertEqual(unconfirmedPolicy.remembered, false, "unconfirmed guard cleanup is not remembered")
+  assertEqual(unconfirmedPolicy.storage_status, "failed", "unconfirmed guard cleanup keeps failed status")
+  assertTrue(contains(unconfirmedPolicy.storage_warning or "", "save password"),
+    "unconfirmed guard cleanup keeps warning")
+  assertEqual(#cleanupFail.secretStoreCalls.erase, 0, "policy denial erases no old entry")
+
+  -- Replacement fallback survives a transient 429 retry and restores old state
+  -- if the retried login is policy-denied.
+  local transientFiles = {}
+  local transient = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 200,
+    files = transientFiles,
+    dataDir = "/data/observer-policy-transient-429-test",
+    writeFile = function(path, content) transientFiles[path] = content; return true end,
+    readFile = function(path)
+      if transientFiles[path] == nil then return nil, "not found" end
+      return transientFiles[path]
+    end,
+    fileExists = function(path) return transientFiles[path] ~= nil end,
+    removeFile = function(path) transientFiles[path] = nil; return true end,
+    loadResult = { ok = true, secret = "transient-old-stored-secret" },
+  })
+  transient.controller:start()
+  transient.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=transient-old-cookie" })
+  transient.controller:login("transient-replacement-secret")
+  transient.loginCalls[2].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 2,
+  })
+  assertEqual(transient.controller:getState().status, "connection_error", "replacement 429 waits")
+  transient.setNow(202)
+  transient.controller:tick()
+  assertEqual(#transient.loginCalls, 3, "replacement retries after transient 429")
+  assertEqual(transient.loginCalls[3].password, "transient-replacement-secret",
+    "retry keeps replacement credential")
+  transient.loginCalls[3].callback({
+    outcome = "policy_denied",
+    reason = "Dashboard access through the tunnel is disabled on 9Router",
+  })
+  local transientPolicy = transient.controller:getState()
+  assertEqual(transientPolicy.remembered, true, "transient retry preserves old remembered state")
+  assertEqual(transientPolicy.storage_status, "saved", "transient retry preserves old saved state")
+  assertEqual(transientPolicy.storage_warning, nil, "restored old state clears guard warning")
+  assertEqual(#transient.secretStoreCalls.erase, 0, "policy denial retains old stored credential")
+
+  -- A stale callback from an older generation must not clear a newer attempt's
+  -- fallback snapshot.
+  local staleFiles = {}
+  local stale = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 300,
+    files = staleFiles,
+    dataDir = "/data/observer-policy-stale-callback-test",
+    writeFile = function(path, content) staleFiles[path] = content; return true end,
+    readFile = function(path)
+      if staleFiles[path] == nil then return nil, "not found" end
+      return staleFiles[path]
+    end,
+    fileExists = function(path) return staleFiles[path] ~= nil end,
+    removeFile = function(path) staleFiles[path] = nil; return true end,
+    loadResult = { ok = true, secret = "stale-old-stored-secret" },
+  })
+  stale.controller:start()
+  stale.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=stale-old-cookie" })
+  stale.controller:login("stale-replacement-secret")
+  assertEqual(#stale.loginCalls, 2, "stale test first replacement login pending")
+  stale.settings.refresh_seconds = 30
+  stale.controller:onConfigChanged()
+  assertEqual(#stale.loginCalls, 3, "reload starts newer replacement login generation")
+  stale.loginCalls[2].callback({
+    outcome = "policy_denied",
+    reason = "stale old generation policy callback",
+  })
+  assertEqual(stale.controller:getState().status, "connecting",
+    "stale policy callback cannot mutate newer generation")
+  stale.loginCalls[3].callback({
+    outcome = "policy_denied",
+    reason = "Dashboard access through the tunnel is disabled on 9Router",
+  })
+  local stalePolicy = stale.controller:getState()
+  assertEqual(stalePolicy.remembered, true, "stale callback did not clear fallback snapshot")
+  assertEqual(stalePolicy.storage_status, "saved", "newer policy denial restores remembered state")
+  assertEqual(#stale.secretStoreCalls.erase, 0, "stale policy denial does not erase old stored credential")
+
+  -- Server change prefers B's own saved keyring entry over forwarding A.
+  local preferFiles = {}
+  local preferStored = { [A] = "server-a-secret", [B] = "server-b-keyring-secret" }
+  local preferLoads = {}
+  local prefer = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 400,
+    files = preferFiles,
+    dataDir = "/data/observer-server-prefer-b-test",
+    writeFile = function(path, content) preferFiles[path] = content; return true end,
+    readFile = function(path)
+      if preferFiles[path] == nil then return nil, "not found" end
+      return preferFiles[path]
+    end,
+    fileExists = function(path) return preferFiles[path] ~= nil end,
+    removeFile = function(path) preferFiles[path] = nil; return true end,
+    loadHandler = function(scope, callback)
+      preferLoads[#preferLoads + 1] = scope
+      callback({ ok = true, secret = preferStored[scope] })
+      return true
+    end,
+  })
+  prefer.controller:start()
+  prefer.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=prefer-a-cookie" })
+  prefer.settings.base_url = B
+  prefer.controller:onConfigChanged()
+  assertEqual(preferLoads[#preferLoads], B, "server change checks new server keyring")
+  assertEqual(#prefer.loginCalls, 2, "new server own stored credential starts login")
+  assertEqual(prefer.loginCalls[2].base_url, B, "preferred login targets new server")
+  assertEqual(prefer.loginCalls[2].password, "server-b-keyring-secret",
+    "new server keyring preferred over forwarded A credential")
+  local preferMarkers = 0
+  for path in pairs(preferFiles) do
+    if path:find(".superseded-", 1, true) or path:find(".erase-pending-", 1, true) then
+      preferMarkers = preferMarkers + 1
+    end
+  end
+  assertEqual(preferMarkers, 0, "preferred B keyring login writes no replacement guard marker")
+  prefer.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=prefer-b-cookie" })
+  assertEqual(prefer.controller:getState().storage_status, "saved", "preferred B login stays saved")
+
+  -- When B has no keyring entry, forwarding A must not write B guards or strand
+  -- a later B saved credential on 401/403.
+  local carryFiles = {}
+  local carryStored = { [A] = "server-a-carry-secret" }
+  local carry = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 500,
+    files = carryFiles,
+    dataDir = "/data/observer-server-carry-fallback-test",
+    writeFile = function(path, content) carryFiles[path] = content; return true end,
+    readFile = function(path)
+      if carryFiles[path] == nil then return nil, "not found" end
+      return carryFiles[path]
+    end,
+    fileExists = function(path) return carryFiles[path] ~= nil end,
+    removeFile = function(path) carryFiles[path] = nil; return true end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = carryStored[scope] })
+      return true
+    end,
+  })
+  carry.controller:start()
+  carry.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=carry-a-cookie" })
+  carry.settings.base_url = B
+  carry.controller:onConfigChanged()
+  assertEqual(#carry.loginCalls, 2, "missing B keyring falls back to confirmed A credential")
+  assertEqual(carry.loginCalls[2].password, "server-a-carry-secret", "fallback forwards A password")
+  local carryMarkers = 0
+  for path in pairs(carryFiles) do
+    if path:find(".superseded-", 1, true) or path:find(".erase-pending-", 1, true) then
+      carryMarkers = carryMarkers + 1
+    end
+  end
+  assertEqual(carryMarkers, 0, "forwarded A trial writes no new-server guard marker")
+  carry.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+  assertEqual(#carry.secretStoreCalls.erase, 0, "rejected forwarded A password erases no new-server entry")
+  assertEqual(carry.controller:getState().status, "authentication_required",
+    "rejected forwarded credential requires new password")
+  carryStored[B] = "server-b-later-saved-secret"
+  carry.controller:onConfigChanged()
+  assertEqual(#carry.loginCalls, 3, "subsequent B reload uses B saved credential")
+  assertEqual(carry.loginCalls[3].base_url, B, "reloaded B login targets B")
+  assertEqual(carry.loginCalls[3].password, "server-b-later-saved-secret",
+    "B saved entry is not stranded after rejected A forward")
 end
 
 print("observer controller setup and auth state tests passed")

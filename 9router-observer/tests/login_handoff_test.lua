@@ -51,46 +51,67 @@ end
 -- non-secret metadata in the shared command.
 do
   local _, adapters, files, dir = newHarness({ now = 1000 })
-  local command = Handoff.publish(adapters, "handoff-secret-value")
+  local server = "http://shown.example:20128"
+  local command = Handoff.publish(adapters, "handoff-secret-value", server)
   assertTrue(command ~= nil, "publish returns command")
   assertEqual(command.action, "login", "command action is login")
   assertTrue(Handoff.isValidFilename(command.handoff), "command carries valid filename")
   assertEqual(command.password, nil, "command state carries no password field")
   local path = dir .. "/" .. command.handoff
-  assertEqual(files[path], "handoff-secret-value", "handoff file stores password")
+  assertEqual(files[path], server .. "\nhandoff-secret-value",
+    "handoff file binds shown server and stores password")
   assertEqual(command.issued_at, 1000, "issued timestamp recorded")
   assertEqual(command.expires_at, 1015, "bounded expiry recorded")
 
-  local consumed = Handoff.consume(adapters, command, 1005)
+  local consumed = Handoff.consume(adapters, command, 1005, server)
   assertEqual(consumed, "handoff-secret-value", "valid handoff consumes password")
   assertEqual(files[path], nil, "consume removes file one-shot")
-  assertEqual(Handoff.consume(adapters, command, 1006), nil, "replayed handoff cannot be consumed twice")
+  assertEqual(Handoff.consume(adapters, command, 1006, server), nil,
+    "replayed handoff cannot be consumed twice")
+end
+
+-- 1c. A handoff bound to the server shown in the panel cannot be consumed by
+-- a different active server; mismatch still removes the file one-shot.
+do
+  local _, adapters, files, dir = newHarness({ now = 1000 })
+  local shown = "http://shown.example:20128"
+  local active = "http://other.example:20128"
+  local command = Handoff.publish(adapters, "race-secret", shown)
+  local path = dir .. "/" .. command.handoff
+  assertEqual(Handoff.consume(adapters, command, 1001, active), nil,
+    "server mismatch discards stale handoff password")
+  assertEqual(files[path], nil, "server mismatch still removes handoff file")
+  assertEqual(Handoff.publish(adapters, "bad-server-secret", "http://bad\nserver"), nil,
+    "server binding rejects control/newline characters")
+  assertEqual(Handoff.publish(adapters, "blank-server-secret", ""), nil,
+    "server binding requires an explicit server")
 end
 
 -- 2. Expired, oversized, malformed or traversal handoffs are rejected and any
 -- matching file is removed rather than used.
 do
   local _, adapters, files, dir = newHarness({ now = 1000 })
-  local command = Handoff.publish(adapters, "expired-secret")
+  local server = "http://shown.example:20128"
+  local command = Handoff.publish(adapters, "expired-secret", server)
   local path = dir .. "/" .. command.handoff
-  assertEqual(Handoff.consume(adapters, command, 1015), nil, "expired handoff rejected")
+  assertEqual(Handoff.consume(adapters, command, 1015, server), nil, "expired handoff rejected")
   assertEqual(files[path], nil, "expired handoff file cleanup attempted")
-  local tooLong = Handoff.publish(adapters, "too-long-secret")
+  local tooLong = Handoff.publish(adapters, "too-long-secret", server)
   tooLong.expires_at = tooLong.issued_at + 60
   local longPath = dir .. "/" .. tooLong.handoff
-  assertEqual(Handoff.consume(adapters, tooLong, 1001), nil, "overlong expiry rejected")
+  assertEqual(Handoff.consume(adapters, tooLong, 1001, server), nil, "overlong expiry rejected")
   assertEqual(files[longPath], nil, "overlong handoff removed")
 
   files[dir .. "/victim"] = "outside-secret"
   assertEqual(Handoff.consume(adapters, {
     action = "login", handoff = "../victim", issued_at = 1000, expires_at = 1010,
-  }, 1001), nil, "traversal handoff rejected")
+  }, 1001, server), nil, "traversal handoff rejected")
   assertEqual(files[dir .. "/victim"], "outside-secret", "outside file untouched")
 
-  local past = Handoff.publish(adapters, "future-issued")
+  local past = Handoff.publish(adapters, "future-issued", server)
   past.issued_at = 1010
   local pastPath = dir .. "/" .. past.handoff
-  assertEqual(Handoff.consume(adapters, past, 1005), nil, "future issued handoff rejected")
+  assertEqual(Handoff.consume(adapters, past, 1005, server), nil, "future issued handoff rejected")
   assertEqual(files[pastPath], nil, "future issued handoff removed")
 end
 
@@ -103,14 +124,15 @@ do
       return path:find(".login-handoff-", 1, true) ~= nil
     end,
   })
-  local command = Handoff.publish(adapters, "unremovable-secret")
+  local command = Handoff.publish(adapters, "unremovable-secret", "http://shown.example:20128")
   local path = dir .. "/" .. command.handoff
-  assertEqual(Handoff.consume(adapters, command, 1001), nil,
+  assertEqual(Handoff.consume(adapters, command, 1001, "http://shown.example:20128"), nil,
     "removal failure refuses to return password")
-  assertEqual(files[path], "unremovable-secret", "file remains when host removal fails")
+  assertEqual(files[path], "http://shown.example:20128\nunremovable-secret",
+    "file remains when host removal fails")
 
   local _, failWrites, _, _ = newHarness({ now = 1000, writeFails = true })
-  assertEqual(Handoff.publish(failWrites, "write-fail-secret"), nil,
+  assertEqual(Handoff.publish(failWrites, "write-fail-secret", "http://shown.example:20128"), nil,
     "publish failure returns no command")
 
   local cleanMtimes = {}

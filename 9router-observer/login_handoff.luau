@@ -84,19 +84,30 @@ function M.commandValid(command, now)
   return true
 end
 
--- Write a short-lived handoff file and return the non-secret shared-state
--- command, or nil if the host could not create it.
-function M.publish(adapters, password)
+local function validTargetServer(server)
+  return type(server) == "string" and server ~= ""
+    and server:find("[%s%c]") == nil and server:find("\r", 1, true) == nil
+    and server:find("\n", 1, true) == nil
+end
+
+-- Write a short-lived handoff file bound to the server shown in the panel and
+-- return the non-secret shared-state command, or nil if the host could not
+-- create it.
+function M.publish(adapters, password, targetServer)
   adapters = adapters or {}
   local dataDir = adapters.dataDir
   local passwordValue = password
   if passwordValue == nil then passwordValue = adapters.password end
+  local server = targetServer
+  if server == nil then server = adapters.server end
   local writeFile = adapters.writeFile
   local fileExists = adapters.fileExists
   if type(dataDir) ~= "string" or dataDir == "" or type(passwordValue) ~= "string"
-    or passwordValue == "" or type(writeFile) ~= "function" then
+    or passwordValue == "" or not validTargetServer(server)
+    or type(writeFile) ~= "function" then
     return nil
   end
+  local content = server .. "\n" .. passwordValue
   local current = nowValue(adapters.now)
   for _ = 1, 8 do
     local filename = M.newFilename(current)
@@ -107,7 +118,7 @@ function M.publish(adapters, password)
       exists = okExists and value == true
     end
     if not exists then
-      local okWrite, written = pcall(writeFile, path, passwordValue)
+      local okWrite, written = pcall(writeFile, path, content)
       if okWrite and written == true then
         return M.buildCommand(filename, current)
       end
@@ -117,9 +128,10 @@ function M.publish(adapters, password)
   return nil
 end
 
--- Consume one handoff file. The file is removed even when validation/read
--- fails so a handoff can never be replayed or linger after a rejected attempt.
-function M.consume(adapters, command, now)
+-- Consume one handoff file for the currently active server. The file is
+-- removed even on mismatch/validation failure so a stale handoff cannot be
+-- replayed or linger.
+function M.consume(adapters, command, now, expectedServer)
   adapters = adapters or {}
   local dataDir = adapters.dataDir
   if type(command) == "table" and M.isValidFilename(command.handoff) then
@@ -141,7 +153,15 @@ function M.consume(adapters, command, now)
         return nil
       end
       if type(content) ~= "string" or content == "" then return nil end
-      return content
+      local newlineAt = content:find("\n", 1, true)
+      if newlineAt == nil then return nil end
+      local boundServer = content:sub(1, newlineAt - 1)
+      local password = content:sub(newlineAt + 1)
+      if not validTargetServer(boundServer) or password == "" then return nil end
+      if not validTargetServer(expectedServer) or boundServer ~= expectedServer then
+        return nil
+      end
+      return password
     end
   end
   return nil

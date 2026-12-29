@@ -82,10 +82,10 @@ do
   assertTrue(not contains(table.concat(argv, " "), "stored password"),
     "lookup payload never appears in argv")
   assertTrue(not contains(argv[3], scope), "scope not interpolated into shell script")
-  runCalls[1].callback(lookupResult("stored password \n", 0))
+  runCalls[1].callback(lookupResult("stored password ", 0))
   assertEqual(#captured, 1, "lookup callback delivered")
   assertEqual(captured[1].ok, true, "lookup success")
-  assertEqual(captured[1].secret, "stored password ", "lookup preserves spaces and strips CLI newline")
+  assertEqual(captured[1].secret, "stored password ", "lookup preserves spaces exactly")
 end
 
 -- 1b. Lossless framed lookup preserves multiline and trailing CR/LF secrets
@@ -96,11 +96,12 @@ do
     "line1\r\nline2\r\n\n",
     "line1\rline2\r",
     "single trailing newline\n",
+    "no trailing newline",
   }) do
     local store, runCalls = newHarness()
     local captured = nil
     store:load("http://localhost:20128", function(result) captured = result end)
-    local rawOutput = secret .. "\n"
+    local rawOutput = secret
     local framed = lookupResult(rawOutput, 0)
     framed.stdout = framed.stdout .. "\r\n\r\n"
     runCalls[1].callback(framed)

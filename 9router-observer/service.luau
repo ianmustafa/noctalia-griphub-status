@@ -162,7 +162,8 @@ end
 local function handleAction(action, payload)
   if type(action) ~= "string" then return false end
   if action == "login" then
-    local password = LoginHandoff.consume(handoffAdapter(), payload, os.time())
+    local activeBase = controller:getState().base_url
+    local password = LoginHandoff.consume(handoffAdapter(), payload, os.time(), activeBase)
     if type(password) == "string" and password ~= "" then controller:login(password) end
   elseif action == "retry" or action == "reconnect" then
     controller:retry()

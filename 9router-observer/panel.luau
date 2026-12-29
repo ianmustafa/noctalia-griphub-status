@@ -1173,7 +1173,8 @@ function onLogin()
   if adapters.dataDir ~= nil then
     LoginHandoff.cleanup(adapters, os.time())
   end
-  local command = LoginHandoff.publish(adapters, submitted)
+  local targetServer = type(status.base_url) == "string" and status.base_url or ""
+  local command = LoginHandoff.publish(adapters, submitted, targetServer)
   submitted = nil
   if command == nil then
     formError = tr("panel.login_handoff_failed")

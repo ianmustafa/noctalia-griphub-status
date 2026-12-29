@@ -98,6 +98,7 @@ local initial = state["9router-observer.status"]
 assertTrue(type(initial) == "table", "service publishes initial status")
 assertEqual(initial.status, "unconfigured", "service starts unconfigured")
 assertEqual(initial.reason, "Enter a password to connect", "initial reason")
+assertEqual(initial.base_url, "http://localhost:20128", "initial status publishes configured server URL")
 
 -- Legacy shared-state plaintext password commands are ignored.
 noctalia.state.set("9router-observer.command", { action = "login", password = "wiring-secret-password" })
@@ -106,9 +107,25 @@ assertEqual(state["9router-observer.status"].status, "unconfigured",
 assertEqual(#runCalls, 0, "plaintext password command starts no process")
 
 local wiringDir = "/tmp/opencode/observer-fake-data"
-local wiringHandoff = ".login-handoff-service-wiring-1-100"
 local wiringNow = os.time()
-files[wiringDir .. "/" .. wiringHandoff] = "wiring-secret-password"
+-- A handoff bound to a server other than the active one is discarded.
+local staleHandoff = ".login-handoff-stale-1-100"
+files[wiringDir .. "/" .. staleHandoff] = "http://old.example:20128\nstale-server-password"
+noctalia.state.set("9router-observer.command", {
+  action = "login",
+  handoff = staleHandoff,
+  issued_at = wiringNow,
+  expires_at = wiringNow + 15,
+})
+assertEqual(state["9router-observer.status"].status, "unconfigured",
+  "stale server handoff cannot log in to active server")
+assertEqual(#runCalls, 0, "stale server handoff starts no login process")
+assertEqual(files[wiringDir .. "/" .. staleHandoff], nil, "stale server handoff file removed")
+local staleReason = tostring(state["9router-observer.status"].reason or "")
+assertTrue(not contains(staleReason, "old.example"), "stale address not logged in reason")
+assertTrue(not contains(staleReason, "stale-server-password"), "stale password not logged")
+local wiringHandoff = ".login-handoff-service-wiring-1-101"
+files[wiringDir .. "/" .. wiringHandoff] = "http://localhost:20128\nwiring-secret-password"
 noctalia.state.set("9router-observer.command", {
   action = "login",
   handoff = wiringHandoff,

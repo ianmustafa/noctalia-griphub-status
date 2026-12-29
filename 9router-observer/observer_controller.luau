@@ -723,6 +723,10 @@ function M.new(adapters)
           if accepted == false then result = { ok = false } end
           if scopeReplacementToken[scope] ~= eraseToken then return end
           if type(result) == "table" and result.ok == true then
+            if type(self.preLoginCredential) == "table"
+              and self.preLoginCredential.scope == scope then
+              self.preLoginCredential.oldEntryErased = true
+            end
             self:clearFailedErase(scope, true, true)
             self:resumePendingReplacement(scope, eraseToken)
           else
@@ -906,7 +910,12 @@ function M.new(adapters)
     if data ~= nil and type(data.snapshot) == "function" then
       local dataState = data:snapshot()
       if type(dataState) == "table" then
-        for key, value in pairs(dataState) do snapshot[key] = value end
+        for key, value in pairs(dataState) do
+          -- The controller owns the configured server URL; data starts with an
+          -- empty base_url until a session begins and must not erase it from
+          -- setup/login states (the panel binds handoffs to this address).
+          if key ~= "base_url" then snapshot[key] = value end
+        end
       end
     end
     return snapshot
@@ -1026,8 +1035,6 @@ function M.new(adapters)
     local delivered = false
     local function onLoginResult(result)
       delivered = true
-      local policyFallback = self.preLoginCredential
-      self.preLoginCredential = nil
       local retryAfter = type(result) == "table" and tonumber(result.retry_after) or nil
       local rateLimited = type(result) == "table" and (result.rate_limited == true or retryAfter ~= nil)
       local function recordStaleRateLimit()
@@ -1055,10 +1062,17 @@ function M.new(adapters)
         self:maybeRunPendingAuthOp()
         return
       end
+      local currentScopeToken = scopeReplacementToken[loginScope]
+      local policyFallback = self.preLoginCredential
+      if policyFallback ~= nil and policyFallback.token ~= currentScopeToken then
+        policyFallback = nil
+        self.preLoginCredential = nil
+      end
       self.loginInFlight = false
       self.pendingAuthAt = nil
       local outcome = type(result) == "table" and result.outcome or "connection_error"
       if outcome == "success" and type(result.cookie) == "string" and result.cookie ~= "" then
+        self.preLoginCredential = nil
         self.sessionCookie = result.cookie
         self.eraseOnReject = true
         local existingDeadline = rateLimitedUntil[loginScope]
@@ -1249,19 +1263,42 @@ function M.new(adapters)
       elseif outcome == "policy_denied" or outcome == "blocked" then
         self.sessionCookie = nil
         if type(policyFallback) == "table" then
-          self:clearFailedErase(self.base_url, true, true, true)
-          self.currentPassword = policyFallback.currentPassword
-          self.currentPasswordManual = policyFallback.currentPasswordManual == true
-          self.credentialStored = policyFallback.credentialStored == true
-          self.remembered = policyFallback.remembered == true
-          self.storage_status = policyFallback.storage_status
-          self.storage_warning = policyFallback.storage_warning
-          self.eraseOnReject = policyFallback.eraseOnReject == true
+          local cleaned = self:clearFailedErase(self.base_url, true, true, true)
+          if cleaned and policyFallback.oldEntryErased ~= true then
+            self.currentPassword = policyFallback.currentPassword
+            self.currentPasswordManual = policyFallback.currentPasswordManual == true
+            self.credentialStored = policyFallback.credentialStored == true
+            self.remembered = policyFallback.remembered == true
+            self.storage_status = policyFallback.storage_status
+            self.storage_warning = policyFallback.storage_warning
+            self.eraseOnReject = policyFallback.eraseOnReject == true
+          else
+            self.currentPassword = nil
+            self.currentPasswordManual = false
+            self.credentialStored = false
+            self.saveCleanupPending = false
+            clearSaveAttempt(self.base_url)
+            self.eraseOnReject = false
+            self.remembered = false
+            local eraseGuard = failedEraseScopes[self.base_url] == true
+            local saveGuard = failedSaveScopes[self.base_url] == true
+              or guardWriteFailedScopes[self.base_url] == true
+              or supersededScopes[self.base_url] == true
+            if eraseGuard or saveGuard then
+              self.storage_status = "failed"
+              self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+            else
+              self.storage_status = "not_requested"
+              self.storage_warning = nil
+            end
+          end
+          self.preLoginCredential = nil
         end
         self:clearRetry()
         self:setState("authentication_required",
           (type(result) == "table" and result.reason) or "Login blocked by 9Router policy")
       elseif outcome == "rejected" then
+        self.preLoginCredential = nil
         self.sessionCookie = nil
         self.currentPassword = nil
         self.currentPasswordManual = false
@@ -1428,6 +1465,7 @@ function M.new(adapters)
     local previousStorageStatus = self.storage_status
     local previousStorageWarning = self.storage_warning
     local previousEraseOnReject = self.eraseOnReject
+    local previousPreLoginCredential = self.preLoginCredential
     local previousEpoch = self.credential_epoch
 
     self.generation = self.generation + 1
@@ -1529,21 +1567,111 @@ function M.new(adapters)
     if serverChanged and previousConfirmedRemembered and self.remember_password
       and type(previousPassword) == "string" and previousPassword ~= "" then
       self:clearRetry()
-      self.currentPassword = previousPassword
-      self.currentPasswordManual = previousManual == true
-      self.storage_status = "not_requested"
-      local settled, guardToken = self:acceptReplacementGuard(self.base_url)
-      if settled then
-        pendingReplacementLogins[self.base_url] = nil
+      local changeScope = self.base_url
+      local function forwardPreviousCredential()
+        if generation ~= self.generation then return end
+        if not self.remember_password or self.auth_mode ~= "password" then return end
+        self.currentPassword = previousPassword
+        self.currentPasswordManual = previousManual == true
+        self.credentialStored = false
+        self.remembered = false
+        self.eraseOnReject = false
+        self.storage_status = "not_requested"
+        self.storage_warning = nil
+        -- No superseded marker/erase guard is written for this trial: a
+        -- rejected or policy-denied forward must leave the new server's own
+        -- stored credential untouched.
         self:startLogin(previousPassword, generation, self.currentPasswordManual)
-      else
-        pendingReplacementLogins[self.base_url] = {
-          password = previousPassword,
-          manual = self.currentPasswordManual,
-          token = guardToken,
-        }
-        self:waitForReplacementGuard()
       end
+      if scopeGuard then
+        self.storage_status = "failed"
+        self.storage_warning = guardedStorageWarning(eraseGuard, displaySaveGuard, self.storage_warning)
+        self:setUnconfigured("Enter a password to connect")
+        return
+      end
+      if type(secretStore.load) == "function" then
+        self:setState("connecting", "Checking remembered password")
+        local op = self:reserveAuthOp("secret", true)
+        if op == nil then
+          self.pendingAuthRestart = true
+          self:setState("connecting", "Waiting to check remembered password")
+          return
+        end
+        self.pendingSecretOp = op
+        local loadGeneration = generation
+        local loadScope = changeScope
+        local function failChangeKeyringLookup()
+          self.remembered = false
+          self.storage_status = "failed"
+          self.storage_warning = READ_FAILURE_WARNING
+          self.lookupRetry = true
+          self:scheduleRetry()
+          self:setState("storage_error", "Waiting for the system secret store")
+        end
+        enqueueSecretOp("load", loadScope, nil, function(result, accepted, skipped)
+          if skipped then
+            self:finishAuthOp(op)
+            if loadGeneration == self.generation and storageBlocked(loadScope) then
+              self.storage_status = "failed"
+              local skipEraseGuard = failedEraseScopes[loadScope] == true
+              local skipSaveGuard = failedSaveScopes[loadScope] == true
+                or guardWriteFailedScopes[loadScope] == true
+                or supersededScopes[loadScope] == true
+              self.storage_warning = guardedStorageWarning(skipEraseGuard, skipSaveGuard, self.storage_warning)
+              self:setUnconfigured("Enter a password to connect")
+            else
+              self:maybeRunPendingAuthOp()
+            end
+            return
+          end
+          if op.finished or loadGeneration ~= self.generation then
+            self:finishAuthOp(op)
+            self:maybeRunPendingAuthOp()
+            return
+          end
+          if accepted == false then
+            self:finishAuthOp(op)
+            if loadGeneration == self.generation then failChangeKeyringLookup() end
+            self:maybeRunPendingAuthOp()
+            return
+          end
+          self:finishAuthOp(op)
+          if type(result) == "table" and result.ok then
+            self:clearRetry()
+            local secret = result.secret
+            if type(secret) == "string" and secret ~= "" then
+              self.remembered = true
+              self.credentialStored = true
+              self.eraseOnReject = true
+              self.storage_status = "saved"
+              self.currentPassword = secret
+              self.currentPasswordManual = false
+              self:startLogin(secret, generation, false)
+              return
+            end
+            forwardPreviousCredential()
+            return
+          end
+          if loadGeneration == self.generation then failChangeKeyringLookup() end
+          self:maybeRunPendingAuthOp()
+        end, {
+          op = op,
+          shouldSkip = function()
+            if op.finished or loadGeneration ~= self.generation then return true end
+            if tombstoneState(loadScope) ~= "absent" then failedEraseScopes[loadScope] = true end
+            if supersededState(loadScope) ~= "absent" then supersededScopes[loadScope] = true end
+            return storageBlocked(loadScope)
+          end,
+          onStart = function()
+            op.startedAt = self:now()
+          end,
+          onSettle = function()
+            self:settleAuthOpPhysical(op)
+          end,
+        })
+        return
+      end
+      forwardPreviousCredential()
       return
     end
 
@@ -1561,6 +1689,12 @@ function M.new(adapters)
       self.currentPassword = previousPassword
       self.currentPasswordManual = previousManual == true
       self.eraseOnReject = previousEraseOnReject == true
+      local sameAttemptToken = scopeReplacementToken[self.base_url]
+      if type(previousPreLoginCredential) == "table"
+        and previousPreLoginCredential.token ~= nil
+        and previousPreLoginCredential.token == sameAttemptToken then
+        self.preLoginCredential = previousPreLoginCredential
+      end
       local sameTokenSaveAttempt = hasSaveAttempt(self.base_url,
         scopeReplacementToken[self.base_url])
       self.saveCleanupPending = previousSaveCleanupPending and sameTokenSaveAttempt
@@ -1775,6 +1909,7 @@ function M.new(adapters)
     if self.credentialStored == true and self.remembered == true
       and self.storage_status == "saved" and not self.saveCleanupPending then
       self.preLoginCredential = {
+        scope = self.base_url,
         currentPassword = self.currentPassword,
         currentPasswordManual = self.currentPasswordManual,
         credentialStored = self.credentialStored,
@@ -1782,6 +1917,7 @@ function M.new(adapters)
         storage_status = self.storage_status,
         storage_warning = self.storage_warning,
         eraseOnReject = self.eraseOnReject,
+        oldEntryErased = false,
       }
     else
       self.preLoginCredential = nil
@@ -1813,6 +1949,9 @@ function M.new(adapters)
       self.storage_warning = nil
     end
     local settled, guardToken = self:acceptReplacementGuard(self.base_url)
+    if self.preLoginCredential ~= nil then
+      self.preLoginCredential.token = guardToken
+    end
     if settled then
       pendingReplacementLogins[self.base_url] = nil
       self:startLogin(password, generation, true)
