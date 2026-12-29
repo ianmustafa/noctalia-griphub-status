@@ -870,4 +870,83 @@ assertTrue(modelsFallbackText:find("last updated " .. expectedModelsClock, 1, tr
 assertTrue(modelsFallbackText:find("last updated " .. wrongOverviewClock, 1, true) == nil,
   "usage stale banner fallback does not use hidden overview period")
 
+-- 5. Any base_url change clears and rekeys the password draft, including
+-- disconnected setup forms, and rejects delayed events from the old form so an
+-- A password cannot be submitted to B.
+resetOutputs()
+local function disconnectedStatus(base, statusName)
+  return {
+    status = statusName or "unconfigured",
+    reason = statusName == "connection_error" and "Unable to reach 9Router" or "Enter a password to connect",
+    base_url = base, auth_mode = "password", remember_password = false,
+    activity_available = false, period_totals = {}, models_usage = {}, quotas = {},
+    quotas_available = false,
+  }
+end
+local function triggerInput(node, value)
+  assertTrue(node ~= nil, "expected input node")
+  local handler = node and node.opts and node.opts.onChange
+  if type(handler) == "function" then
+    handler(value)
+  elseif type(handler) == "string" then
+    assertTrue(type(_G[handler]) == "function", "named handler " .. handler .. " exists")
+    _G[handler](value)
+  else
+    error("input has no change handler")
+  end
+end
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(disconnectedStatus("http://a.example:20128", "unconfigured"))
+local aInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
+local aSubmit = findButton(rendered, "Sign in")
+assertTrue(aInput ~= nil and aSubmit ~= nil, "disconnected A form rendered")
+triggerInput(aInput, "server-a-draft-secret")
+renderStatus(disconnectedStatus("http://b.example:20128", "connection_error"))
+local bInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
+assertTrue(bInput ~= nil, "disconnected B form rendered")
+assertTrue(bInput.opts.key ~= aInput.opts.key, "base URL change rekeys the password input")
+assertEqual(bInput.opts.value, "", "base URL change empties the visible draft")
+assertTrue(not allText(rendered):find("server-a-draft-secret", 1, true), "old draft not rendered after base URL change")
+-- A delayed change/submit from the old A form must be rejected.
+triggerInput(aInput, "old-a-input-event-secret")
+click(aSubmit)
+assertEqual(#commandSets, 0, "old A submit event is ignored after switching to B")
+click(findButton(rendered, "Sign in"))
+assertEqual(#commandSets, 0, "old A change event did not repopulate the B draft")
+assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= nil,
+  "empty B form still reports password required")
+
+-- A new B draft is not overwritten or submitted by delayed A events.
+triggerInput(bInput, "server-b-draft-secret")
+triggerInput(aInput, "late-a-change-secret")
+click(aSubmit)
+assertEqual(#commandSets, 0, "late A input and old A submit cannot submit B draft")
+click(findButton(rendered, "Sign in"))
+assertEqual(#commandSets, 1, "current B form submits once")
+assertEqual(files[panelDataDir .. "/" .. commandSets[1].handoff],
+  "http://b.example:20128\nserver-b-draft-secret",
+  "handoff binds the B draft only to the new server")
+assertTrue(not allText(rendered):find("server-b-draft-secret", 1, true), "B draft never rendered")
+
+-- Connected-to-connected base URL change also clears an open update draft.
+resetOutputs()
+local updateA = {
+  status = "connected", base_url = "http://a.example:20128",
+  auth_mode = "password", remember_password = true, show_model_label = true,
+  busy = false, display_model = "", last_model = "", last_provider = "",
+  active_requests = {}, recent_requests = {}, activity_available = false,
+  period_totals = {}, models_usage = {}, quotas = {}, quotas_available = false,
+}
+renderStatus(updateA)
+click(findButton(rendered, "Update sign-in password"))
+local updateInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
+triggerInput(updateInput, "connected-a-draft-secret")
+local updateB = {}
+for key, value in pairs(updateA) do updateB[key] = value end
+updateB.base_url = "http://b.example:20128"
+renderStatus(updateB)
+assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) == nil,
+  "connected base URL change closes the update password draft")
+assertTrue(not allText(rendered):find("connected-a-draft-secret", 1, true), "old connected draft not retained")
+
 print("observer panel tests passed")

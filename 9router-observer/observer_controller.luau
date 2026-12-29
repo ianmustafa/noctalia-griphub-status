@@ -534,6 +534,8 @@ function M.new(adapters)
     credentialStored = false,
     saveCleanupPending = false,
     preLoginCredential = nil,
+    forwardTrial = nil,
+    guardBlockedLookupScope = nil,
     eraseOnReject = false,
     credential_epoch = 0,
     pendingAuthAt = nil,
@@ -1073,6 +1075,7 @@ function M.new(adapters)
       local outcome = type(result) == "table" and result.outcome or "connection_error"
       if outcome == "success" and type(result.cookie) == "string" and result.cookie ~= "" then
         self.preLoginCredential = nil
+        self.forwardTrial = nil
         self.sessionCookie = result.cookie
         self.eraseOnReject = true
         local existingDeadline = rateLimitedUntil[loginScope]
@@ -1157,6 +1160,7 @@ function M.new(adapters)
                 if scopeReplacementToken[scope] ~= tokenAtStore then return end
                 local isCurrent = scope == self.base_url
                 local canUpdateUI = isCurrent and self.auth_mode == "password" and self.remember_password == true
+                local resumeGuardedLookup = false
                 if type(storeResult) == "table" and storeResult.ok == true then
                   local cleared = self:clearFailedErase(scope, true, true, not canUpdateUI)
                   if canUpdateUI then
@@ -1167,6 +1171,11 @@ function M.new(adapters)
                       self.remembered = true
                       self.storage_status = "saved"
                       self.storage_warning = nil
+                      if self.guardBlockedLookupScope == scope
+                        and self.base_url == scope
+                        and self.status ~= "connected" then
+                        resumeGuardedLookup = true
+                      end
                     else
                       -- Successful write is not a saved state until marker
                       -- cleanup/removal is confirmed.
@@ -1193,7 +1202,11 @@ function M.new(adapters)
                     self.storage_warning = guardedStorageWarning(eraseGuard, true, self.storage_warning)
                   end
                 end
-                if canUpdateUI then self:emit() end
+                if canUpdateUI and not resumeGuardedLookup then self:emit() end
+                if resumeGuardedLookup then
+                  self.guardBlockedLookupScope = nil
+                  self:initialize()
+                end
               end
               enqueueSecretOp("store", scope, password, function(storeResult, accepted, skipped, reason)
                 if skipped then
@@ -1262,9 +1275,22 @@ function M.new(adapters)
         self:startData()
       elseif outcome == "policy_denied" or outcome == "blocked" then
         self.sessionCookie = nil
+        local forwardedTrial = self.forwardTrial
+        self.forwardTrial = nil
+        if type(forwardedTrial) == "table"
+          and forwardedTrial.scope == loginScope
+          and forwardedTrial.password == password then
+          self.currentPassword = nil
+          self.currentPasswordManual = false
+          self.credentialStored = false
+          self.remembered = false
+          self.eraseOnReject = false
+          self.storage_status = "not_requested"
+          self.storage_warning = nil
+        end
         if type(policyFallback) == "table" then
           local cleaned = self:clearFailedErase(self.base_url, true, true, true)
-          if cleaned and policyFallback.oldEntryErased ~= true then
+          if cleaned and self.remember_password and policyFallback.oldEntryErased ~= true then
             self.currentPassword = policyFallback.currentPassword
             self.currentPasswordManual = policyFallback.currentPasswordManual == true
             self.credentialStored = policyFallback.credentialStored == true
@@ -1299,6 +1325,7 @@ function M.new(adapters)
           (type(result) == "table" and result.reason) or "Login blocked by 9Router policy")
       elseif outcome == "rejected" then
         self.preLoginCredential = nil
+        self.forwardTrial = nil
         self.sessionCookie = nil
         self.currentPassword = nil
         self.currentPasswordManual = false
@@ -1466,6 +1493,7 @@ function M.new(adapters)
     local previousStorageWarning = self.storage_warning
     local previousEraseOnReject = self.eraseOnReject
     local previousPreLoginCredential = self.preLoginCredential
+    local previousForwardTrial = self.forwardTrial
     local previousEpoch = self.credential_epoch
 
     self.generation = self.generation + 1
@@ -1482,6 +1510,8 @@ function M.new(adapters)
     self.credentialStored = false
     self.saveCleanupPending = false
     self.preLoginCredential = nil
+    self.forwardTrial = nil
+    self.guardBlockedLookupScope = nil
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
     if preserveRetryDelay then
@@ -1559,20 +1589,47 @@ function M.new(adapters)
     end
 
     -- An explicit server-address change authorizes trying the current
-    -- remembered password against the new address only. Stored entries remain
-    -- scoped to their own server and a successful login saves separately.
+    -- remembered password against the new address only. That authorized trial
+    -- is retained in memory across transient new-server lookup retries scoped
+    -- to the same address, and discarded on switch, manual login or logout.
+    -- Stored entries remain scoped to their own server and a successful login
+    -- saves separately.
     local serverChanged = previousBaseUrl ~= "" and base ~= previousBaseUrl
     local previousConfirmedRemembered = previousRemember and previousCredentialStored == true
       and previousStorageStatus == "saved" and not previousSaveCleanupPending
-    if serverChanged and previousConfirmedRemembered and self.remember_password
-      and type(previousPassword) == "string" and previousPassword ~= "" then
+    local retainedForwardTrial = nil
+    if not serverChanged and type(previousForwardTrial) == "table"
+      and previousForwardTrial.scope == self.base_url
+      and self.auth_mode == "password" and self.remember_password
+      and type(previousForwardTrial.password) == "string"
+      and previousForwardTrial.password ~= "" then
+      retainedForwardTrial = previousForwardTrial
+    end
+    local authorizedTrial = nil
+    if serverChanged then
+      if previousConfirmedRemembered and self.remember_password
+        and self.auth_mode == "password"
+        and type(previousPassword) == "string" and previousPassword ~= "" then
+        authorizedTrial = {
+          scope = self.base_url,
+          password = previousPassword,
+          manual = previousManual == true,
+        }
+      end
+    elseif retainedForwardTrial ~= nil then
+      authorizedTrial = retainedForwardTrial
+    end
+    self.forwardTrial = authorizedTrial
+    if authorizedTrial ~= nil then
+      local trial = authorizedTrial
       self:clearRetry()
       local changeScope = self.base_url
-      local function forwardPreviousCredential()
+      local function forwardTrialCredential()
         if generation ~= self.generation then return end
         if not self.remember_password or self.auth_mode ~= "password" then return end
-        self.currentPassword = previousPassword
-        self.currentPasswordManual = previousManual == true
+        if self.forwardTrial ~= trial or trial.scope ~= self.base_url then return end
+        self.currentPassword = trial.password
+        self.currentPasswordManual = trial.manual == true
         self.credentialStored = false
         self.remembered = false
         self.eraseOnReject = false
@@ -1581,9 +1638,10 @@ function M.new(adapters)
         -- No superseded marker/erase guard is written for this trial: a
         -- rejected or policy-denied forward must leave the new server's own
         -- stored credential untouched.
-        self:startLogin(previousPassword, generation, self.currentPasswordManual)
+        self:startLogin(trial.password, generation, self.currentPasswordManual)
       end
       if scopeGuard then
+        self.forwardTrial = nil
         self.storage_status = "failed"
         self.storage_warning = guardedStorageWarning(eraseGuard, displaySaveGuard, self.storage_warning)
         self:setUnconfigured("Enter a password to connect")
@@ -1612,6 +1670,7 @@ function M.new(adapters)
           if skipped then
             self:finishAuthOp(op)
             if loadGeneration == self.generation and storageBlocked(loadScope) then
+              self.forwardTrial = nil
               self.storage_status = "failed"
               local skipEraseGuard = failedEraseScopes[loadScope] == true
               local skipSaveGuard = failedSaveScopes[loadScope] == true
@@ -1640,6 +1699,7 @@ function M.new(adapters)
             self:clearRetry()
             local secret = result.secret
             if type(secret) == "string" and secret ~= "" then
+              self.forwardTrial = nil
               self.remembered = true
               self.credentialStored = true
               self.eraseOnReject = true
@@ -1649,7 +1709,7 @@ function M.new(adapters)
               self:startLogin(secret, generation, false)
               return
             end
-            forwardPreviousCredential()
+            forwardTrialCredential()
             return
           end
           if loadGeneration == self.generation then failChangeKeyringLookup() end
@@ -1671,7 +1731,7 @@ function M.new(adapters)
         })
         return
       end
-      forwardPreviousCredential()
+      forwardTrialCredential()
       return
     end
 
@@ -1690,7 +1750,7 @@ function M.new(adapters)
       self.currentPasswordManual = previousManual == true
       self.eraseOnReject = previousEraseOnReject == true
       local sameAttemptToken = scopeReplacementToken[self.base_url]
-      if type(previousPreLoginCredential) == "table"
+      if self.remember_password and type(previousPreLoginCredential) == "table"
         and previousPreLoginCredential.token ~= nil
         and previousPreLoginCredential.token == sameAttemptToken then
         self.preLoginCredential = previousPreLoginCredential
@@ -1773,6 +1833,7 @@ function M.new(adapters)
         self:clearRetry()
         self.storage_status = "failed"
         self.storage_warning = guardedStorageWarning(eraseGuard, displaySaveGuard, self.storage_warning)
+        self.guardBlockedLookupScope = self.base_url
         self:setUnconfigured("Enter a password to connect")
         return
       end
@@ -1906,6 +1967,10 @@ function M.new(adapters)
       self:setUnconfigured("Server URL is not configured")
       return false
     end
+    -- An explicit manual login discards any retained server-change trial and
+    -- any guard-blocked automatic lookup continuation.
+    self.forwardTrial = nil
+    self.guardBlockedLookupScope = nil
     if self.credentialStored == true and self.remembered == true
       and self.storage_status == "saved" and not self.saveCleanupPending then
       self.preLoginCredential = {
@@ -2167,6 +2232,8 @@ function M.new(adapters)
     self.credentialStored = false
     self.saveCleanupPending = false
     self.preLoginCredential = nil
+    self.forwardTrial = nil
+    self.guardBlockedLookupScope = nil
     clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
@@ -2285,6 +2352,8 @@ function M.new(adapters)
     self.credentialStored = false
     self.saveCleanupPending = false
     self.preLoginCredential = nil
+    self.forwardTrial = nil
+    self.guardBlockedLookupScope = nil
     clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
     self:stopDataSession()

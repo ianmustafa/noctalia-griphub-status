@@ -47,12 +47,26 @@ local status = {
 
 local password = ""
 local passwordKey = 0
+local passwordScope = ""
+local authFormToken = 0
 local formError = ""
 local updatePasswordOpen = false
 local selected_tab = "activity"
 local selected_overview_period = "today"
 local selected_models_period = "today"
 local selected_provider_filter = "all"
+
+local function currentBaseUrl()
+  return type(status.base_url) == "string" and status.base_url or ""
+end
+
+local function resetPasswordDraft()
+  password = ""
+  passwordKey = passwordKey + 1
+  authFormToken = authFormToken + 1
+  passwordScope = currentBaseUrl()
+  formError = ""
+end
 
 local function tr(key, params)
   local value = noctalia.tr(key, params)
@@ -943,6 +957,8 @@ local function renderUpdatePasswordForm()
     return nil
   end
   local rememberOn = status.remember_password ~= false
+  local formToken = authFormToken
+  local formBase = currentBaseUrl()
   local children = {
     ui.label({ text = tr("panel.update_password_title"), fontSize = 12, fontWeight = "bold", color = "on_surface" }),
     ui.label({ text = tr("panel.update_password_hint"), fontSize = 11, color = "on_surface_variant" }),
@@ -954,14 +970,14 @@ local function renderUpdatePasswordForm()
       password = true,
       focus = true,
       enabled = true,
-      onChange = "onPasswordChange",
-      onSubmit = "onLogin",
+      onChange = function(value) onPasswordChange(value, formToken, formBase) end,
+      onSubmit = function() onLogin(formToken, formBase) end,
     }),
     ui.row({ align = "center", gap = 8 }, {
       ui.button({
         text = tr("panel.update_password_submit"),
         variant = "primary",
-        onClick = "onLogin",
+        onClick = function() onLogin(formToken, formBase) end,
       }),
       ui.button({
         text = tr("panel.cancel"),
@@ -1036,6 +1052,8 @@ function render()
       })
     else
       local rememberOn = status.remember_password ~= false
+      local formToken = authFormToken
+      local formBase = currentBaseUrl()
       local passwordChildren = {
         ui.label({ text = tr("panel.password_label"), fontSize = 12, fontWeight = "medium", color = "on_surface" }),
         ui.input({
@@ -1045,15 +1063,15 @@ function render()
           password = true,
           focus = true,
           enabled = overall ~= "connecting",
-          onChange = "onPasswordChange",
-          onSubmit = "onLogin",
+          onChange = function(value) onPasswordChange(value, formToken, formBase) end,
+          onSubmit = function() onLogin(formToken, formBase) end,
         }),
         ui.row({ align = "center", gap = 8 }, {
           ui.button({
             text = overall == "connecting" and tr("panel.signing_in") or tr("panel.sign_in"),
             variant = "primary",
             enabled = overall ~= "connecting",
-            onClick = "onLogin",
+            onClick = function() onLogin(formToken, formBase) end,
           }),
         }),
         ui.label({
@@ -1109,8 +1127,11 @@ function render()
   }, content))
 end
 
-function onPasswordChange(value)
+function onPasswordChange(value, formToken, formBase)
+  if formToken ~= nil and formToken ~= authFormToken then return end
+  if formBase ~= nil and formBase ~= currentBaseUrl() then return end
   password = type(value) == "string" and value or ""
+  passwordScope = currentBaseUrl()
   if formError ~= "" then
     formError = ""
     render()
@@ -1157,23 +1178,27 @@ local function cleanupHandoffs()
   end
 end
 
-function onLogin()
+function onLogin(formToken, formBase)
+  if formToken ~= nil and formToken ~= authFormToken then return end
+  if formBase ~= nil and formBase ~= currentBaseUrl() then return end
   if status.status == "connecting" then return end
+  local targetServer = currentBaseUrl()
+  if password ~= "" and passwordScope ~= targetServer then
+    resetPasswordDraft()
+    return
+  end
   if password == "" then
     formError = tr("panel.password_required")
     render()
     return
   end
   local submitted = password
-  password = ""
-  passwordKey = passwordKey + 1
-  formError = ""
+  resetPasswordDraft()
   updatePasswordOpen = false
   local adapters = handoffAdapter()
   if adapters.dataDir ~= nil then
     LoginHandoff.cleanup(adapters, os.time())
   end
-  local targetServer = type(status.base_url) == "string" and status.base_url or ""
   local command = LoginHandoff.publish(adapters, submitted, targetServer)
   submitted = nil
   if command == nil then
@@ -1188,17 +1213,13 @@ end
 function onToggleUpdatePassword()
   if status.status ~= "connected" or status.auth_mode == "cli_token" then return end
   updatePasswordOpen = not updatePasswordOpen
-  password = ""
-  passwordKey = passwordKey + 1
-  formError = ""
+  resetPasswordDraft()
   render()
 end
 
 function onCancelUpdatePassword()
   updatePasswordOpen = false
-  password = ""
-  passwordKey = passwordKey + 1
-  formError = ""
+  resetPasswordDraft()
   render()
 end
 
@@ -1212,9 +1233,7 @@ function onOpenSettings()
 end
 
 function onClosePanel()
-  password = ""
-  passwordKey = passwordKey + 1
-  formError = ""
+  resetPasswordDraft()
   updatePasswordOpen = false
   panel.close()
 end
@@ -1225,16 +1244,13 @@ function onOpen(_context)
   if type(current) == "table" then status = current end
   local savedTab = noctalia.state.get(ACTIVE_TAB_KEY)
   if type(savedTab) == "string" and VALID_TABS[savedTab] then selected_tab = savedTab end
-  password = ""
-  passwordKey = passwordKey + 1
-  formError = ""
+  resetPasswordDraft()
   updatePasswordOpen = false
   render()
 end
 
 function onClose()
-  password = ""
-  formError = ""
+  resetPasswordDraft()
   updatePasswordOpen = false
 end
 
@@ -1267,13 +1283,16 @@ end
 
 noctalia.state.watch(STATUS_KEY, function(value)
   if type(value) == "table" then
+    local previousBase = currentBaseUrl()
     local wasConnected = status.status == "connected"
     status = value
-    if status.status ~= "connected" then
+    local baseChanged = currentBaseUrl() ~= previousBase
+    if baseChanged then
+      resetPasswordDraft()
+      updatePasswordOpen = false
+    elseif status.status ~= "connected" then
       if updatePasswordOpen or wasConnected then
-        password = ""
-        passwordKey = passwordKey + 1
-        formError = ""
+        resetPasswordDraft()
       end
       updatePasswordOpen = false
     end
