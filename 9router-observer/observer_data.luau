@@ -716,10 +716,32 @@ function M.new(adapters)
       if type(callback) == "function" then callback(response) end
       pumpHttpQueue()
     end
-    local ok, accepted = pcall(http, item.request, finish)
+    local inDispatch = true
+    local hasBufferedResponse = false
+    local bufferedResponse = nil
+    local function hostCallback(response)
+      if inDispatch then
+        if not hasBufferedResponse then
+          bufferedResponse = response
+          hasBufferedResponse = true
+        end
+        return
+      end
+      finish(response)
+    end
+    local ok, accepted = pcall(http, item.request, hostCallback)
+    inDispatch = false
     if not ok or accepted == false then
       finish({ ok = false, status = 0 })
+      return
     end
+    -- Only accepted dispatches commit start side effects. Buffer any
+    -- synchronous callback until after this acceptance notification so
+    -- onAccepted runs before completion processing.
+    if type(item.onAccepted) == "function" then
+      pcall(item.onAccepted, item.startedAt, item.handle)
+    end
+    if hasBufferedResponse then finish(bufferedResponse) end
   end
 
   local function settleLogicalItem(item)
@@ -758,6 +780,7 @@ function M.new(adapters)
       active = false,
       finished = false,
       startedAt = nil,
+      onAccepted = options and options.onAccepted or nil,
       queueExpiresAt = options and options.queueExpiresAt or nil,
       onQueueExpired = options and options.onQueueExpired or nil,
     }
@@ -1834,21 +1857,23 @@ function M.new(adapters)
           activitySeqAtDispatch = streamSnapshotSeq
           providerSeqAtDispatch = providerEventSeq
           activityEpochAtDispatch = activityEpoch
-          if reconcileCycle then
-            -- Consume the cycle-local reconciliation flag exactly once on the
-            -- first request dispatch. Queue delays and expiry before dispatch
-            -- keep the pending intent coalesced for retry, while later periods
-            -- in this same cycle must retain any newly scheduled ambiguity.
-            reconcileCycle = false
-            if activityReconcilePending then
-              activityReconcilePending = false
-              activityReconcileNotBefore = startedAt + pollSeconds()
-            end
-          end
         end,
         {
           queueExpiresAt = queuedAt + REQUEST_TIMEOUT_SECONDS,
           onQueueExpired = expireQueuedUsage,
+          onAccepted = function(startedAt, activeHandle)
+            if reconcileCycle then
+              -- Commit reconciliation state only once the HTTP adapter has
+              -- accepted the start (not merely invoked onStart). A rejected
+              -- start keeps the pending intent for the retry cycle, while a
+              -- synchronous accepted callback still observes this cooldown.
+              reconcileCycle = false
+              if activityReconcilePending then
+                activityReconcilePending = false
+                activityReconcileNotBefore = startedAt + pollSeconds()
+              end
+            end
+          end,
         })
       if finished then
         if handle ~= nil then handle:abandon() end

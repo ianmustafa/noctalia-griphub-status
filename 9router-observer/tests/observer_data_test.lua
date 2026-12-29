@@ -61,9 +61,20 @@ local function newHarness(options)
     },
     clock = function() return now end,
     http = function(request, callback)
-      httpCalls[#httpCalls + 1] = { request = request, callback = callback }
-      if options.httpAcceptReturn ~= nil then return options.httpAcceptReturn end
-      return true
+      local call = { request = request, callback = callback }
+      httpCalls[#httpCalls + 1] = call
+      local accepted = true
+      if type(options.httpAccept) == "function" then
+        accepted = options.httpAccept(request, #httpCalls)
+      elseif options.httpAcceptReturn ~= nil then
+        accepted = options.httpAcceptReturn
+      end
+      if accepted == false then call.rejected = true end
+      if accepted ~= false and type(options.httpRespond) == "function" then
+        local response = options.httpRespond(request, #httpCalls)
+        if response ~= nil then callback(response) end
+      end
+      return accepted
     end,
     httpStream = function(request, onLine, onClose)
       local call = { request = request, onLine = onLine, onClose = onClose, stopped = false }
@@ -3416,11 +3427,9 @@ do
   h.setNow(9010)
   latestStream.onLine("data: retained-reconcile-snapshot")
   latestStream.onLine("")
-  for _, at in ipairs({ 9025, 9040 }) do
-    h.setNow(at)
-    latestStream.onLine(": ping")
-    latestStream.onLine("")
-  end
+  h.setNow(9025)
+  latestStream.onLine(": ping")
+  latestStream.onLine("")
   h.setNow(9036)
   local freed = h.httpCalls[1]
   freed.done = true
@@ -3535,6 +3544,98 @@ do
   assertEqual(todayCount(), beforeThirdCheck,
     "follow-up dispatch cooldown is consumed from its first dispatch, not later periods")
   assertEqual(beforeThirdCheck, 3, "exactly two forced cycles plus initial were dispatched")
+end
+
+-- 51. A rejected HTTP start at 9000 must preserve pending forced reconciliation
+-- so the accepted retry at 9002 starts cooldown at 9002 -> 9014; ambiguity at
+-- 9013 must not launch a back-to-back cycle at 9014.
+do
+  local rejectNextUsage = false
+  local rejectedStarts = 0
+  local h
+  local statsTodayUrl = "http://localhost:20128/api/usage/stats?period=today"
+  local function body(total)
+    return {
+      totalRequests = total, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    }
+  end
+  local function pending(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      local call = calls[index].call
+      if not call.rejected and not call.done then return call end
+    end
+    return nil
+  end
+  local function todayCount()
+    return #findHttp(h, function(request) return request.url == statsTodayUrl end)
+  end
+  local function sendActivity(key, providers)
+    h.decoded[key] = providers
+    local stream = h.streamCalls[#h.streamCalls]
+    stream.onLine("event: activity")
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  local function respond(period, total)
+    local call = pending(period)
+    assertTrue(call ~= nil, "pending stats " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = body(total) })
+  end
+  h = newHarness({
+    now = 8999,
+    config = { refresh_seconds = 2 },
+    httpAccept = function(request, index)
+      if rejectNextUsage and request.url:find("/api/usage/stats?period=", 1, true) ~= nil then
+        rejectNextUsage = false
+        rejectedStarts = rejectedStarts + 1
+        return false
+      end
+      return true
+    end,
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local initialToday = pending("today")
+  assertTrue(initialToday ~= nil, "initial today request accepted")
+  sendActivity("rejected-start-a", { "openai" })
+  initialToday.done = true
+  initialToday.callback({ ok = true, status = 200, body = body(1) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 2) end
+
+  -- Forced cycle start at 9000 is rejected by the HTTP adapter.
+  rejectNextUsage = true
+  h.setNow(9000)
+  h.data:update()
+  assertEqual(rejectedStarts, 1, "forced usage start rejected at 9000")
+  assertTrue(contains(h.data:snapshot().usage_reason or "", "Unable to reach 9Router")
+    or h.data:snapshot().usage_reason ~= nil, "rejected start records failure")
+  assertEqual(todayCount(), 2, "rejected start plus initial request attempted")
+  -- Retry waits initial backoff until 9002, then is accepted.
+  h.setNow(9001)
+  h.data:update()
+  assertEqual(todayCount(), 2, "rejected start does not retry before 9002")
+  h.setNow(9002)
+  h.data:update()
+  local retriedToday = pending("today")
+  assertTrue(retriedToday ~= nil, "retry accepted at 9002")
+  assertEqual(todayCount(), 3, "retry usage start dispatched at 9002")
+
+  -- Ambiguity response at 9013 lies between the bad rejected-start cooldown
+  -- 9012 and the correct accepted-dispatch cooldown 9014.
+  h.setNow(9013)
+  sendActivity("rejected-start-b", { "antigravity" })
+  retriedToday.done = true
+  retriedToday.callback({ ok = true, status = 200, body = body(3) })
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do respond(period, 4) end
+  local beforeTick = todayCount()
+  h.setNow(9014)
+  h.data:update()
+  assertEqual(todayCount(), beforeTick,
+    "cooldown committed on accepted dispatch at 9002, not rejected start at 9000")
 end
 
 print("observer data tests passed")
