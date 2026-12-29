@@ -1102,6 +1102,152 @@ do
   }, "rejection immediate erase failure emits")
 end
 
+-- 21i. A delayed erase beyond the lookup timeout keeps the queued lookup waiting;
+-- its timeout starts at dispatch, late results are ignored, and later work proceeds.
+do
+  local A = "http://a.example:20128"
+  local stored = { [A] = "late-erase-old-secret" }
+  local loadCalls = {}
+  local eraseCalls = {}
+  local storeCalls = {}
+  local queuedLoadCallback = nil
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      if #loadCalls == 1 then
+        callback({ ok = true, secret = stored[scope] })
+      elseif #loadCalls == 2 then
+        queuedLoadCallback = callback
+      else
+        callback({ ok = true, secret = nil })
+      end
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "initial remembered lookup started")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=late-erase-old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "late erase setup connected")
+
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "logout starts delayed erase")
+  h.controller:onConfigChanged()
+  assertEqual(#loadCalls, 1, "reload lookup waits behind pending erase")
+  assertEqual(h.controller:getState().status, "connecting", "reload reports connecting")
+  assertEqual(h.controller:getState().reason, "Checking remembered password", "reload reason shows lookup wait")
+
+  h.setNow(200)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connecting", "elapsed time does not expire queued lookup")
+  assertEqual(h.controller:getState().reason, "Checking remembered password", "queued lookup keeps wait reason")
+  h.setNow(250)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connecting", "long delayed erase still does not expire queued lookup")
+  assertEqual(#loadCalls, 1, "queued lookup is not dispatched while erase pending")
+  assertEqual(#h.loginCalls, 1, "no stale password submitted while erase pending")
+
+  stored[A] = nil
+  h.setNow(250)
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#loadCalls, 2, "queued lookup dispatches after erase completes")
+  assertEqual(h.controller:getState().status, "connecting", "dispatched lookup reports connecting")
+
+  h.setNow(261)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connecting", "lookup timeout starts at dispatch, not enqueue")
+  h.setNow(263)
+  h.controller:tick()
+  assertEqual(h.controller:getState().status, "connection_error", "dispatched lookup times out after dispatch deadline")
+  assertEqual(h.controller:getState().reason, "Remembered password lookup timed out", "lookup timeout reason shown")
+  queuedLoadCallback({ ok = true, secret = "late-timed-out-secret" })
+  assertEqual(h.controller:getState().status, "connection_error", "late timed-out lookup result is ignored")
+  assertEqual(#h.loginCalls, 1, "late timed-out lookup cannot submit stale password")
+
+  h.setNow(266)
+  h.controller:tick()
+  assertEqual(#loadCalls, 3, "one paced retry lookup starts after timeout")
+  assertEqual(h.controller:getState().status, "unconfigured", "retry finds no stale credential")
+  assertTrue(h.controller:login("after-timeout-new-secret"), "new login starts after delayed lookup")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=after-timeout-cookie" })
+  assertEqual(#storeCalls, 1, "subsequent credential store proceeds after delayed lookup")
+  assertEqual(storeCalls[1].secret, "after-timeout-new-secret", "subsequent store receives new password")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "subsequent store settles")
+  assertSecretsAbsent(h.emits, {
+    "late-erase-old-secret", "late-timed-out-secret", "after-timeout-new-secret",
+    "auth_token=late-erase-old-cookie", "auth_token=after-timeout-cookie",
+  }, "delayed erase timeout emits")
+end
+
+-- 21j. Queued stale lookups are skipped after a delayed erase, retries stay bounded,
+-- and the queue then accepts new operations.
+do
+  local A = "http://a.example:20128"
+  local stored = { [A] = "cancel-queued-old-secret" }
+  local loadCalls = {}
+  local eraseCalls = {}
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=cancel-queued-old-cookie" })
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "cancelled lookup setup has delayed erase")
+
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  h.controller:onConfigChanged()
+  assertEqual(h.controller:getState().status, "connecting", "bounded auth wait stays connecting")
+  assertEqual(h.controller:getState().reason, "Waiting to check remembered password", "auth cap reports waiting")
+  assertEqual(#loadCalls, 1, "queued cancelled lookups are not dispatched")
+  for _ = 1, 5 do h.controller:refresh() end
+  h.setNow(1000)
+  for _ = 1, 5 do h.controller:tick() end
+  assertEqual(h.controller:getState().status, "connecting", "repeated refreshes and ticks do not expire queued lookups")
+  assertEqual(#loadCalls, 1, "repeated refreshes do not dispatch queued stale lookups")
+  assertEqual(#h.loginCalls, 1, "repeated refreshes do not submit stale password")
+
+  stored[A] = nil
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#loadCalls, 2, "only one fresh lookup runs after skipping cancelled queued lookups")
+  assertEqual(loadCalls[2].scope, A, "fresh lookup uses configured scope")
+  assertEqual(h.controller:getState().status, "unconfigured", "fresh lookup finds no stale credential")
+  assertEqual(#h.loginCalls, 1, "no stale password submitted after cancelled lookup cleanup")
+  assertTrue(h.controller:login("after-cancelled-new-secret"), "login starts after queue drains")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=after-cancelled-cookie" })
+  assertEqual(#storeCalls, 1, "store runs after stale queued lookups are skipped")
+  storeCalls[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "store settles after queue cleanup")
+  assertEqual(#loadCalls, 2, "no extra stale lookup dispatches after cleanup")
+  assertSecretsAbsent(h.emits, {
+    "cancel-queued-old-secret", "after-cancelled-new-secret",
+    "auth_token=cancel-queued-old-cookie", "auth_token=after-cancelled-cookie",
+  }, "cancelled lookup emits")
+end
+
 -- 22. Server changes retry when unreachable, stop on rejection, and never follow redirects.
 do
   local function changedServer(loadSecret)

@@ -116,14 +116,28 @@ function M.new(adapters)
     end
     queue.active = true
     local completed = false
-    local function complete(result, accepted)
+    local function complete(result, accepted, skipped)
       if completed then return end
       completed = true
       if type(item.onComplete) == "function" then
-        item.onComplete(result, accepted)
+        item.onComplete(result, accepted, skipped)
       end
       queue.active = false
       drainSecretQueue(scope, queue)
+    end
+    if type(item.shouldSkip) == "function" then
+      local okSkip, skip = pcall(item.shouldSkip)
+      if not okSkip or skip == true then
+        complete({ ok = false }, false, true)
+        return
+      end
+    end
+    if type(item.onStart) == "function" then
+      local okStart = pcall(item.onStart)
+      if not okStart then
+        complete({ ok = false }, false)
+        return
+      end
     end
     local accepted = nil
     local ok = pcall(function()
@@ -146,7 +160,7 @@ function M.new(adapters)
     end
   end
 
-  local function enqueueSecretOp(kind, scope, secret, onComplete)
+  local function enqueueSecretOp(kind, scope, secret, onComplete, options)
     local queue = secretQueues[scope]
     if queue == nil then
       queue = { active = false, items = {} }
@@ -156,6 +170,8 @@ function M.new(adapters)
       kind = kind,
       secret = secret,
       onComplete = onComplete,
+      shouldSkip = options and options.shouldSkip,
+      onStart = options and options.onStart,
     }
     drainSecretQueue(scope, queue)
     return true
@@ -224,9 +240,15 @@ function M.new(adapters)
     if self.pendingSecretOp == op then self.pendingSecretOp = nil end
   end
 
-  function self:reserveAuthOp(kind)
+  function self:reserveAuthOp(kind, deferredStart)
     if self.active_auth_count >= MAX_CONCURRENT_AUTH_OPERATIONS then return nil end
-    local op = { kind = kind, startedAt = self:now(), finished = false }
+    local startedAt = nil
+    if not deferredStart then startedAt = self:now() end
+    local op = {
+      kind = kind,
+      startedAt = startedAt,
+      finished = false,
+    }
     self.active_auth_ops[op] = true
     self.active_auth_count = self.active_auth_count + 1
     return op
@@ -239,7 +261,7 @@ function M.new(adapters)
     local expired = false
     local currentSecretTimedOut = false
     for _, op in ipairs(ops) do
-      if current - op.startedAt > authOpTimeout(op) then
+      if op.startedAt ~= nil and current - op.startedAt > authOpTimeout(op) then
         if self.pendingSecretOp == op then currentSecretTimedOut = true end
         self:finishAuthOp(op)
         expired = true
@@ -621,7 +643,7 @@ function M.new(adapters)
     if self.remember_password then
       if type(secretStore.load) == "function" then
         self:setState("connecting", "Checking remembered password")
-        local op = self:reserveAuthOp("secret")
+        local op = self:reserveAuthOp("secret", true)
         if op == nil then
           self.pendingAuthRestart = true
           self:setState("connecting", "Waiting to check remembered password")
@@ -652,14 +674,16 @@ function M.new(adapters)
           self.storage_warning = "Could not read the remembered password from the system secret store"
           self:setUnconfigured("Enter a password to connect")
         end
-        enqueueSecretOp("load", self.base_url, nil, function(result, accepted)
-          if op.finished then
+        local loadGeneration = generation
+        enqueueSecretOp("load", self.base_url, nil, function(result, accepted, skipped)
+          if skipped or op.finished or loadGeneration ~= self.generation then
+            self:finishAuthOp(op)
             self:maybeRunPendingAuthOp()
             return
           end
           if accepted == false then
             self:finishAuthOp(op)
-            if generation == self.generation then
+            if loadGeneration == self.generation then
               self.remembered = false
               self.storage_status = "failed"
               self.storage_warning = "Could not read the remembered password from the system secret store"
@@ -669,7 +693,14 @@ function M.new(adapters)
             return
           end
           onLoaded(result)
-        end)
+        end, {
+          shouldSkip = function()
+            return op.finished or loadGeneration ~= self.generation
+          end,
+          onStart = function()
+            op.startedAt = self:now()
+          end,
+        })
       else
         self:setUnconfigured("Enter a password to connect")
       end
