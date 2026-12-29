@@ -229,9 +229,19 @@ do
   assertEqual(#afterLate.active_requests, #beforeLate.active_requests, "late old stream snapshot ignored")
   assertEqual(#h.streamCalls, 2, "late close does not schedule extra stream")
 
+  -- A replacement heartbeat keeps the stream alive but does not unmask activity
+  -- before the replacement stream delivers a valid activity snapshot.
+  secondStream.onLine(": ping")
+  secondStream.onLine("")
+  local afterHeartbeat = h.data:snapshot()
+  assertEqual(afterHeartbeat.activity_reconnecting, true, "replacement heartbeat keeps activity masked")
+  assertEqual(afterHeartbeat.reconnecting, true, "replacement heartbeat keeps reconnecting")
+  assertEqual(afterHeartbeat.activity_freshness, "stale", "heartbeat does not mark stale activity fresh")
+
   -- The replacement stream restores fresh activity on its first snapshot.
   sendStreamFrame(secondStream, "stream-initial")
   local recovered = h.data:snapshot()
+  assertEqual(recovered.activity_reconnecting, false, "replacement snapshot clears activity reconnecting")
   assertEqual(recovered.activity_freshness, "fresh", "replacement stream snapshot recovers freshness")
   assertEqual(recovered.reconnecting, false, "recovered stream clears reconnecting")
   assertNil(recovered.activity_reason, "recovered activity clears stale reason")
@@ -335,6 +345,91 @@ do
   assertEqual(afterPing.activity_reconnecting, false, "stream heartbeat stays healthy")
   assertEqual(afterPing.activity_freshness, "fresh", "stream heartbeat keeps activity fresh")
   assertEqual(afterPing.busy, true, "live activity remains busy after heartbeat")
+end
+
+-- 1d. A stream failure before its first snapshot stays masked through REST
+-- fallback, heartbeat-only replacement and named activity frames until a valid
+-- stream activity snapshot arrives.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120 } })
+  h.decoded["activity-providers"] = { "openai", "antigravity" }
+  h.decoded["stream-recovered"] = {
+    activeRequests = { { model = "live-model", provider = "openai", count = 1 } },
+    recentRequests = {
+      { model = "live-model", provider = "openai", timestamp = "2026-12-28T12:30:00Z" },
+    },
+  }
+  local restFallback = {
+    totalRequests = 2,
+    totalCost = 0.2,
+    totalPromptTokens = 20,
+    totalCompletionTokens = 10,
+    totalCachedTokens = 0,
+    byModel = {},
+    activeRequests = { { model = "rest-stale", provider = "openai", count = 1 } },
+    recentRequests = {
+      { model = "rest-stale", provider = "openai", timestamp = "2026-12-28T12:00:00Z" },
+    },
+  }
+
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local firstStream = h.streamCalls[1]
+  firstStream.onClose({ ok = false, status = 0 })
+  local failed = h.data:snapshot()
+  assertEqual(failed.activity_reconnecting, true, "stream failure before first snapshot masks activity")
+  assertEqual(failed.activity_freshness, "unavailable", "failed initial stream has no activity yet")
+
+  -- REST fallback can provide an activity shape while the stream is still down.
+  respondStatsCycle(h, restFallback)
+  respondEmptyQuotas(h)
+  local fallback = h.data:snapshot()
+  assertEqual(fallback.activity_reconnecting, true, "REST fallback remains masked until a stream snapshot")
+  assertEqual(fallback.reconnecting, true, "REST fallback does not claim the stream recovered")
+  assertEqual(fallback.activity_freshness, "fresh", "REST fallback still updates its own snapshot")
+  assertEqual(fallback.busy, true, "REST fallback data is held but masked by activity reconnecting")
+  assertEqual(fallback.active_requests[1].model, "rest-stale", "REST fallback active request recorded")
+
+  -- Replacement stream opens; a heartbeat is liveness only, not an activity snapshot.
+  h.setNow(1002)
+  h.data:update()
+  assertEqual(#h.streamCalls, 2, "replacement stream starts after backoff")
+  local replacement = h.streamCalls[2]
+  replacement.onLine(": ping")
+  replacement.onLine("")
+  local heartbeat = h.data:snapshot()
+  assertEqual(heartbeat.activity_reconnecting, true, "heartbeat keeps activity masked")
+  assertEqual(heartbeat.reconnecting, true, "heartbeat does not clear stream reconnecting")
+  assertEqual(heartbeat.activity_freshness, "fresh", "heartbeat leaves fallback freshness unchanged")
+
+  -- 0.6.5 sends a named provider-list activity frame before the full snapshot;
+  -- it is liveness only and must not unmask active requests.
+  sendStreamFrame(replacement, "activity-providers", "activity")
+  local named = h.data:snapshot()
+  assertEqual(#named.active_providers, 2, "named activity frame updates active providers")
+  assertEqual(named.activity_reconnecting, true, "named activity frame keeps activity masked")
+  assertEqual(named.reconnecting, true, "named activity frame keeps reconnecting")
+
+  -- Heartbeats alone keep the replacement stream alive across the liveness window.
+  for step = 1, 3 do
+    h.setNow(1002 + step * 25)
+    replacement.onLine(": ping")
+    replacement.onLine("")
+    h.data:update()
+    local alive = h.data:snapshot()
+    assertEqual(#h.streamCalls, 2, "heartbeat-only replacement is not replaced at step " .. tostring(step))
+    assertEqual(alive.activity_reconnecting, true, "heartbeat-only stream still masks activity")
+    assertEqual(alive.reconnecting, true, "heartbeat-only stream still reports reconnecting")
+  end
+
+  -- A valid full stream snapshot unmasks live activity.
+  sendStreamFrame(replacement, "stream-recovered")
+  local recovered = h.data:snapshot()
+  assertEqual(recovered.activity_reconnecting, false, "valid snapshot clears activity reconnecting")
+  assertEqual(recovered.reconnecting, false, "valid snapshot clears global reconnecting")
+  assertEqual(recovered.activity_freshness, "fresh", "valid snapshot keeps activity fresh")
+  assertEqual(recovered.busy, true, "valid snapshot unmasks live activity")
+  assertEqual(recovered.display_model, "live-model", "valid snapshot replaces REST fallback model")
+  assertEqual(recovered.active_requests[1].model, "live-model", "valid snapshot supplies live active request")
 end
 
 -- 2. Usage freshness is independent, missing callbacks are replaced after the

@@ -1343,8 +1343,11 @@ function M.new(adapters)
       if eventName == nil or eventName == "" or eventName == "message" then
         if type(decoded) ~= "table" or decoded[1] ~= nil then return end
         if applyActivitySnapshot(decoded, true) then
+          streamReconnecting = false
+          streamRetryDelay = 0
           streamHasSnapshot = true
           state.last_fetch_at = now()
+          refreshReconnecting()
           changed()
         end
       end
@@ -1354,11 +1357,7 @@ function M.new(adapters)
       if ended or gen ~= generation or attempt ~= streamAttempt then return end
       if type(line) ~= "string" then return end
       streamLastLineAt = now()
-      local wasReconnecting = streamReconnecting
-      streamReconnecting = false
       streamRetryDelay = 0
-      refreshReconnecting()
-      if wasReconnecting then changed() end
       -- Avoid pattern matching on stream lines: Luau invokes its interrupt hook
       -- for every scanned character, so a long stats frame can exceed the host
       -- callback CPU budget. The host already trims CR; keep a byte check for

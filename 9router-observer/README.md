@@ -300,9 +300,13 @@ UI or published state and no secrets are written to disk for this mode.
   active/recent requests and the last model, while period usage and quotas come
   from periodic REST snapshots. Heartbeats (`: ping`) keep the stream alive
   without being mistaken for activity, and named `event: activity` frames are
-  parsed separately rather than overwriting stats. During a stream outage the
-  bar shows its compact reconnecting or stale indicator and active requests are
-  masked. Usage/quota retries with a healthy stream keep current activity
+  parsed separately rather than overwriting stats. Stream lines including
+  heartbeats and named activity provider frames maintain liveness and reset
+  retry backoff, but after a stream failure activity masking clears only when
+  the replacement stream delivers a valid unnamed snapshot with active/recent
+  request fields; REST fallback alone cannot unmask it. During a stream outage
+  the bar shows its compact reconnecting or stale indicator and active requests
+  are masked. Usage/quota retries with a healthy stream keep current activity
   visible while stale data is labelled, and the panel shows the global
   reconnecting details and failure reasons.
 
