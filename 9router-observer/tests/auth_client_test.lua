@@ -80,6 +80,7 @@ do
   assertEqual(#runCalls, 1, "one curl process launched")
   local argv = runCalls[1].argv
   assertEqual(argv[1], "curl", "uses curl")
+  assertEqual(argv[2], "--disable", "curl --disable is the first option so default curl config is ignored")
   assertTrue(argvContains(argv, "POST"), "uses POST")
   assertTrue(argvContains(argv, "https://vps.example:20128/sub/api/auth/login"), "login URL preserves base path")
   assertTrue(argvContains(argv, "Content-Type: application/json"), "JSON content type header")
@@ -150,8 +151,38 @@ do
     exitCode = 0,
     stdout = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\n\r\n{\"error\":\"Too many failed attempts\"}",
   })
-  assertEqual(limited.outcome, "rejected", "429 is an auth-blocked state")
+  assertEqual(limited.outcome, "connection_error", "429 is rate limiting, not rejected credentials")
+  assertEqual(limited.rate_limited, true, "429 is marked as rate limiting")
+  assertEqual(limited.retry_after, 30, "429 honors numeric Retry-After seconds")
   assertTrue(contains(limited.reason, "Too many"), "429 reason mentions attempts")
+
+  local options = { now = 1445412400 }
+  local limitedClient = AuthClient.new({
+    run = function(argv, callback)
+      callback({
+        exitCode = 0,
+        stdout = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n{}",
+      })
+      return true
+    end,
+    writeFile = function() return true end,
+    removeFile = function() return true end,
+    dataDir = "/data/observer",
+    clock = function() return options.now end,
+  })
+  local datedOutcome = nil
+  limitedClient:login("http://127.0.0.1:20128", "dated-password", function(outcome)
+    datedOutcome = outcome
+  end)
+  assertEqual(datedOutcome.outcome, "connection_error", "dated 429 is rate limiting")
+  assertEqual(datedOutcome.retry_after, 80, "429 honors HTTP-date Retry-After relative to the clock")
+
+  local bodyLimited = loginResponse({
+    exitCode = 0,
+    stdout = "HTTP/1.1 429 Too Many Requests\r\n\r\n{\"retryAfter\":12}",
+  })
+  assertEqual(bodyLimited.outcome, "connection_error", "429 body retry hint is rate limiting")
+  assertEqual(bodyLimited.retry_after, 12, "429 body retry hint is honored")
 end
 
 -- 4. Transport errors, timeouts, unexpected statuses and missing cookies are connection failures.
@@ -216,6 +247,43 @@ do
   assertEqual(#removeCalls, 1, "payload removed after launch rejection")
   assertEqual(removeCalls[1], writeCalls[1].path, "removed the exact temp payload")
   assertEqual(captured[1].outcome, "connection_error", "launch failure outcome")
+end
+
+-- 7. A dropped callback does not leave the temporary password file behind once
+-- the bounded login lifetime has elapsed and the host sweeps expired files.
+do
+  local options = { now = 500 }
+  local client, runCalls, writeCalls, _, written = newHarness(options)
+  local captured = {}
+  client:login("http://127.0.0.1:20128", "dropped-callback-secret", function(outcome)
+    captured[#captured + 1] = outcome
+  end)
+  assertEqual(#runCalls, 1, "login process launched")
+  local droppedPath = writeCalls[1].path
+  assertTrue(written[droppedPath] ~= nil, "payload exists while callback is pending")
+  options.now = 520
+  client:cleanupExpired()
+  assertTrue(written[droppedPath] ~= nil, "payload is kept before the login lifetime elapses")
+  options.now = 521
+  client:cleanupExpired()
+  assertEqual(written[droppedPath], nil, "expired dropped-callback payload is removed")
+  assertEqual(#captured, 0, "sweeping does not fabricate a login outcome")
+
+  -- A later login also sweeps an expired pending file before writing a new one.
+  local nextPath = nil
+  options.now = 600
+  client:login("http://127.0.0.1:20128", "second-dropped-secret", function() end)
+  nextPath = writeCalls[2].path
+  assertTrue(written[nextPath] ~= nil, "second pending payload exists")
+  options.now = 621
+  client:login("http://127.0.0.1:20128", "third-secret", function() end)
+  assertEqual(written[nextPath], nil, "next login sweep removes expired prior payload")
+  assertTrue(written[writeCalls[3].path] ~= nil, "new payload remains for new request")
+
+  client:cleanupAll()
+  assertEqual(written[writeCalls[3].path], nil, "cleanupAll removes pending payload")
+  client:cleanupAll()
+  assertEqual(#runCalls, 3, "cleanup never launches login processes")
 end
 
 print("auth client tests passed")

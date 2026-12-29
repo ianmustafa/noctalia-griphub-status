@@ -2744,4 +2744,58 @@ do
   }, "superseded write failure emits")
 end
 
+-- 32. Login rate limiting preserves credentials and paces retries by server Retry-After.
+do
+  local remembered = "rate-limited-remembered-secret"
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadResult = { ok = true, secret = remembered },
+  })
+  h.controller:start()
+  assertEqual(h.loginCalls[1].password, remembered, "remembered login attempted")
+  h.loginCalls[1].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 30,
+  })
+  local limited = h.controller:getState()
+  assertEqual(limited.status, "connection_error", "429 rate limit is a connection problem")
+  assertTrue(not contains(limited.reason, "Password"), "429 is not reported as rejected credentials")
+  assertEqual(#h.secretStoreCalls.erase, 0, "429 preserves the remembered stored credential")
+  assertEqual(#h.secretStoreCalls.store, 0, "429 does not resave credentials")
+  h.setNow(129)
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 1, "retry waits for server Retry-After")
+  h.setNow(130)
+  h.controller:tick()
+  assertEqual(#h.loginCalls, 2, "retry starts at server Retry-After deadline")
+  assertEqual(h.loginCalls[2].password, remembered, "retry preserves the current credential")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=rate-limited-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "rate-limit retry can connect")
+  assertSecretsAbsent(h.emits, { remembered, "auth_token=rate-limited-cookie" }, "rate limit emits")
+
+  -- An explicit replacement that encounters rate limiting remains the active
+  -- credential instead of turning into a rejected-password prompt.
+  local replacement = newHarness({ config = config({ remember_password = false }), now = 200 })
+  replacement.controller:start()
+  assertTrue(replacement.controller:login("rate-limited-replacement-secret"), "replacement starts")
+  replacement.loginCalls[1].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 5,
+  })
+  assertEqual(replacement.controller:getState().status, "connection_error",
+    "replacement rate limit is a connection problem")
+  replacement.setNow(205)
+  replacement.controller:tick()
+  assertEqual(#replacement.loginCalls, 2, "replacement retry honored Retry-After")
+  assertEqual(replacement.loginCalls[2].password, "rate-limited-replacement-secret",
+    "replacement credential preserved across rate limit")
+  replacement.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=rate-limited-replacement-cookie" })
+  assertEqual(replacement.controller:getState().status, "connected", "replacement rate-limit retry connects")
+end
+
 print("observer controller setup and auth state tests passed")

@@ -754,13 +754,19 @@ function M.new(adapters)
     self.lookupRetry = false
   end
 
-  function self:scheduleRetry()
+  function self:scheduleRetry(minimumDelay)
     if self.retry_delay == 0 then
       self.retry_delay = INITIAL_RETRY_SECONDS
     else
       self.retry_delay = math.min(self.retry_delay * 2, MAX_RETRY_SECONDS)
     end
-    self.retry_at = self:now() + self.retry_delay
+    local serverDelay = tonumber(minimumDelay)
+    if serverDelay ~= nil and serverDelay == serverDelay
+      and serverDelay > 0 and serverDelay < math.huge then
+      self.retry_at = self:now() + math.min(serverDelay, 3600)
+    else
+      self.retry_at = self:now() + self.retry_delay
+    end
   end
 
   function self:startLogin(password, generation, manual)
@@ -913,8 +919,10 @@ function M.new(adapters)
         end
       else
         self.sessionCookie = nil
-        self:setState("connection_error", result and result.reason or "Unable to reach 9Router")
-        self:scheduleRetry()
+        local reason = result and result.reason or "Unable to reach 9Router"
+        local retryAfter = type(result) == "table" and tonumber(result.retry_after) or nil
+        self:setState("connection_error", reason)
+        self:scheduleRetry(retryAfter)
       end
     end
     op.inFlight = true

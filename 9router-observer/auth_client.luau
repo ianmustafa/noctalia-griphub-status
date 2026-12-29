@@ -5,7 +5,12 @@
 local M = {}
 
 local LOGIN_TIMEOUT_MS = 20000
+local LOGIN_TEMP_TTL_SECONDS = (LOGIN_TIMEOUT_MS / 1000) + 1
 local CURL_MAX_TIME_SECONDS = "15"
+local MONTHS = {
+  Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6,
+  Jul = 7, Aug = 8, Sep = 9, Oct = 10, Nov = 11, Dec = 12,
+}
 
 local function jsonString(value)
   local escaped = tostring(value)
@@ -24,6 +29,7 @@ local function parseResponse(stdout)
   local status = nil
   local inBody = false
   local authCookie, sessionCookie = nil, nil
+  local retryAfter = nil
   local bodyLines = {}
 
   for rawLine in (stdout .. "\n"):gmatch("(.-)\n") do
@@ -34,6 +40,7 @@ local function parseResponse(stdout)
         status = tonumber(code)
         inBody = false
         authCookie, sessionCookie = nil, nil
+        retryAfter = nil
         bodyLines = {}
       end
     elseif not inBody then
@@ -55,6 +62,8 @@ local function parseResponse(stdout)
               end
             end
           end
+        elseif lower:sub(1, 12) == "retry-after:" then
+          retryAfter = line:sub(13):match("^%s*(.-)%s*$")
         end
       end
     else
@@ -62,10 +71,57 @@ local function parseResponse(stdout)
     end
   end
 
-  return status, authCookie or sessionCookie, table.concat(bodyLines, "\n")
+  return status, authCookie or sessionCookie, table.concat(bodyLines, "\n"), retryAfter
 end
 
-local function classify(result)
+local function daysFromCivil(year, month, day)
+  if month <= 2 then year = year - 1 end
+  local era = math.floor(year / 400)
+  local yearOfEra = year - era * 400
+  local monthShift = month > 2 and -3 or 9
+  local dayOfYear = math.floor((153 * (month + monthShift) + 2) / 5) + day - 1
+  local dayOfEra = yearOfEra * 365 + math.floor(yearOfEra / 4)
+    - math.floor(yearOfEra / 100) + dayOfYear
+  return era * 146097 + dayOfEra - 719468
+end
+
+local function parseRetryAfterValue(value, currentTime)
+  if type(value) ~= "string" then return nil end
+  local trimmed = value:match("^%s*(.-)%s*$")
+  if trimmed == "" then return nil end
+  local seconds = tonumber(trimmed)
+  if seconds ~= nil and seconds == seconds and seconds >= 0 and seconds < math.huge then
+    return math.min(seconds, 3600)
+  end
+  local day, monthName, year, hour, minute, second = trimmed:match(
+    "^%a+,%s+(%d+)%s+(%a+)%s+(%d+)%s+(%d+):(%d+):(%d+)%s+GMT$"
+  )
+  local month = monthName and MONTHS[monthName:sub(1, 1):upper() .. monthName:sub(2):lower()] or nil
+  if day == nil or month == nil then return nil end
+  local epoch = daysFromCivil(tonumber(year), month, tonumber(day)) * 86400
+    + tonumber(hour) * 3600 + tonumber(minute) * 60 + tonumber(second)
+  local current = tonumber(currentTime) or os.time()
+  local delta = epoch - current
+  if delta < 0 then delta = 0 end
+  return math.min(delta, 3600)
+end
+
+local function parseBodyRetryAfter(body)
+  if type(body) ~= "string" or body == "" then return nil end
+  local match = body:match('"retryAfter"%s*:%s*(%d+)')
+    or body:match('"retry_after"%s*:%s*(%d+)')
+  if match ~= nil then
+    return math.min(tonumber(match) or 0, 3600)
+  end
+  local millis = body:match('"retryAfterMs"%s*:%s*(%d+)')
+    or body:match('"retry_after_ms"%s*:%s*(%d+)')
+  if millis ~= nil then
+    return math.min(math.ceil((tonumber(millis) or 0) / 1000), 3600)
+  end
+  return nil
+end
+
+local function classify(result, currentTime)
   if type(result) ~= "table" then
     return { outcome = "connection_error", reason = "Unable to reach 9Router" }
   end
@@ -76,7 +132,7 @@ local function classify(result)
     return { outcome = "connection_error", reason = "Unable to reach 9Router" }
   end
   local stdout = type(result.stdout) == "string" and result.stdout or ""
-  local status, cookie, body = parseResponse(stdout)
+  local status, cookie, body, retryAfterHeader = parseResponse(stdout)
   if status == nil then
     return { outcome = "connection_error", reason = "Unexpected response from 9Router" }
   end
@@ -100,7 +156,14 @@ local function classify(result)
     return { outcome = "rejected", reason = "Login blocked by 9Router" }
   end
   if status == 429 then
-    return { outcome = "rejected", reason = "Too many login attempts; try again later" }
+    local retryAfter = parseRetryAfterValue(retryAfterHeader, currentTime)
+    if retryAfter == nil then retryAfter = parseBodyRetryAfter(body) end
+    return {
+      outcome = "connection_error",
+      reason = "Too many login attempts; try again later",
+      rate_limited = true,
+      retry_after = retryAfter,
+    }
   end
   if status >= 300 and status < 400 then
     return { outcome = "connection_error", reason = "9Router redirected the login request" }
@@ -125,6 +188,7 @@ function M.new(adapters)
   local dataDir = adapters.dataDir
   local clock = adapters.clock or adapters.now
   local counter = 0
+  local pendingTemps = {}
 
   local self = {}
 
@@ -134,6 +198,31 @@ function M.new(adapters)
       if ok and type(value) == "number" then return value end
     end
     return os.time()
+  end
+
+  local function removeTempFile(temp)
+    if temp == nil or temp.removed then return end
+    temp.removed = true
+    pendingTemps[temp.path] = nil
+    pcall(removeFile, temp.path)
+  end
+
+  function self:cleanupExpired(currentTime)
+    local current = tonumber(currentTime)
+    if current == nil then current = now() end
+    local expired = {}
+    for _, temp in pairs(pendingTemps) do
+      if current >= temp.expiresAt then expired[#expired + 1] = temp end
+    end
+    for _, temp in ipairs(expired) do removeTempFile(temp) end
+    return #expired
+  end
+
+  function self:cleanupAll()
+    local pending = {}
+    for _, temp in pairs(pendingTemps) do pending[#pending + 1] = temp end
+    for _, temp in ipairs(pending) do removeTempFile(temp) end
+    return #pending
   end
 
   function self:login(baseUrl, password, callback)
@@ -150,8 +239,10 @@ function M.new(adapters)
       return true
     end
 
+    self:cleanupExpired()
     counter = counter + 1
-    local path = dataDir .. "/.login-" .. tostring(now()) .. "-" .. tostring(counter)
+    local startedAt = now()
+    local path = dataDir .. "/.login-" .. tostring(startedAt) .. "-" .. tostring(counter)
     local payload = "{\"password\":" .. jsonString(password) .. "}"
     local written = writeFile(path, payload)
     if not written then
@@ -159,15 +250,18 @@ function M.new(adapters)
       return true
     end
 
-    local removed = false
+    local temp = {
+      path = path,
+      expiresAt = startedAt + LOGIN_TEMP_TTL_SECONDS,
+      removed = false,
+    }
+    pendingTemps[path] = temp
     local function cleanup()
-      if removed then return end
-      removed = true
-      pcall(removeFile, path)
+      removeTempFile(temp)
     end
 
     local argv = {
-      "curl", "-s", "-i",
+      "curl", "--disable", "-s", "-i",
       "--max-time", CURL_MAX_TIME_SECONDS,
       "-X", "POST",
       baseUrl .. "/api/auth/login",
@@ -180,7 +274,7 @@ function M.new(adapters)
       if callbackDelivered then return end
       callbackDelivered = true
       cleanup()
-      finish(classify(result))
+      finish(classify(result, now()))
     end
 
     local ok, accepted = pcall(run, argv, onResult, LOGIN_TIMEOUT_MS)
@@ -201,4 +295,5 @@ end
 M.classify = classify
 M.parseResponse = parseResponse
 M.LOGIN_TIMEOUT_MS = LOGIN_TIMEOUT_MS
+M.LOGIN_TEMP_TTL_SECONDS = LOGIN_TEMP_TTL_SECONDS
 return M

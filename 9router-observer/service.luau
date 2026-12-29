@@ -165,6 +165,7 @@ function onIpc(event, payload)
 end
 
 function update()
+  authClient:cleanupExpired()
   controller:update()
 end
 
@@ -184,6 +185,7 @@ function onResume()
 end
 
 function onExit()
+  authClient:cleanupAll()
   controller:stop()
 end
 
