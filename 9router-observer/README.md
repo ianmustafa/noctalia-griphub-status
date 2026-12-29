@@ -141,7 +141,14 @@ credential's queued write and restores its saved state when that write has
 completed (including when it completes while the trial is still in flight).
 Forwarded rejections skip erasure entirely so they cannot delete that preserved
 keyring entry even when the restored saved UI state would otherwise mark the
-credential for rejection erasure. A
+credential for rejection erasure. An authorized forwarded trial already in
+progress is retained across same-server reloads even if an older B save fails
+and introduces a keyring guard while the trial is in transport failure; the
+guard remains in place for B's stored keyring. A prior save failure suppressed
+while the trial was active restores its truthful failure warning on forwarded
+rejection without resubmitting the failed save, and refreshing after forwarded
+rejection restores the known prior B saved/remembered state and warnings
+without loading the keyring or submitting a credential. A
 delayed earlier A->B store completion arriving either before or after a newer
 C->B trial login result therefore cannot mark the newer trial stored, suppress
 its save, or erase the committed C credential on trial failure. Manual
@@ -442,12 +449,16 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   recent-feed view is conservatively discarded and a fresh REST reconciliation
   refresh is scheduled, coalesced into at most one pending reconciliation. Its
   polling-interval cooldown starts only when that forced cycle's first usage
-  request actually dispatches over HTTP; the cycle-local flag is consumed
-  exactly once on that first dispatch, so if the first period exceeds the
-  cooldown any newly scheduled ambiguity stays pending for the follow-up cycle
-  instead of being consumed by later periods of the same cycle. If the queued
-  request expires before dispatch the pending reconciliation intent is retained
-  for retry/coalescing. This keeps saturated-slot delays and named-event storms
+  request is actually accepted by the HTTP adapter (onAccepted), not merely at
+  onStart or fetchStats invocation; a rejected start preserves the pending
+  reconciliation intent and consumes no cooldown, and any synchronous callback
+  is buffered until acceptance notifications finish so completion observes the
+  correct state. The cycle-local flag is consumed exactly once on that first
+  accepted dispatch, so if the first period exceeds the cooldown any newly
+  scheduled ambiguity stays pending for the follow-up cycle instead of being
+  consumed by later periods of the same cycle. If the queued request expires
+  before dispatch the pending reconciliation intent is retained for
+  retry/coalescing. This keeps saturated-slot delays and named-event storms
   from launching back-to-back five-period stats cycles; a stream outage advances
   an activity epoch so a pre-outage REST callback can still apply usage totals
   but cannot restore stale activity.
@@ -935,7 +946,8 @@ remaining-model preservation, removed-then-readded and unknown-provider
 exclusion from stale REST detail unless present in every named snapshot since
 dispatch, actual-usage-dispatch reconciliation cooldown (single cycle-flag
 consumption with first period exceeding cooldown) retaining pending intent across
-queue expiry and saturation under an event storm, late stream
+queue expiry, rejected HTTP start/retry boundary and saturation under an event
+storm, synchronous-callback acceptance ordering, late stream
 line/close deadline rejection while healthy heartbeats stay alive, late usage-callback deadline rejection for both fresh success and stale
 401, bounded queued usage expiry before dispatch and on update, and
 removed-account display timestamp isolation from never-fetched quota
@@ -966,7 +978,10 @@ denial/rejection and delayed store callback orders, manual validated replacement
 superseding automatic renewals/login with stale callbacks ignored while preserving
 password provenance reservation and explicit continuation origin across
 same-server reload/auth restart, forwarded rejection keyring preservation with
-in-flight prior save completion and truthful saved UI, guarded pending-save return auto-resume even from a remembered A
+in-flight prior save completion and truthful saved UI, retained authorized trial
+across prior-save guard acquisition, restored suppressed save-failure warning
+without resubmission, refresh restoration of known saved/remembered state
+without load/submit, guarded pending-save return auto-resume even from a remembered A
 server, forwarded 403 trial discard followed by B keyring retry, guard-cleanup
 reload continuation, panel password draft clearing and input/submit/container
 node rekeying on any base URL, auth-mode change, or draft reset with real
