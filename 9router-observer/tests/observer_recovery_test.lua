@@ -409,13 +409,32 @@ do
   assertEqual(named.activity_reconnecting, true, "named activity frame keeps activity masked")
   assertEqual(named.reconnecting, true, "named activity frame keeps reconnecting")
 
+  -- A non-empty object-shaped activeRequests is not an array list and must not
+  -- confirm live activity; stale REST active requests are cleared and published,
+  -- and a following heartbeat still does not unmask.
+  h.decoded["malformed-active"] = {
+    activeRequests = {
+      unexpected = { model = "malformed-model", provider = "openai", count = 1 },
+    },
+  }
+  local malformedChanges = h.getChangeCount()
+  sendStreamFrame(replacement, "malformed-active")
+  replacement.onLine(": ping")
+  replacement.onLine("")
+  local malformed = h.data:snapshot()
+  assertEqual(malformed.activity_reconnecting, true, "malformed activeRequests keeps activity masked")
+  assertEqual(malformed.reconnecting, true, "malformed activeRequests keeps reconnecting")
+  assertEqual(#malformed.active_requests, 0, "malformed activeRequests clears stale active requests")
+  assertTrue(h.getChangeCount() > malformedChanges, "malformed activeRequests publishes cleared state")
+
   -- Partial recentRequests-only frame cannot confirm live activity: it keeps
-  -- reconnecting masking and clears stale active requests from REST fallback.
+  -- reconnecting masking, clears stale active requests, and publishes the change.
   h.decoded["recent-only"] = {
     recentRequests = {
       { model = "recent-partial", provider = "openai", timestamp = "2026-12-28T12:10:00Z" },
     },
   }
+  local recentChanges = h.getChangeCount()
   sendStreamFrame(replacement, "recent-only")
   local partial = h.data:snapshot()
   assertEqual(partial.activity_reconnecting, true, "recent-only snapshot keeps activity masked")
@@ -423,6 +442,8 @@ do
   assertEqual(#partial.active_requests, 0, "recent-only snapshot clears stale active requests")
   assertEqual(partial.busy, false, "recent-only snapshot does not show stale active activity")
   assertEqual(partial.activity_freshness, "fresh", "partial snapshot leaves prior freshness unchanged")
+  assertTrue(h.getChangeCount() > recentChanges, "recent-only snapshot publishes its state changes")
+  assertEqual(partial.last_model, "recent-partial", "recent-only snapshot updates retained recent model")
 
   -- Heartbeat-only replacement stays live but the initial snapshot deadline is
   -- independent of line liveness and replaces it with bounded backoff.
@@ -473,6 +494,20 @@ do
     assertEqual(healthy.activity_freshness, "fresh", "heartbeat keeps snapshot-backed stream fresh")
     assertEqual(healthy.busy, true, "live activity stays visible after heartbeat")
   end
+end
+
+-- 1e. Empty activeRequests tables are accepted as empty lists: Noctalia's
+-- json.decode maps both [] and {} to the same plain empty Lua table, so an empty
+-- object and empty array cannot be distinguished after decoding.
+do
+  local h = newHarness({ now = 1500, config = { refresh_seconds = 120 } })
+  h.decoded["empty-active"] = { activeRequests = {}, recentRequests = {} }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  sendStreamFrame(h.streamCalls[1], "empty-active")
+  local state = h.data:snapshot()
+  assertEqual(state.activity_reconnecting, false, "empty active list confirms the stream snapshot")
+  assertEqual(state.activity_available, true, "empty active list makes activity available")
+  assertEqual(state.activity_freshness, "fresh", "empty active list marks activity fresh")
 end
 
 -- 2. Usage freshness is independent, missing callbacks are replaced after the

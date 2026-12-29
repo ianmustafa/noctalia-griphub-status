@@ -269,6 +269,28 @@ local function normRecent(items)
   return out
 end
 
+-- Noctalia's json.decode builds JSON arrays and objects as plain Lua tables.
+-- Non-empty arrays have contiguous integer keys 1..n and table entries; JSON
+-- objects have string keys. Empty [] and {} both decode to the same empty
+-- plain table with no marker, so an empty table is accepted as an empty list.
+local function isSnapshotList(value)
+  if type(value) ~= "table" then return false end
+  local count = 0
+  local maximum = 0
+  for key in pairs(value) do
+    if type(key) ~= "number" or key < 1 or key ~= math.floor(key) then
+      return false
+    end
+    count = count + 1
+    if key > maximum then maximum = key end
+  end
+  if count ~= maximum then return false end
+  for index = 1, maximum do
+    if type(value[index]) ~= "table" then return false end
+  end
+  return true
+end
+
 local function normModels(byModel)
   local list = {}
   if type(byModel) ~= "table" then return list end
@@ -913,19 +935,26 @@ function M.new(adapters)
   end
 
   local function applyActivitySnapshot(data, fromStream)
-    if type(data) ~= "table" then return false end
-    local hasActive = type(data.activeRequests) == "table"
-    local hasRecent = type(data.recentRequests) == "table"
-    if not hasActive and not hasRecent then return false end
-    if hasActive then
+    if type(data) ~= "table" then return false, false end
+    local activeField = data.activeRequests ~= nil
+    local recentField = data.recentRequests ~= nil
+    if not activeField and not recentField then return false, false end
+    local validActive = isSnapshotList(data.activeRequests)
+    local validRecent = isSnapshotList(data.recentRequests)
+    local mutated = false
+    if validActive then
       state.active_requests = normActive(data.activeRequests)
-    else
-      -- A partial snapshot without activeRequests cannot confirm live
-      -- activity; clear stale active requests instead of retaining them.
+      mutated = true
+    elseif (activeField or validRecent) and #state.active_requests > 0 then
+      -- A partial snapshot without activeRequests, or a malformed
+      -- activeRequests shape, cannot confirm live activity; clear stale active
+      -- requests instead of retaining them.
       state.active_requests = {}
+      mutated = true
     end
-    if hasRecent then
+    if validRecent then
       state.recent_requests = normRecent(data.recentRequests)
+      mutated = true
       local top = state.recent_requests[1]
       if top ~= nil then
         if top.model ~= "" then state.last_model = top.model end
@@ -946,11 +975,11 @@ function M.new(adapters)
         seenPrimed = true
       end
     end
-    if hasActive then
+    if validActive then
       markActivityFresh()
-      return true
+      return true, true
     end
-    return false
+    return mutated, false
   end
 
   local function quotaRequestFailureReason(response)
@@ -1352,13 +1381,16 @@ function M.new(adapters)
       end
       if eventName == nil or eventName == "" or eventName == "message" then
         if type(decoded) ~= "table" or decoded[1] ~= nil then return end
-        if applyActivitySnapshot(decoded, true) then
+        local mutated, confirmed = applyActivitySnapshot(decoded, true)
+        if confirmed then
           streamReconnecting = false
           streamRetryDelay = 0
           streamAwaitingSnapshot = false
           streamHasSnapshot = true
           state.last_fetch_at = now()
           refreshReconnecting()
+          changed()
+        elseif mutated then
           changed()
         end
       end

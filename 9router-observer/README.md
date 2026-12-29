@@ -313,8 +313,12 @@ UI or published state and no secrets are written to disk for this mode.
   heartbeats and named activity provider frames maintain liveness and reset
   retry backoff, but after a stream failure activity masking clears only when
   the replacement stream delivers a valid unnamed snapshot containing an
-  `activeRequests` list. A partial `recentRequests`-only snapshot cannot
-  confirm live activity; it clears stale active requests and keeps masking.
+  `activeRequests` list. Non-empty JSON array shape is required (contiguous
+  numeric entries with table items); non-empty object-shaped values are
+  rejected. Noctalia's JSON decoder maps both `[]` and `{}` to the same empty
+  plain Lua table, so an empty `activeRequests` is accepted as an empty list.
+  A partial `recentRequests`-only snapshot cannot confirm live activity; it
+  clears stale active requests, publishes those changes, and keeps masking.
   REST fallback alone cannot unmask a recovering stream. During a stream outage
   the bar shows its compact reconnecting or stale indicator and active requests
   are masked. Usage/quota retries with a healthy stream keep current activity

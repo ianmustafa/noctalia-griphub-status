@@ -420,6 +420,44 @@ do
   assertSecretsAbsent(h.emits, { "recovery-password-secret", "recovery-cookie" }, "recovery emits")
 end
 
+-- 6b. A partial recentRequests-only stream frame publishes its cleared active
+-- state and recent update to the controller's published UI state.
+do
+  local h = newHarness({
+    now = 800,
+    config = { refresh_seconds = 120 },
+    decodeTable = {
+      initial = {
+        activeRequests = { { model = "live-model", provider = "openai", count = 1 } },
+        recentRequests = {
+          { model = "live-model", provider = "openai", timestamp = "2026-12-28T10:00:00Z" },
+        },
+      },
+      partial = {
+        recentRequests = {
+          { model = "partial-model", provider = "openai", timestamp = "2026-12-28T10:01:00Z" },
+        },
+      },
+    },
+  })
+  h.controller:start()
+  h.controller:login("publication-password")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=publication-cookie" })
+  local stream = h.streamCalls[1]
+  stream.onLine("data: initial")
+  stream.onLine("")
+  local before = h.emits[#h.emits]
+  assertEqual(before.active_requests[1].model, "live-model", "initial stream publish has active activity")
+  local emittedBefore = #h.emits
+  stream.onLine("data: partial")
+  stream.onLine("")
+  assertTrue(#h.emits > emittedBefore, "partial recentRequests frame publishes a state update")
+  local published = h.emits[#h.emits]
+  assertEqual(#published.active_requests, 0, "published state clears stale active requests")
+  assertEqual(published.last_model, "partial-model", "published state carries recent-only update")
+  assertEqual(#published.recent_requests, 1, "published state carries recent request list")
+end
+
 -- 7. Unsupported provider quota responses stay per-account unavailable and do
 -- not publish reconnecting state while other usage, activity and quotas work.
 do
