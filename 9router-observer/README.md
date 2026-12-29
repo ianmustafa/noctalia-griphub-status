@@ -101,9 +101,14 @@ never followed or given credentials. Stored credentials remain separately
 scoped: success saves the password under the new server's own keyring entry
 when remembering is enabled, and the old server's entry is left untouched.
 Without a current remembered password, only the new server's own stored entry
-is loaded. Login uses `curl` with redirects disabled (`-L` is not passed), and
-the JSON password payload is passed through an owner-only temporary file in the
-plugin data directory rather than argv.
+is loaded. Login uses `curl` with `--disable` as the first option so the user's
+default curl configuration cannot inject redirects or other options, does not
+pass `-L`, and passes the JSON password payload through an owner-only temporary
+file in the plugin data directory rather than argv. The temporary login file is
+removed on completion, launch failure, timeout sweep, plugin exit, or the next
+login call; a host or process failure that stops callbacks and plugin updates
+before the sweep can still leave the owner-only file behind, which is a stated
+limitation.
 
 ### Session recovery and password changes
 
@@ -122,7 +127,16 @@ back to the old cookie or password.
 Transport failures are treated as connection problems: the session stays in
 `connection_error` rather than `authentication_required`, and periodic service
 updates retry with short bounded backoff (2 seconds initially, doubling and
-capped at 20 seconds). Connected sessions are not retried.
+capped at 20 seconds). Connected sessions are not retried. A 9Router `429` login
+response is treated as rate limiting rather than rejected credentials:
+credentials are preserved and the next attempt waits at least the server's
+`Retry-After` seconds or HTTP-date (or JSON retry hint when present), bounded to
+one hour before normal backoff resumes. A same-server configuration reload
+reuses the current in-memory credential when no saved credential can safely be
+reloaded, including an unsaved replacement; a failed replacement save writes a
+non-secret superseded-credential marker that blocks automatic loading of the
+old keyring entry across recreation until a replacement saves successfully or
+an erase is confirmed.
 
 An explicitly rejected password stops automatic submission and leaves the panel
 prompting for correction. Entering a replacement password starts a fresh login
@@ -222,7 +236,13 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   separately, comments/blank separators are liveness only, and unknown named
   events are ignored. Usage totals/models and provider quotas are refreshed
   independently by REST polling, so one failing kind does not hide or stale the
-  others.
+  others. REST stats snapshots also reconcile live activity even after the
+  stream has delivered a snapshot, clearing a dropped stream completion event
+  and stale busy state; generation-sequenced dispatch guards prevent an older
+  REST response from overwriting a newer stream snapshot. A detected stream
+  outage forces usage and quota refreshes even with a long refresh interval,
+  once per outage episode, while a scheduled poll that comes due during an
+  active usage or quota cycle waits instead of superseding that cycle.
 - **Freshness is per kind.** Published state carries
   `activity_freshness`, `usage_freshness` and `quotas_freshness` (`fresh`,
   `stale`, or `unavailable`), per-kind reasons and last-success times
@@ -230,7 +250,8 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   `quotas_updated_at`), per-period `period_freshness`/`period_updated_at`, a
   global `reconnecting` flag and an `activity_reconnecting` stream flag.
   Failed refreshes preserve last-known values marked stale; never-fetched
-  values stay unavailable rather than becoming zero. Stream failure or
+  values stay unavailable rather than becoming zero, and a failed quota refresh
+  does not advance the displayed last-successful-update time. Stream failure or
   reconnection masks live activity and stale active requests are cleared so the
   bar never appears busy on stale activity. Usage/quota retries alone keep a
   healthy stream's live activity visible while still reporting stale usage and
@@ -469,7 +490,15 @@ also collapses stat errors into false, so an unsearchable parent directory that
 makes both `readFile` and `fileExists` look absent remains a host API limitation
 rather than a claimed guarantee.
 A failed replacement save preserves and combines the outstanding erase warning
-with the generic save warning until an erase or replacement store succeeds.
+with the generic save warning until an erase or replacement store succeeds. A
+separate non-secret superseded-credential marker (`1` under `.superseded-` plus
+the hashed server scope) is written before a replacement store is attempted;
+while present, unreadable, or unavailable, automatic loading of the old keyring
+entry stays blocked across recreation until the replacement save or an erase is
+confirmed, with the same fail-closed marker and persistence limitations as the
+erase tombstone. If marker persistence itself fails, the in-memory guard still
+blocks same-run reloads and keeps the warning visible, but a restart cannot be
+guaranteed fail-closed without the persisted marker.
 Queued remembered-password lookups are dropped when a generation change
 invalidates them. Pending (non-active) mutations are coalesced to at most one
 erase followed by the newest store for that scope, preserving final ordering
@@ -503,7 +532,12 @@ host cancellation or PID access. Mutations are never logically abandoned on time
 because doing so could reorder keyring writes; the store helper removes its
 temporary secret file on shell exit/signal as well as callback cleanup, but a
 completely lost host/kernel failure can still leave cleanup to OS process
-termination.
+termination. Password-login temporary files use bounded expiry (the 20 s host
+timeout plus one second) and are swept by the service's periodic update tick,
+the next login call, and service exit even when the subprocess callback is
+dropped; if the host stops delivering updates and never calls exit, or is
+killed before the sweep, the owner-only temporary file can remain until manual
+or OS cleanup.
 
 HTTP and HTTPS are both accepted without a security-trade-off warning. Observer
 does not use `secret = true` settings because that requires plugin API 47 and
