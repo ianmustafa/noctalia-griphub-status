@@ -104,11 +104,16 @@ Without a current remembered password, only the new server's own stored entry
 is loaded. Login uses `curl` with `--disable` as the first option so the user's
 default curl configuration cannot inject redirects or other options, does not
 pass `-L`, and passes the JSON password payload through an owner-only temporary
-file in the plugin data directory rather than argv. The temporary login file is
-removed on completion, launch failure, timeout sweep, plugin exit, or the next
-login call; a host or process failure that stops callbacks and plugin updates
-before the sweep can still leave the owner-only file behind, which is a stated
-limitation.
+file in the plugin data directory rather than argv. Temporary login files use
+a bounded pool of deterministic slot names, are tracked before writing so a
+failed or partial write is still cleaned, and are removed on completion, launch
+failure, timeout sweep, plugin exit, or the next login call. A removal failure
+keeps the file tracked for retry on later sweeps, and a later login cleans known
+leftover slot files when the host exposes `fileExists` (or overwrites the
+chosen deterministic slot); a host that never reports file existence can leave
+unknown leftovers, and a host or process failure that stops callbacks and
+updates before cleanup can still leave an owner-only file behind. Those limits
+are stated rather than hidden.
 
 ### Session recovery and password changes
 
@@ -131,12 +136,17 @@ capped at 20 seconds). Connected sessions are not retried. A 9Router `429` login
 response is treated as rate limiting rather than rejected credentials:
 credentials are preserved and the next attempt waits at least the server's
 `Retry-After` seconds or HTTP-date (or JSON retry hint when present), bounded to
-one hour before normal backoff resumes. A same-server configuration reload
-reuses the current in-memory credential when no saved credential can safely be
-reloaded, including an unsaved replacement; a failed replacement save writes a
-non-secret superseded-credential marker that blocks automatic loading of the
-old keyring entry across recreation until a replacement saves successfully or
-an erase is confirmed.
+one hour before normal backoff resumes. That deadline is tracked per server
+scope so wake/resume, wall-clock wake fallback and same-server configuration
+reloads cannot retry early, while another server is not blocked; a manual
+replacement accepted during the deadline still replaces the in-memory
+credential and guard but waits to be submitted until the deadline, rather than
+being lost. A same-server configuration reload reuses the current in-memory
+credential when no saved credential can safely be reloaded, including an
+unsaved replacement; accepting any explicit replacement writes a non-secret
+superseded-credential marker before the login request, including remember-off,
+timeout and `429` paths, so the old keyring entry stays blocked across
+recreations until a replacement store or erase is confirmed.
 
 An explicitly rejected password stops automatic submission and leaves the panel
 prompting for correction. Entering a replacement password starts a fresh login
@@ -238,11 +248,14 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   independently by REST polling, so one failing kind does not hide or stale the
   others. REST stats snapshots also reconcile live activity even after the
   stream has delivered a snapshot, clearing a dropped stream completion event
-  and stale busy state; generation-sequenced dispatch guards prevent an older
-  REST response from overwriting a newer stream snapshot. A detected stream
-  outage forces usage and quota refreshes even with a long refresh interval,
-  once per outage episode, while a scheduled poll that comes due during an
-  active usage or quota cycle waits instead of superseding that cycle.
+  and stale busy state; sequence numbers captured at each individual REST
+  request dispatch prevent an older REST response from overwriting a newer
+  stream snapshot. A detected stream outage forces usage and quota refreshes
+  even with a long refresh interval, once per outage episode; if an outage
+  coincides with an active usage or quota cycle, one follow-up per kind is
+  queued and its due time is preserved through completion. A scheduled poll
+  that comes due during an active usage or quota cycle waits instead of
+  superseding that cycle.
 - **Freshness is per kind.** Published state carries
   `activity_freshness`, `usage_freshness` and `quotas_freshness` (`fresh`,
   `stale`, or `unavailable`), per-kind reasons and last-success times
@@ -250,8 +263,9 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   `quotas_updated_at`), per-period `period_freshness`/`period_updated_at`, a
   global `reconnecting` flag and an `activity_reconnecting` stream flag.
   Failed refreshes preserve last-known values marked stale; never-fetched
-  values stay unavailable rather than becoming zero, and a failed quota refresh
-  does not advance the displayed last-successful-update time. Stream failure or
+  values stay unavailable rather than becoming zero, and a failed quota or
+  partially failed usage cycle does not advance the displayed aggregate
+  last-successful-update time. Stream failure or
   reconnection masks live activity and stale active requests are cleared so the
   bar never appears busy on stale activity. Usage/quota retries alone keep a
   healthy stream's live activity visible while still reporting stale usage and
@@ -492,13 +506,14 @@ rather than a claimed guarantee.
 A failed replacement save preserves and combines the outstanding erase warning
 with the generic save warning until an erase or replacement store succeeds. A
 separate non-secret superseded-credential marker (`1` under `.superseded-` plus
-the hashed server scope) is written before a replacement store is attempted;
-while present, unreadable, or unavailable, automatic loading of the old keyring
-entry stays blocked across recreation until the replacement save or an erase is
-confirmed, with the same fail-closed marker and persistence limitations as the
-erase tombstone. If marker persistence itself fails, the in-memory guard still
-blocks same-run reloads and keeps the warning visible, but a restart cannot be
-guaranteed fail-closed without the persisted marker.
+the hashed server scope) is written as soon as an explicit replacement is
+accepted, before its login request, including remember-off, timeout and `429`
+outcomes; while present, unreadable, or unavailable, automatic loading of the
+old keyring entry stays blocked across recreation until a replacement store or
+an erase is confirmed, with the same fail-closed marker and persistence
+limitations as the erase tombstone. If marker persistence itself fails, the
+in-memory guard still blocks same-run reloads and keeps the warning visible,
+but a restart cannot be guaranteed fail-closed without the persisted marker.
 Queued remembered-password lookups are dropped when a generation change
 invalidates them. Pending (non-active) mutations are coalesced to at most one
 erase followed by the newest store for that scope, preserving final ordering

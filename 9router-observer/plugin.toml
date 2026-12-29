@@ -1,6 +1,6 @@
 id = "ianmustafa/9router-observer"
 name = "9Router Observer"
-version = "0.2.0"
+version = "0.2.1"
 plugin_api = 43
 author = "ianmustafa"
 license = "MIT"
