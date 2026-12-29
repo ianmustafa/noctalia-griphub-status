@@ -1189,4 +1189,267 @@ do
   end
 end
 
+-- 16. MiniMax Code broker lease unavailability reuses the generic "not
+-- implemented" text but must remain a retriable failure preserving last-known.
+do
+  for _, provider in ipairs({ "minimax-code", "minimax-code-global" }) do
+    local h = newHarness({ now = 1000 })
+    h.decoded["minimax-stream"] = { activeRequests = {}, recentRequests = {} }
+    h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+    h.streamCalls[1].onLine("data: minimax-stream")
+    h.streamCalls[1].onLine("")
+    local function pending(url)
+      local list = findHttp(h, function(request) return request.url == url end)
+      for _, item in ipairs(list) do
+        if not item.call.done then return item.call end
+      end
+      return nil
+    end
+    for _, period in ipairs(ObserverData.PERIODS) do
+      local stats = pending("http://localhost:20128/api/usage/stats?period=" .. period)
+      assertTrue(stats ~= nil, "initial stats request for " .. period)
+      stats.done = true
+      stats.callback({ ok = true, status = 200, body = {
+        totalRequests = 1, totalCost = 0.1, totalPromptTokens = 10,
+        totalCompletionTokens = 5, totalCachedTokens = 0,
+        activeRequests = {}, recentRequests = {}, byModel = {},
+      } })
+    end
+    local providersUrl = "http://localhost:20128/api/providers"
+    local quotaUrl = "http://localhost:20128/api/usage/c1"
+    local connections = {
+      connections = { { id = "c1", provider = provider, name = "MiniMax", isActive = true } },
+    }
+    local providers = pending(providersUrl)
+    providers.done = true
+    providers.callback({ ok = true, status = 200, body = connections })
+    local quota = pending(quotaUrl)
+    quota.done = true
+    quota.callback({ ok = true, status = 200, body = {
+      plan = "Pro", quotas = { Credits = { displayName = "Credits", used = 0, total = 25 } },
+    } })
+    local baseline = h.data:snapshot()
+    assertEqual(baseline.quotas[1].available, true, provider .. " baseline available")
+    assertEqual(baseline.quota_fetched_at, 1000, provider .. " baseline success time")
+
+    h.setNow(1100)
+    assertTrue(h.data:refreshQuotas(), provider .. " refresh accepted")
+    providers = pending(providersUrl)
+    providers.done = true
+    providers.callback({ ok = true, status = 200, body = connections })
+    quota = pending(quotaUrl)
+    assertTrue(quota ~= nil, provider .. " refresh requests account")
+    quota.done = true
+    quota.callback({ ok = true, status = 200, body = {
+      message = "Usage API not implemented for " .. provider,
+    } })
+    local failed = h.data:snapshot()
+    assertEqual(failed.quotas[1].available, true, provider .. " failure preserves last-known availability")
+    assertEqual(failed.quotas[1].freshness, "stale", provider .. " failure marks account stale")
+    assertEqual(failed.quotas[1].stale, true, provider .. " stale flag set for broker failure")
+    assertEqual(failed.quotas[1].quotas[1].total, 25, provider .. " failure preserves last-known quota value")
+    assertEqual(failed.quotas_freshness, "stale", provider .. " quota snapshot stale")
+    assertTrue(failed.quotas_reason ~= nil, provider .. " quota failure reason recorded")
+    assertEqual(failed.reconnecting, true, provider .. " broker failure enters retry state")
+    assertEqual(failed.quota_fetched_at, 1000, provider .. " failed broker refresh keeps success time")
+
+    h.setNow(1102)
+    h.streamCalls[1].onLine(": ping")
+    h.streamCalls[1].onLine("")
+    h.data:update()
+    providers = pending(providersUrl)
+    assertTrue(providers ~= nil, provider .. " quota retry starts after backoff")
+    providers.done = true
+    providers.callback({ ok = true, status = 200, body = connections })
+    quota = pending(quotaUrl)
+    assertTrue(quota ~= nil, provider .. " retry requests MiniMax account")
+    quota.done = true
+    quota.callback({ ok = true, status = 200, body = {
+      plan = "Pro", quotas = { Credits = { displayName = "Credits", used = 0, total = 30 } },
+    } })
+    local recovered = h.data:snapshot()
+    assertEqual(recovered.quotas[1].available, true, provider .. " retry restores availability")
+    assertEqual(recovered.quotas[1].freshness, "fresh", provider .. " retry restores freshness")
+    assertEqual(recovered.quotas[1].quotas[1].total, 30, provider .. " retry updates quota value")
+    assertEqual(recovered.quotas_freshness, "fresh", provider .. " retry restores snapshot freshness")
+    assertEqual(recovered.quota_fetched_at, 1102, provider .. " retry records success time")
+    assertEqual(recovered.reconnecting, false, provider .. " retry clears reconnecting")
+  end
+end
+
+-- 17. The first confirmed replacement snapshot after an outage re-primes the
+-- recent-request baseline so historical completion does not cause false busy,
+-- while an active request list still marks the bar busy.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120, busy_hold_seconds = 12 } })
+  h.decoded["initial"] = {
+    activeRequests = {},
+    recentRequests = {
+      { model = "initial-model", provider = "openai", timestamp = "2026-12-28T10:00:00Z" },
+    },
+  }
+  h.decoded["new-arrival"] = {
+    activeRequests = {},
+    recentRequests = {
+      { model = "new-arrival-model", provider = "openai", timestamp = "2026-12-28T10:01:00Z" },
+    },
+  }
+  h.decoded["historical"] = {
+    activeRequests = {},
+    recentRequests = {
+      { model = "historical-model", provider = "openai", timestamp = "2026-12-28T10:02:00Z" },
+    },
+  }
+  h.decoded["active-after-outage"] = {
+    activeRequests = { { model = "live-after-outage", provider = "openai", count = 1 } },
+    recentRequests = {
+      { model = "historical-model", provider = "openai", timestamp = "2026-12-28T10:02:00Z" },
+    },
+  }
+  h.decoded["later-arrival"] = {
+    activeRequests = {},
+    recentRequests = {
+      { model = "later-arrival-model", provider = "openai", timestamp = "2026-12-28T10:03:00Z" },
+    },
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function send(key)
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  send("initial")
+  assertEqual(h.data:snapshot().busy, false, "initial baseline recent request is not busy")
+  send("new-arrival")
+  assertEqual(h.data:snapshot().busy, true, "new arrival establishes normal busy hold")
+
+  stream.onClose({ ok = true, status = 200 })
+  assertEqual(h.data:snapshot().busy, false, "outage clears live busy state")
+  h.setNow(1022)
+  h.data:update()
+  local replacement = h.streamCalls[2]
+  assertTrue(replacement ~= nil, "replacement stream opens after outage")
+  replacement.onLine("data: historical")
+  replacement.onLine("")
+  local afterHistorical = h.data:snapshot()
+  assertEqual(afterHistorical.busy, false, "first post-outage snapshot re-primes historical completion")
+  assertEqual(afterHistorical.last_model, "historical-model", "historical recent request still recorded")
+  assertEqual(afterHistorical.active_requests[1], nil, "no active requests on historical completion")
+
+  replacement.onLine("data: active-after-outage")
+  replacement.onLine("")
+  local afterActive = h.data:snapshot()
+  assertEqual(afterActive.busy, true, "active request after re-prime still marks busy")
+  assertEqual(afterActive.active_requests[1].model, "live-after-outage", "active request list retained")
+
+  replacement.onLine("data: later-arrival")
+  replacement.onLine("")
+  assertEqual(h.data:snapshot().busy, true, "later new recent request holds busy normally after re-prime")
+end
+
+-- 18. Parallel quota work is bounded, preserves partial failures, and ignores
+-- stale account callbacks from superseded generations.
+do
+  local connections = {}
+  for index = 1, 12 do
+    connections[index] = {
+      id = "p" .. tostring(index),
+      provider = "openai",
+      name = "Parallel " .. tostring(index),
+      isActive = true,
+    }
+  end
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local function quotaCall(id)
+    local list = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/" .. id
+    end)
+    for _, item in ipairs(list) do
+      if not item.call.done then return item.call end
+    end
+    return nil
+  end
+  local providers = findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/providers"
+  end)[1].call
+  providers.done = true
+  providers.callback({ ok = true, status = 200, body = { connections = connections } })
+  local firstWave = {}
+  for index = 1, 4 do
+    firstWave[index] = quotaCall("p" .. tostring(index))
+    assertTrue(firstWave[index] ~= nil, "first parallel quota wave launches p" .. tostring(index))
+  end
+  assertEqual(quotaCall("p5"), nil, "parallel quota work is bounded below all 12 accounts")
+
+  local function respond(call, response)
+    call.done = true
+    call.callback(response)
+  end
+  local successBody = {
+    plan = "Pro",
+    quotas = { codex = { displayName = "Codex", used = 10, total = 100 } },
+  }
+  respond(firstWave[1], { ok = true, status = 200, body = successBody })
+  respond(firstWave[2], { ok = true, status = 200, body = successBody })
+  respond(firstWave[3], { ok = true, status = 500, body = "" })
+  respond(firstWave[4], { ok = true, status = 200, body = successBody })
+
+  local secondWave = {}
+  for index = 5, 8 do
+    secondWave[index] = quotaCall("p" .. tostring(index))
+    assertTrue(secondWave[index] ~= nil, "second wave launches p" .. tostring(index))
+  end
+  -- A transport failure aborts unlaunched accounts while launched requests settle.
+  respond(secondWave[6], { ok = false, status = 0, body = "" })
+  assertEqual(quotaCall("p9"), nil, "transport failure aborts launching remaining accounts")
+  respond(secondWave[5], { ok = true, status = 200, body = successBody })
+  respond(secondWave[7], { ok = true, status = 200, body = successBody })
+  respond(secondWave[8], { ok = true, status = 200, body = successBody })
+  local partial = h.data:snapshot()
+  assertEqual(#partial.quotas, 12, "all 12 accounts retained after partial parallel failure")
+  assertEqual(partial.quotas[1].id, "p1", "provider order retained after parallel completion")
+  assertEqual(partial.quotas[6].available, false, "transport failed account unavailable")
+  assertEqual(partial.quotas[9].available, false, "aborted account remains unavailable")
+  assertEqual(partial.quotas[3].available, false, "HTTP failure account unavailable")
+  assertEqual(partial.quotas_freshness, "stale", "successful accounts keep snapshot stale")
+  assertEqual(partial.quota_fetched_at, nil, "partial first parallel cycle records no success time")
+  assertEqual(partial.reconnecting, true, "partial parallel failure reports reconnecting")
+
+  -- Old callbacks after a new generation are ignored.
+  local staleFiles = newHarness({ now = 2000 })
+  staleFiles.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local staleProviders = findHttp(staleFiles, function(request)
+    return request.url == "http://localhost:20128/api/providers"
+  end)[1].call
+  staleProviders.done = true
+  staleProviders.callback({ ok = true, status = 200, body = {
+    connections = {
+      { id = "s1", provider = "openai", name = "S1", isActive = true },
+      { id = "s2", provider = "openai", name = "S2", isActive = true },
+    },
+  } })
+  local function staleCall(id)
+    local list = findHttp(staleFiles, function(request)
+      return request.url == "http://localhost:20128/api/usage/" .. id
+    end)
+    for _, item in ipairs(list) do
+      if not item.call.done then return item.call end
+    end
+    return nil
+  end
+  local oldS1 = staleCall("s1")
+  assertTrue(oldS1 ~= nil, "old generation account call captured")
+  assertTrue(staleFiles.data:refreshQuotas(), "quota refresh starts newer generation")
+  local providersAgain = findHttp(staleFiles, function(request)
+    return request.url == "http://localhost:20128/api/providers"
+  end)[2].call
+  providersAgain.callback({ ok = true, status = 200, body = { connections = {} } })
+  oldS1.done = true
+  oldS1.callback({ ok = true, status = 200, body = successBody })
+  local afterStale = staleFiles.data:snapshot()
+  assertEqual(#afterStale.quotas, 0, "stale parallel account callback cannot repopulate newer cycle")
+  assertEqual(afterStale.quotas_freshness, "fresh", "newer empty quota snapshot remains fresh")
+end
+
 print("observer data tests passed")

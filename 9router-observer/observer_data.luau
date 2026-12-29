@@ -19,6 +19,7 @@ local REQUEST_TIMEOUT_SECONDS = 35
 local RETRY_INITIAL_SECONDS = 2
 local RETRY_MAX_SECONDS = 20
 local MAX_CONCURRENT_HTTP_REQUESTS = 6
+local MAX_QUOTA_PARALLEL = 4
 local STREAM_RECONNECT_SECONDS = RETRY_INITIAL_SECONDS
 local WAKE_RECENT_LINE_SECONDS = 5
 local MAX_ACTIVE = 10
@@ -500,6 +501,7 @@ function M.new(adapters)
   local usageRetryDelay = 0
   local quotaCycleActive = false
   local quotaRequestStartedAt = nil
+  local quotaCycleHandles = {}
   local quotaRetryDelay = 0
   local activeHttpCount = 0
   local activeHttpItems = {}
@@ -564,6 +566,29 @@ function M.new(adapters)
 
   local function changed()
     if type(onChange) == "function" then pcall(onChange) end
+  end
+
+  local function updateQuotaWatchdogStart()
+    local earliest = nil
+    for _, startedAt in pairs(quotaCycleHandles) do
+      if earliest == nil or startedAt < earliest then earliest = startedAt end
+    end
+    quotaRequestStartedAt = earliest
+  end
+
+  local function trackQuotaHandle(handle, startedAt)
+    if handle ~= nil then quotaCycleHandles[handle] = startedAt end
+    updateQuotaWatchdogStart()
+  end
+
+  local function releaseQuotaHandle(handle)
+    if handle ~= nil then quotaCycleHandles[handle] = nil end
+    updateQuotaWatchdogStart()
+  end
+
+  local function clearQuotaHandles()
+    quotaCycleHandles = {}
+    quotaRequestStartedAt = nil
   end
 
   local function releaseHttpItem(item)
@@ -702,6 +727,7 @@ function M.new(adapters)
     end
     usageActiveHandle = nil
     quotaActiveHandle = nil
+    clearQuotaHandles()
   end
 
   local function isBusy()
@@ -734,6 +760,8 @@ function M.new(adapters)
 
   local function markActivityStale(reason)
     activityEpoch = activityEpoch + 1
+    seenPrimed = false
+    lastSeenKey = ""
     state.active_requests = {}
     state.active_providers = {}
     lastArrivalAt = nil
@@ -1020,21 +1048,31 @@ function M.new(adapters)
   }
   local UNSUPPORTED_PROVIDER_PREFIX = "Usage API not implemented for "
 
-  local function isKnownUnsupportedQuotaMessage(message)
+  local function isKnownUnsupportedQuotaMessage(message, provider)
     if type(message) ~= "string" then return false end
     if KNOWN_UNSUPPORTED_QUOTA_MESSAGES[message] == true then return true end
     if message:sub(1, #UNSUPPORTED_PROVIDER_PREFIX) == UNSUPPORTED_PROVIDER_PREFIX then
-      local provider = message:sub(#UNSUPPORTED_PROVIDER_PREFIX + 1)
-      return provider ~= "" and provider:match("^[%w%-%._]+$") ~= nil
+      local missingProvider = message:sub(#UNSUPPORTED_PROVIDER_PREFIX + 1)
+      local missingNormalized = missingProvider:lower()
+      if missingNormalized == "minimax-code" or missingNormalized == "minimax-code-global" then
+        -- 9Router 0.6.5 reuses this text when the MiniMax desktop broker
+        -- lease is temporarily unavailable, so treat it as a retriable failure.
+        return false
+      end
+      local normalizedProvider = tostring(provider or ""):lower()
+      if normalizedProvider == "minimax-code" or normalizedProvider == "minimax-code-global" then
+        return false
+      end
+      return missingProvider ~= "" and missingProvider:match("^[%w%-%._]+$") ~= nil
     end
     return false
   end
 
-  local function isUnsupportedQuotaResponse(quotaData)
+  local function isUnsupportedQuotaResponse(quotaData, provider)
     return type(quotaData) == "table"
       and type(quotaData.quotas) ~= "table"
       and quotaData.error == nil
-      and isKnownUnsupportedQuotaMessage(quotaData.message)
+      and isKnownUnsupportedQuotaMessage(quotaData.message, provider)
   end
 
   local function fetchQuotas(gen)
@@ -1042,7 +1080,8 @@ function M.new(adapters)
     local qgen = quotaGeneration
     quotaCycleActive = true
     quotaFollowUpPending = false
-    quotaRequestStartedAt = nil
+    quotaActiveHandle = nil
+    clearQuotaHandles()
     if type(http) ~= "function" then
       quotaCycleActive = false
       scheduleQuotasFailure("Unable to start quota request", now())
@@ -1055,12 +1094,13 @@ function M.new(adapters)
       headers = headers("application/json"),
     }
     local finished = false
+    local providerHandle = nil
     local function complete(response)
       if finished then return end
       finished = true
-      if gen ~= generation or qgen ~= quotaGeneration then return end
-      quotaRequestStartedAt = nil
+      releaseQuotaHandle(providerHandle)
       quotaActiveHandle = nil
+      if gen ~= generation or qgen ~= quotaGeneration then return end
       local code = responseCode(response)
       if code == 401 or code == 403 then
         quotaCycleActive = false
@@ -1116,9 +1156,11 @@ function M.new(adapters)
       end
 
       local results = {}
-      local cursor = 0
+      local nextIndex = 0
+      local inFlight = 0
+      local aborted = false
+      local cycleDone = false
       local failedCount = 0
-      local abortRemaining = false
       local failureReason = nil
 
       local function baseEntry(item)
@@ -1156,7 +1198,8 @@ function M.new(adapters)
       end
 
       local function finishQuotasCycle()
-        if gen ~= generation or qgen ~= quotaGeneration then return end
+        if gen ~= generation or qgen ~= quotaGeneration or cycleDone then return end
+        cycleDone = true
         table.sort(results, function(left, right)
           if left.prov_order ~= right.prov_order then return left.prov_order < right.prov_order end
           return left.order < right.order
@@ -1165,7 +1208,7 @@ function M.new(adapters)
         state.quotas = results
         state.quotas_available = true
         quotaCycleActive = false
-        quotaRequestStartedAt = nil
+        clearQuotaHandles()
         if failedCount > 0 then
           local anyData = false
           for _, entry in ipairs(results) do
@@ -1184,36 +1227,43 @@ function M.new(adapters)
         changed()
       end
 
-      local function fetchNext()
-        if gen ~= generation or qgen ~= quotaGeneration then return end
-        if abortRemaining then
-          while cursor < #work do
-            cursor = cursor + 1
-            pushFailedEntry(work[cursor], failureReason)
+      local function abortRemaining(reason)
+        if aborted then return end
+        aborted = true
+        while nextIndex < #work do
+          nextIndex = nextIndex + 1
+          pushFailedEntry(work[nextIndex], reason)
+        end
+      end
+
+      local function maybeFinish()
+        if cycleDone then return end
+        if inFlight == 0 and (aborted or nextIndex >= #work) then
+          while nextIndex < #work do
+            nextIndex = nextIndex + 1
+            pushFailedEntry(work[nextIndex], failureReason)
           end
           finishQuotasCycle()
-          return
         end
-        cursor = cursor + 1
-        local item = work[cursor]
-        if item == nil then
-          finishQuotasCycle()
-          return
-        end
-        local connection = item.connection
-        local id = tostring(connection.id)
+      end
+
+      local launchMore
+
+      local function launchAccount(item)
+        local id = tostring(item.connection.id)
         local quotaRequest = {
           url = state.base_url .. "/api/usage/" .. urlEncodePathSegment(id),
           method = "GET",
           headers = headers("application/json"),
         }
         local delivered = false
+        local requestHandle = nil
         local function quotaComplete(quotaResponse)
           if delivered then return end
           delivered = true
-          if gen ~= generation or qgen ~= quotaGeneration then return end
-          quotaRequestStartedAt = nil
-          quotaActiveHandle = nil
+          releaseQuotaHandle(requestHandle)
+          if gen ~= generation or qgen ~= quotaGeneration or cycleDone then return end
+          inFlight = inFlight - 1
           local responseStatusValue = responseStatus(quotaResponse)
           local quotaData = responseStatusValue ~= nil and decodeBody(quotaResponse) or nil
           local succeeded = type(quotaData) == "table" and type(quotaData.quotas) == "table"
@@ -1226,10 +1276,9 @@ function M.new(adapters)
             entry.quotas = normalizeProviderQuotas(item.provider, quotaData.quotas)
             entry.updated_at = now()
             results[#results + 1] = entry
-          elseif responseStatusValue ~= nil and isUnsupportedQuotaResponse(quotaData) then
-            -- The connection completed normally but its provider has no usage
-            -- API; keep the account listed as unavailable without making the
-            -- whole quota snapshot stale or retrying as a failure.
+          elseif responseStatusValue ~= nil and isUnsupportedQuotaResponse(quotaData, item.provider) then
+            -- Known 9Router 0.6.5 unsupported responses stay local and
+            -- unavailable without staling or retrying the whole snapshot.
             results[#results + 1] = baseEntry(item)
           else
             local reason = responseStatusValue == nil and quotaRequestFailureReason(quotaResponse)
@@ -1237,30 +1286,44 @@ function M.new(adapters)
             pushFailedEntry(item, reason)
             local transportFailure = responseCode(quotaResponse) == nil
               or (type(quotaResponse) == "table" and quotaResponse.ok == false)
-            if transportFailure then abortRemaining = true end
+            if transportFailure then abortRemaining(reason) end
           end
-          fetchNext()
+          if not aborted then launchMore() end
+          maybeFinish()
         end
-        quotaRequestStartedAt = nil
-        quotaActiveHandle = submitHttp("quota", quotaRequest, quotaComplete,
+        inFlight = inFlight + 1
+        local handle = submitHttp("quota-account:" .. id, quotaRequest, quotaComplete,
           function()
-            return gen == generation and qgen == quotaGeneration
+            return gen == generation and qgen == quotaGeneration and not cycleDone
           end,
-          function(startedAt, handle)
-            quotaRequestStartedAt = startedAt
-            quotaActiveHandle = handle
+          function(startedAt, startedHandle)
+            requestHandle = startedHandle
+            trackQuotaHandle(startedHandle, startedAt)
           end)
+        if requestHandle == nil and handle ~= nil and type(quotaCycleHandles[handle]) == "number" then
+          requestHandle = handle
+        end
       end
-      fetchNext()
+
+      launchMore = function()
+        while not aborted and not cycleDone and inFlight < MAX_QUOTA_PARALLEL
+          and nextIndex < #work do
+          nextIndex = nextIndex + 1
+          launchAccount(work[nextIndex])
+        end
+        maybeFinish()
+      end
+
+      launchMore()
     end
-    quotaRequestStartedAt = nil
-    quotaActiveHandle = submitHttp("quota", request, complete,
+    providerHandle = submitHttp("quota-providers", request, complete,
       function()
         return gen == generation and qgen == quotaGeneration and not finished
       end,
       function(startedAt, handle)
-        quotaRequestStartedAt = startedAt
+        providerHandle = handle
         quotaActiveHandle = handle
+        trackQuotaHandle(handle, startedAt)
       end)
   end
 
@@ -1744,9 +1807,10 @@ function M.new(adapters)
       and current - quotaRequestStartedAt > REQUEST_TIMEOUT_SECONDS then
       quotaGeneration = quotaGeneration + 1
       quotaCycleActive = false
-      quotaRequestStartedAt = nil
-      if quotaActiveHandle ~= nil then quotaActiveHandle.abandon() end
+      local handles = quotaCycleHandles
+      clearQuotaHandles()
       quotaActiveHandle = nil
+      for handle in pairs(handles) do handle.abandon() end
       scheduleQuotasFailure("Timed out waiting for quota data", current)
       changed()
     end

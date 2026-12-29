@@ -1478,12 +1478,16 @@ end
 -- 12. A silent stalled stream with healthy nonzero-latency sequential REST and
 -- real quota fixtures recovers activity, usage and quotas within one minute.
 do
-  local providersBody = {
-    connections = {
-      { id = "c1", provider = "openai", name = "OpenAI", isActive = true },
-      { id = "c2", provider = "antigravity", name = "Antigravity", isActive = true },
-    },
-  }
+  local connections = {}
+  for index = 1, 12 do
+    connections[index] = {
+      id = "c" .. tostring(index),
+      provider = index % 2 == 1 and "openai" or "antigravity",
+      name = "Account " .. tostring(index),
+      isActive = true,
+    }
+  end
+  local providersBody = { connections = connections }
   local h = newHarness({ now = 2000, config = { refresh_seconds = 120 } })
   h.decoded["silent-stream"] = {
     activeRequests = { { model = "silent-model", provider = "openai", count = 1 } },
@@ -1493,13 +1497,9 @@ do
   }
   h.decoded["silent-stats"] = usagePayload(4)
   h.decoded["silent-providers"] = providersBody
-  h.decoded["silent-c1"] = {
+  h.decoded["silent-quota"] = {
     plan = "Pro",
     quotas = { codex = { displayName = "Codex", used = 10, total = 100 } },
-  }
-  h.decoded["silent-c2"] = {
-    plan = "Free",
-    quotas = { gemini_session = { displayName = "Gemini", used = 5, total = 100 } },
   }
   h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
   local initialStream = h.streamCalls[1]
@@ -1509,12 +1509,23 @@ do
   local initialProviders = providerRequests(h)[1].call
   initialProviders.done = true
   initialProviders.callback({ ok = true, status = 200, body = "silent-providers" })
-  local initialC1 = pendingQuota(h, "c1")
-  initialC1.done = true
-  initialC1.callback({ ok = true, status = 200, body = "silent-c1" })
-  local initialC2 = pendingQuota(h, "c2")
-  initialC2.done = true
-  initialC2.callback({ ok = true, status = 200, body = "silent-c2" })
+  local initialQuotaCount = 0
+  local initialGuard = 0
+  while initialQuotaCount < 12 do
+    initialGuard = initialGuard + 1
+    assertTrue(initialGuard < 20, "initial quota responses converge")
+    local progressed = false
+    for index = 1, 12 do
+      local initialQuota = pendingQuota(h, "c" .. tostring(index))
+      if initialQuota ~= nil then
+        initialQuota.done = true
+        initialQuota.callback({ ok = true, status = 200, body = "silent-quota" })
+        initialQuotaCount = initialQuotaCount + 1
+        progressed = true
+      end
+    end
+    assertTrue(progressed, "initial quota request available for remaining accounts")
+  end
   local baseline = h.data:snapshot()
   assertEqual(baseline.activity_freshness, "fresh", "baseline activity fresh")
   assertEqual(baseline.usage_freshness, "fresh", "baseline usage fresh")
@@ -1537,8 +1548,7 @@ do
     local url = request.url
     if url:find("/api/usage/stats?period=", 1, true) ~= nil then return "silent-stats" end
     if url:find("/api/providers", 1, true) ~= nil then return "silent-providers" end
-    if url:find("/api/usage/c1", 1, true) ~= nil then return "silent-c1" end
-    if url:find("/api/usage/c2", 1, true) ~= nil then return "silent-c2" end
+    if url:find("/api/usage/c", 1, true) ~= nil then return "silent-quota" end
     return nil
   end
   local function respondDue(at)
@@ -1573,11 +1583,22 @@ do
   end
 
   local freshAt = nil
+  local maxOutstandingHttp = 0
   for at = 2001, 2061 do
     h.setNow(at)
     h.data:update()
     schedulePending(at)
+    local outstanding = 0
+    for _, call in ipairs(h.httpCalls) do
+      if not call.done then outstanding = outstanding + 1 end
+    end
+    if outstanding > maxOutstandingHttp then maxOutstandingHttp = outstanding end
     respondDue(at)
+    outstanding = 0
+    for _, call in ipairs(h.httpCalls) do
+      if not call.done then outstanding = outstanding + 1 end
+    end
+    if outstanding > maxOutstandingHttp then maxOutstandingHttp = outstanding end
     local state = h.data:snapshot()
     if state.activity_freshness == "fresh"
       and state.usage_freshness == "fresh"
@@ -1592,15 +1613,24 @@ do
   end
   assertTrue(freshAt ~= nil, "silent stream and healthy REST recover all three fresh")
   assertTrue(freshAt - 2000 <= 60,
-    "silent stream plus sequential nonzero-latency REST meets one-minute target, got "
+    "silent stream plus 12-account nonzero-latency REST meets one-minute target, got "
       .. tostring(freshAt and freshAt - 2000))
   assertTrue(freshAt >= 2040, "recovery includes nonzero sequential request latency")
+  assertTrue(maxOutstandingHttp <= 6,
+    "parallel quota work stays within physical HTTP cap, got " .. tostring(maxOutstandingHttp))
+  assertTrue(maxOutstandingHttp >= 4,
+    "parallel quota work overlaps more than one account request, got " .. tostring(maxOutstandingHttp))
   local recovered = h.data:snapshot()
   assertEqual(#h.streamCalls, 2, "silent stream was replaced once")
   assertEqual(recovered.reconnecting, false, "reconciliation clears reconnecting")
   assertEqual(recovered.usage_freshness, "fresh", "usage fresh after nonzero-latency cycle")
   assertEqual(recovered.quotas_freshness, "fresh", "quotas fresh after nonzero-latency cycle")
   assertEqual(recovered.activity_freshness, "fresh", "activity fresh after replacement snapshot")
+  assertEqual(#recovered.quotas, 12, "all 12 quota accounts retained")
+  for index, entry in ipairs(recovered.quotas) do
+    assertEqual(entry.available, true, "account " .. tostring(index) .. " quota available")
+    assertEqual(entry.freshness, "fresh", "account " .. tostring(index) .. " quota fresh")
+  end
   assertTrue(recovered.usage_updated_at ~= nil and recovered.usage_updated_at > 2000,
     "usage success time advanced with nonzero latency")
   assertTrue(recovered.quota_fetched_at ~= nil and recovered.quota_fetched_at > 2000,

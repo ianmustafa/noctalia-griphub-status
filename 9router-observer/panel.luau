@@ -156,10 +156,14 @@ local function renderFreshnessBanner()
     })
   end
   if usageState == "stale" then
+    local usageUpdatedAt = status.usage_updated_at
+    if usageUpdatedAt == nil and type(status.period_updated_at) == "table" then
+      usageUpdatedAt = status.period_updated_at[selected_overview_period]
+    end
     children[#children + 1] = ui.label({
       text = withLastUpdated(
         tr("panel.usage_stale", { reason = staleReason(status.usage_reason) }),
-        status.usage_updated_at or status.last_fetch_at
+        usageUpdatedAt
       ),
       fontSize = 11,
       color = "on_surface",

@@ -761,12 +761,14 @@ assertTrue(recoveredText:find("Request in flight", 1, true) ~= nil, "fresh state
 -- A partial first usage refresh keeps valid period data visible and stale,
 -- not unavailable, with the failure reason detailed.
 resetOutputs()
+local activityFetchTime = os.time() - 3600
+local usagePeriodTime = os.time() - 7200
 local partialFirstUsageState = {
   status = "connected", base_url = "https://vps.example:20128",
   auth_mode = "password", remember_password = false, show_model_label = true,
   busy = false, display_model = "openai/gpt-5",
   last_model = "openai/gpt-5", last_provider = "openai",
-  last_timestamp = recentIso, last_fetch_at = os.time(),
+  last_timestamp = recentIso, last_fetch_at = activityFetchTime,
   activity_available = true, activity_freshness = "fresh",
   active_requests = {}, recent_requests = {},
   period_totals = {
@@ -774,6 +776,7 @@ local partialFirstUsageState = {
   },
   models_usage = { today = {} },
   period_freshness = { today = "fresh" },
+  period_updated_at = { today = usagePeriodTime },
   usage_freshness = "stale",
   usage_reason = "Invalid usage response",
   usage_updated_at = nil,
@@ -792,5 +795,24 @@ assertTrue(partialFirstText:find("427", 1, true) ~= nil,
   "partial first usage keeps retained period value visible")
 assertTrue(partialFirstText:find("Usage data unavailable.", 1, true) == nil,
   "partial first usage with retained period is not shown as unavailable")
+local expectedUsageClock = os.date("%H:%M:%S", usagePeriodTime)
+local wrongActivityClock = os.date("%H:%M:%S", activityFetchTime)
+assertTrue(partialFirstText:find("last updated " .. expectedUsageClock, 1, true) ~= nil,
+  "usage stale banner uses selected period update time when aggregate time is unset")
+assertTrue(partialFirstText:find("last updated " .. wrongActivityClock, 1, true) == nil,
+  "usage stale banner does not fall back to activity last_fetch_at")
+
+resetOutputs()
+local partialNoTimestampState = {}
+for key, value in pairs(partialFirstUsageState) do partialNoTimestampState[key] = value end
+partialNoTimestampState.period_updated_at = {}
+partialNoTimestampState.last_fetch_at = activityFetchTime
+renderStatus(partialNoTimestampState)
+if findButton(rendered, "Activity") then click(findButton(rendered, "Activity")) end
+local partialNoTimestampText = allText(rendered)
+assertTrue(partialNoTimestampText:find("Usage is stale: Invalid usage response", 1, true) ~= nil,
+  "usage stale detail remains visible without usage timestamp")
+assertTrue(partialNoTimestampText:find("last updated " .. wrongActivityClock, 1, true) == nil,
+  "usage stale detail never borrows activity last_fetch_at")
 
 print("observer panel tests passed")
