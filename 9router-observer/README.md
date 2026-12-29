@@ -87,7 +87,12 @@ and execution errors, so Observer treats exit 1 as a genuine missing entry
 only when both stdout and stderr are empty (verified against libsecret
 0.21.8.2 and local command/D-Bus failure checks); exit 1 with any diagnostic
 output, a D-Bus/bus failure, or a timeout is a storage failure that retries
-without exposing stderr. An abnormal environment with no session bus at all
+without exposing stderr. Because Noctalia strips trailing CR/LF from captured
+stdout (and `secret-tool` appends its own newline), lookup runs through a
+static `sh -c` wrapper that hex-frames the raw secret bytes plus a fixed-width
+exit-status footer; the scope is passed as a positional argv value and the
+password never appears in argv or as plaintext subprocess output. Multiline
+and trailing CR/LF secrets are therefore preserved losslessly. An abnormal environment with no session bus at all
 can make libsecret 0.21.8.2 exit 1 without output, which is not distinguishable
 from absence from the command result alone. `secret-tool clear` is ambiguous too: exit 1 can mean an already-absent entry
 or a locked/unavailable Secret Service, and exit 0 only removes unlocked
@@ -105,16 +110,22 @@ rejection, or a pending erase guard supersedes the lookup retry; Observer does
 not bypass the guard to reload an old credential.
 
 Fresh setup keeps credentials scoped to the configured server URL. An explicit
-server-address change authorizes trying the current remembered password against
-the newly configured address; login redirects and discovered addresses are
-never followed or given credentials. Stored credentials remain separately
-scoped: success saves the password under the new server's own keyring entry
-when remembering is enabled, and the old server's entry is left untouched.
-Without a current remembered password, only the new server's own stored entry
-is loaded. Login uses `curl` with `--disable` as the first option so the user's
-default curl configuration cannot inject redirects or other options, does not
-pass `-L`, and passes the JSON password payload through an owner-only temporary
-file in the plugin data directory rather than argv. Temporary login files use
+server-address change forwards the current password to the newly configured
+address only when the previous credential was remembered and confirmed saved;
+a session-only credential or one whose save failed is not forwarded, and the
+new server must use its own stored entry or ask for setup. Login redirects and
+discovered addresses are never followed or given credentials. Stored
+credentials remain separately scoped: success saves the password under the new
+server's own keyring entry when remembering is enabled, and the old server's
+entry is left untouched. Without a current remembered password, only the new
+server's own stored entry is loaded. Login uses `curl` with `--disable` and
+`--globoff` as its first options so the user's default curl configuration
+cannot inject redirects/options and URL globbing cannot expand one login URL
+into multiple endpoints; both configured and direct login URLs are validated
+as a single HTTP(S) authority with optional port/subpath (bracketed IPv6
+supported), no username/password, query, fragment or second authority, and no
+`-L` redirect following. The JSON password payload is passed through an
+owner-only temporary file in the plugin data directory rather than argv. Temporary login files use
 uniquely generated per-runtime paths (an instance token plus a counter), never
 reusing a filename across runtime reloads or unconfirmed detached processes,
 and are tracked before writing so a failed or partial write is still cleaned.
@@ -156,8 +167,11 @@ cookie and (when remembering is enabled) saves the replacement under the same
 server scope, and leaves Monitor-derived settings untouched. A rejected update
 clears the stale stored credential and asks for correction instead of falling
 back to the old cookie or password.
-Transport failures are treated as connection problems: the session stays in
-`connection_error` rather than `authentication_required`, and periodic service
+An HTTP 403 login response is classified separately as a 9Router tunnel/SSO or
+password-policy denial rather than a wrong-password rejection; it preserves
+the stored/remembered credential and never erases or clears it, while showing
+the policy reason. Transport failures are treated as connection problems: the
+session stays in `connection_error` rather than `authentication_required`, and periodic service
 updates retry with short bounded backoff (2 seconds initially, doubling and
 capped at 20 seconds). Connected sessions are not retried. A 9Router `429` login
 response is treated as rate limiting rather than rejected credentials:
@@ -203,8 +217,11 @@ a prior credential's failed save is not conflated with a newer replacement, and
 a genuinely pending or failed save for the same credential is not duplicated.
 If the keyring write succeeds but erase/superseded marker removal cannot be
 confirmed, the credential is not reported as stored or remembered and the
-failed warning persists; renewal retries marker cleanup without rewriting the
-password and reports saved only after marker absence is confirmed.
+failed warning persists; renewal or a same-server reload preserves that pending
+cleanup state, retries marker cleanup without rewriting the password, and
+reports saved only after marker absence is confirmed. Durable erase/superseded
+markers are rechecked at actual lookup dispatch and are never removed by the
+policy-denial restoration path.
 
 An explicitly rejected password stops automatic submission and leaves the panel
 prompting for correction. Entering a replacement password starts a fresh login
@@ -288,9 +305,14 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   stale when prior data exists (unavailable otherwise) while a newer in-flight
   healthy account request continues and can still finish fresh; the partial
   snapshot retries with normal backoff and late expired callbacks are ignored.
-  Expired physical requests remain counted until the host callback releases
-  their slot, preserving the concurrency cap. A provider-list request timeout
-  still fails the cycle. At most 6 real data HTTP requests may
+  Queued-but-never-started quota accounts also carry a bounded queue wait
+  deadline; when all six physical slots stay blocked, their queued entries
+  expire without touching blocked slots and any completed partial results still
+  publish. A completion callback that arrives after its own 35 s deadline but
+  before the next update tick is rejected as timed out and its physical slot
+  is released by the callback path. Expired physical requests remain counted
+  until the host callback releases their slot, preserving the concurrency cap.
+  A provider-list request timeout still fails the cycle. At most 6 real data HTTP requests may
   be outstanding at once across sessions and generations. Superseded callbacks
   are ignored by generation invalidation, and their physical slots stay
   occupied until the host request callback arrives (or dispatch is rejected);
@@ -318,7 +340,10 @@ conditions rather than requiring a Noctalia restart or manual refresh:
 - **Supported 0.6.5 frames are reconciled.** Unnamed `data:` frames overlay only
   live `activeRequests`/`recentRequests` fields; stream all-period totals never
   overwrite period REST totals. `event: activity` provider arrays are parsed
-  separately, comments/blank separators are liveness only, and unknown named
+  separately; named activity events also clear stale active-request rows for
+  known providers no longer listed, while conservatively preserving
+  unknown/blank-provider rows because 0.6.5 `getActiveProviders()` omits falsy
+  providers. Comments/blank separators are liveness only, and unknown named
   events are ignored. Usage totals/models and provider quotas are refreshed
   independently by REST polling, so one failing kind does not hide or stale the
   others. REST stats snapshots also reconcile live activity even after the
@@ -338,7 +363,9 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   unseen row can also be a historical window shift between 0.6.5 full-stats
   and lightweight snapshot orderings; detection is conservative in that
   ambiguity and only treats strictly newer timestamps (or new rows in an
-  unsaturated feed) as unambiguous completions. A detected stream outage forces usage and quota refreshes even
+  unsaturated feed) as unambiguous completions. Once a saturated history has
+  been observed, the timestamp guard remains in force through short 19-row
+  windows so a 20-to-19-to-20 same-history sequence stays quiet. A detected stream outage forces usage and quota refreshes even
   with a long
   refresh interval, once per outage episode; if an outage coincides with an
   active usage or quota cycle, one follow-up per kind is queued and its due time
@@ -383,9 +410,14 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   Credits balance plus a nested `M Plan windows` row carrying an upstream error
   `message`; for MiniMax Code providers Observer detects that nested error row,
   preserves the previous rows as stale, and retries instead of committing the
-  error row. Unsupported connections stay listed as unavailable without
-  marking the quota snapshot stale, recording a failure reason or entering
-  reconnecting backoff; supported accounts in the same cycle stay fresh. The
+  error row. Top-level transient/error quota messages are classified before
+  accepting a quotas table, so 9Router OpenRouter HTTP 200 responses shaped as
+  `quotas: {}` plus a transient top-level `message` preserve stale rows and
+  retry rather than reporting fresh empty quotas; genuinely empty success
+  responses without an error message can still be fresh. Unsupported
+  connections stay listed as unavailable without marking the quota snapshot
+  stale, recording a failure reason or entering reconnecting backoff;
+  supported accounts in the same cycle stay fresh. The
   panel's stale-usage detail uses `usage_updated_at`, falling back only to the
   selected period's update time for the visible view (the Models tab uses its
   own selected period), never activity `last_fetch_at`.
@@ -587,8 +619,21 @@ and tooltip; the bar stays compact. No password, cookie or CLI token is
 included in rendered UI, published plugin state, logs, tests or diagnostics.
 Observer does not persist the login cookie; a remembered password is optional
 and lives only in the system secret store outside Monitor's keyring entries.
-Logging out clears the in-memory session and the remembered password for the
-configured server when present. Secret-store operations, including
+The password entered in the panel is not placed in `noctalia.state`: entries
+exchange only plain JSON state, so the panel instead writes it to a unique
+owner-only handoff file (`.login-handoff-*`) in Noctalia's mode-0700
+`pluginDataDir` (new files mode 0600) and sends only filename/issued/expiry
+metadata with a 15-second TTL. The service validates the filename/TTL, reads
+and deletes the file once (failing closed if deletion is not confirmed), and
+never accepts a legacy `password` field from shared state. Stale handoff files
+are swept after 60 seconds on service update/panel open and all pending
+handoff files are removed on service exit. Limits are stated rather than
+hidden: Noctalia exposes no encrypted/direct panel-to-service IPC beyond the
+plain per-plugin memory state channel and files, so same-user processes (or
+root) and plugin runtime memory can still observe secrets; if both panel and
+service stop before consumption/cleanup, an owner-only file can remain until a
+later cleanup or manual/OS removal. Logging out clears the in-memory session
+and the remembered password for the configured server when present. Secret-store operations, including
 remembered-password loads, are serialized per server scope, so an asynchronous
 logout or rejection erase completes before a later credential save or same-scope
 remembered-password lookup, and a pending save cannot land after logout. A
@@ -727,6 +772,7 @@ lua tests/observer_widget_test.lua
 lua tests/observer_panel_test.lua
 lua tests/auth_client_test.lua
 lua tests/secret_store_test.lua
+lua tests/login_handoff_test.lua
 lua tests/service_wiring_test.lua
 lua tests/service_auth_wiring_test.lua
 lua tests/service_lookup_retry_test.lua
@@ -740,8 +786,11 @@ usage and quota failures (including watchdog-finalized quota partials, FIFO
 queued work, transport abort of queued quota requests, fresh-dispatch usage
 activity capture, 20-entry recent-feed cutoff reordering, MiniMax nested
 M Plan error rows, per-request quota request expiry with newer in-flight success,
-saturated equal-timestamp recent-window ambiguity, and removed-account display
-timestamp isolation from never-fetched quota availability), paced retry
+queued quota-account wait bounds with all physical slots blocked, late
+quota-completion rejection, saturated equal-timestamp recent-window ambiguity
+including 20-to-19-to-20 short windows, OpenRouter transient 200 classification,
+named-activity stale-row clearing, and removed-account display timestamp
+isolation from never-fetched quota availability), paced retry
 backoff, failed remembered-password
 lookup recovery when secret storage becomes available after cold boot,
 `secret-tool` exit-1 service-error retries and clean missing-entry non-retry,
@@ -754,5 +803,8 @@ bounded real HTTP/auth concurrency, metadata-only secret absence confirmation,
 late rate-limit preservation/ordering, dispatch-time cooldown deferral,
 overlapping-success cooldown retention, token-scoped save attempts, marker
 cleanup retry without password rewrite, durable guard rechecks, and save-attempt
-tracking. External commands declared in `plugin.toml` are `curl`,
-`secret-tool`, `gdbus` and `xdg-open`; `secret-tool` is optional at runtime.
+tracking, 403 policy denial preservation, server-change forwarding gates,
+guard-cleanup reload continuation, lossless framed lookups, URL authority
+validation with `--globoff`, and one-shot password handoffs. External commands
+declared in `plugin.toml` are `curl`, `secret-tool`, `gdbus` and `xdg-open`;
+`secret-tool` is optional at runtime.

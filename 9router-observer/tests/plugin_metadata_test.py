@@ -14,7 +14,7 @@ readme = (ROOT / "README.md").read_text()
 assert manifest["id"] == "ianmustafa/9router-observer"
 assert manifest["name"] == "9Router Observer"
 assert manifest["plugin_api"] == 43
-assert manifest["version"] == "0.2.6"
+assert manifest["version"] == "0.2.7"
 assert manifest["author"] == "ianmustafa"
 assert manifest["license"] == "MIT"
 assert manifest["icon"] == "route"
@@ -32,6 +32,7 @@ for required_file in (
     "observer_format.luau",
     "auth_client.luau",
     "secret_store.luau",
+    "login_handoff.luau",
     "sha256.luau",
 ):
     assert (ROOT / required_file).is_file(), f"missing plugin file {required_file}"
@@ -204,6 +205,7 @@ runtime_sources = "\n".join(
         "observer_format.luau",
         "auth_client.luau",
         "secret_store.luau",
+        "login_handoff.luau",
         "sha256.luau",
     )
 )
@@ -227,6 +229,7 @@ for name in (
     "observer_format.luau",
     "auth_client.luau",
     "secret_store.luau",
+    "login_handoff.luau",
     "sha256.luau",
 ):
     parsed = subprocess.run(
