@@ -135,19 +135,26 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   liveness clock. An idle stream that only receives heartbeats stays connected
   and is never treated as failed just because no request activity occurred.
 - **Silent streams are replaced.** A stream that receives no line for 50 s
-  after its last line (allowing one missed 25 s heartbeat plus slack) or 35 s
-  before its first line is stopped and replaced with bounded reconnect backoff
-  (2 s, doubling to 20 s, reset by a received line). A stream that never
+  after its last line (allowing one missed 25 s heartbeat plus slack), or does
+  not receive its first line within 35 s, or does not deliver a valid
+  `activeRequests`-bearing activity snapshot within 35 s of stream start, is
+  stopped and replaced with bounded reconnect backoff (2 s, doubling to 20 s,
+  reset by a received line). The snapshot deadline is independent of line
+  liveness: heartbeats or named provider frames keep a stream alive but do not
+  extend it, so a heartbeat-only replacement cannot remain indefinitely masked.
+  Once a valid activity snapshot has arrived, the snapshot deadline no longer
+  applies and idle heartbeats keep that stream healthy. A stream that never
   delivers its first line resets a previously escalated backoff before the
   reconnect delay. Even when a capped 20 s reconnect wait was scheduled just
-  before connectivity returned, the 35 s start deadline plus one 1 s update
-  tick plus the initial 2 s retry stays within one minute (20 + 35 + 1 + 2 =
-  58 s). The 35 s deadline still leaves 10 s beyond the 25 s heartbeat interval
-  for a first line. A slow server or lifecycle can still delay the first line,
-  but the combined deadline no longer exceeds the one-minute target. This is
-  also the conservative fallback when a server or proxy provides no usable
-  heartbeat evidence. If stream support is unavailable, Observer reports
-  reconnecting and keeps using periodic REST polls.
+  before connectivity returned, the 35 s first-line/snapshot deadline plus one
+  1 s update tick plus the initial 2 s retry stays within one minute
+  (20 + 35 + 1 + 2 = 58 s). The 35 s deadline still leaves 10 s beyond the 25 s
+  heartbeat interval for a first line. A slow server or lifecycle can still
+  delay the first line or snapshot, but the combined deadline no longer exceeds
+  the one-minute target. This is also the conservative fallback when a server
+  or proxy provides no usable heartbeat evidence. If stream support is
+  unavailable, Observer reports reconnecting and keeps using periodic REST
+  polls.
 - **Requests have watchdogs and real concurrency bounds.** Usage and quota HTTP
   requests are abandoned logically after 35 s without a callback and retried
   with the same 2–20 s paced backoff. Per-cycle work is sequential (five usage
@@ -182,12 +189,15 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   `activity_freshness`, `usage_freshness` and `quotas_freshness` (`fresh`,
   `stale`, or `unavailable`), per-kind reasons and last-success times
   (`activity_updated_at`, `usage_updated_at`, `quota_fetched_at` /
-  `quotas_updated_at`), per-period `period_freshness`/`period_updated_at`, and a
-  `reconnecting` flag. Failed refreshes preserve last-known values marked stale;
-  never-fetched values stay unavailable rather than becoming zero. Stale
-  active requests are cleared so the bar never appears busy on stale activity.
-  The panel and tooltips show stale/reconnecting details and reasons; stale
-  quota accounts keep their last-known values marked stale.
+  `quotas_updated_at`), per-period `period_freshness`/`period_updated_at`, a
+  global `reconnecting` flag and an `activity_reconnecting` stream flag.
+  Failed refreshes preserve last-known values marked stale; never-fetched
+  values stay unavailable rather than becoming zero. Stream failure or
+  reconnection masks live activity and stale active requests are cleared so the
+  bar never appears busy on stale activity. Usage/quota retries alone keep a
+  healthy stream's live activity visible while still reporting stale usage and
+  quota data. The panel and tooltips show stale/reconnecting details and
+  reasons; stale quota accounts keep their last-known values marked stale.
 - **Unsupported quota accounts stay local to the account.** 9Router 0.6.5
   answers `/api/usage/<connectionId>` with HTTP 200
   `{ message: "Usage not available for this connection" }` for active
@@ -212,15 +222,17 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   from the last line, or at most 53 s including the 1 s update tick. Reconnect
   waits cap at 20 s after repeated failures, and 25 s heartbeats keep idle
   streams alive.
-- The stream-start deadline is 35 s, still above the 25 s heartbeat interval
-  with 10 s slack. It works with a capped 20 s reconnect wait, the 1 s update
-  tick and the initial 2 s retry to keep the worst-case combined budget at
-  20 + 35 + 1 + 2 = 58 s, inside the one-minute target. A slow server,
-  buffering reverse proxy or rate limiting can still prevent any line from
-  arriving on every attempt; configure `proxy_buffering off` and treat that as
-  an external limitation rather than weakening the deadlines or claiming a
-  guarantee for abnormal external conditions. Live VPS/Tailscale validation is
-  tracked separately and has not been performed in this offline environment.
+- The stream-start and initial-valid-snapshot deadlines are both 35 s, still
+  above the 25 s heartbeat interval with 10 s slack. Either deadline works with
+  a capped 20 s reconnect wait, the 1 s update tick and the initial 2 s retry
+  (heartbeats reset reconnect backoff without extending the snapshot deadline)
+  to keep the worst-case combined budget at 20 + 35 + 1 + 2 = 58 s, inside the
+  one-minute target. A slow server, buffering reverse proxy or rate limiting
+  can still prevent any line or snapshot from arriving on every attempt;
+  configure `proxy_buffering off` and treat that as an external limitation
+  rather than weakening the deadlines or claiming a guarantee for abnormal
+  external conditions. Live VPS/Tailscale validation is tracked separately and
+  has not been performed in this offline environment.
 - Automated controlled-clock checks assert fresh status within 60 s of
   reachability for delayed boot connectivity, sustained outage retry, silent
   stream replacement, a silent initial stream start and a silent stream after
@@ -266,12 +278,15 @@ UI or published state and no secrets are written to disk for this mode.
 ## Bar and panel
 
 - **Bar pill**: shows live activity with an accent while a request is in flight
-  and the last/active model (shortened after the provider prefix) while data is
-  fresh. During an interruption the bar replaces the model text with a compact
-  **Reconnecting…** or **Stale** indicator; the last model remains in the
-  tooltip and panel. Right-click opens the 9Router dashboard, middle-click
-  requests a refresh, and left-click toggles the panel. Turning off **Show model
-  name in bar** keeps the glyph-only pill with the full tooltip.
+  and the last/active model (shortened after the provider prefix) while stream
+  activity is fresh. A usage or quota retry alone does not hide a live stream's
+  active model. During a stream reconnect, stale activity or an unavailable
+  activity state the bar replaces the model text with a compact
+  **Reconnecting…**, **Stale** or **Unavailable** indicator; an idle pill also
+  shows the compact global outage label. The last model remains in the tooltip
+  and panel. Right-click opens the 9Router dashboard, middle-click requests a
+  refresh, and left-click toggles the panel. Turning off **Show model name in
+  bar** keeps the glyph-only pill with the full tooltip.
 - **Panel tabs**: **Activity** has the live hero status, Overview totals with a
   `today`, `24h`, `7d`, `30d`, `60d` period selector, active in-flight requests,
   recent requests and Open dashboard / Refresh / Log out controls. **Models**
@@ -294,10 +309,28 @@ UI or published state and no secrets are written to disk for this mode.
   active/recent requests and the last model, while period usage and quotas come
   from periodic REST snapshots. Heartbeats (`: ping`) keep the stream alive
   without being mistaken for activity, and named `event: activity` frames are
-  parsed separately rather than overwriting stats. During a stream or request
-  outage, the bar shows its compact reconnecting or stale indicator, previously
-  fetched values in the tooltip and panel remain visible but are labelled
-  stale, and the panel shows reconnecting details and failure reasons.
+  parsed separately rather than overwriting stats. Stream lines including
+  heartbeats and named activity provider frames maintain liveness and reset
+  retry backoff, but after a stream failure activity masking clears only when
+  the replacement stream delivers a valid unnamed snapshot containing an
+  `activeRequests` list. Validation uses Luau length/`next` semantics for the
+  JSON decoder's plain tables and is bounded to the retained prefix
+  (`MAX_ACTIVE`/`MAX_RECENT`), so normal 9Router snapshots larger than the UI
+  caps are accepted and truncated without scanning oversized tails. Non-empty
+  object-shaped values are rejected. Empty `[]` and `{}` both decode to the
+  same empty plain Lua table, so an empty `activeRequests` is accepted as an
+  empty list. A partial `recentRequests`-only snapshot cannot confirm live
+  activity; it clears stale active requests and busy holds, publishes those
+  changes, and keeps masking. An unconfirmed partial or malformed snapshot
+  received after a previously healthy stream marks activity stale and restarts
+  the bounded valid-snapshot deadline until a confirmed `activeRequests`
+  snapshot arrives. REST fallback alone cannot unmask a recovering stream.
+  While masked, the bar tooltip and panel hero use the genuine `last_model`
+  field rather than a masked REST-fallback active model exposed as
+  `display_model`. During a stream outage the bar shows its compact reconnecting
+  or stale indicator and active requests are masked. Usage/quota retries with a
+  healthy stream keep current activity visible while stale data is labelled,
+  and the panel shows the global reconnecting details and failure reasons.
 
 ## States and privacy
 

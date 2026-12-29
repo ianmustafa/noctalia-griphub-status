@@ -793,6 +793,69 @@ do
   assertEqual(silent.stopped, true, "silent stream after capped retry stopped before replacement")
 end
 
+-- 4f. A heartbeat-only replacement after the capped retry wait still hits the
+-- bounded initial snapshot deadline, then retries with initial backoff inside
+-- the one-minute target even though line liveness never stalled.
+do
+  local h = newHarness({ now = 10500, config = { refresh_seconds = 120 } })
+  h.controller:start()
+  h.processOnline()
+  assertTrue(h.isFresh(), "baseline fresh before snapshot deadline scenario")
+
+  local failureAt = 10530
+  for _, at in ipairs({ 10500, 10502, 10506, 10514, failureAt }) do
+    h.setNow(at)
+    h.controller:update()
+    local stream = h.latestStream()
+    assertTrue(stream ~= nil, "stream active before failure at " .. tostring(at))
+    stream.close({ ok = false, status = 0 })
+  end
+  assertEqual(#h.streamCalls, 5, "escalated failures reached capped retry chain")
+
+  local retryDueAt = failureAt + 20
+  local reachableAt = failureAt
+  local heartbeatStream = nil
+  local startedAt = nil
+  local replacementAt = nil
+  local freshAt = nil
+  for at = reachableAt + 1, reachableAt + 60 do
+    h.setNow(at)
+    h.controller:update()
+    local stream = h.latestStream()
+    if heartbeatStream == nil then
+      if at == retryDueAt then
+        assertTrue(stream ~= nil, "capped retry starts heartbeat-only stream")
+        heartbeatStream = stream
+        startedAt = at
+      elseif at < retryDueAt then
+        assertNil(stream, "capped retry stays paced before " .. tostring(retryDueAt))
+      end
+    elseif stream == heartbeatStream then
+      if (at - startedAt) % 25 == 0 and at > startedAt then
+        stream.onLine(": ping")
+        stream.onLine("")
+      end
+    elseif stream ~= nil then
+      replacementAt = replacementAt or at
+      h.sendSnapshot(stream)
+    end
+    local state = h.controller:getState()
+    if state.activity_freshness == "fresh"
+      and (state.activity_updated_at or 0) >= reachableAt then
+      freshAt = at
+      break
+    end
+  end
+  assertEqual(startedAt, retryDueAt, "heartbeat-only stream starts at capped retry deadline")
+  assertTrue(replacementAt ~= nil and replacementAt - startedAt >= 37,
+    "heartbeat-only stream waits snapshot deadline plus initial retry")
+  assertTrue(freshAt ~= nil, "heartbeat-only replacement recovers within one minute")
+  assertTrue(freshAt - reachableAt <= 60,
+    "capped backoff plus snapshot deadline plus tick plus retry stays within one minute, recovered at "
+      .. tostring(freshAt))
+  assertEqual(heartbeatStream.stopped, true, "heartbeat-only stream stopped at snapshot deadline")
+end
+
 -- 5. Repeated manual refreshes bound real authentication operations, not just
 -- ignored callbacks; late completions release slots for the pending restart.
 do

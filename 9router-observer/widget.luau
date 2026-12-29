@@ -17,6 +17,7 @@ local currentStatus = {
   auth_mode = "password",
   storage_warning = nil,
   show_model_label = true,
+  activity_reconnecting = false,
 }
 
 local function tr(key, params)
@@ -78,13 +79,18 @@ local function apply(status)
   local usageFreshness = currentStatus.usage_freshness
   local quotasFreshness = currentStatus.quotas_freshness
   local reconnecting = currentStatus.reconnecting == true
+  local activityReconnecting = currentStatus.activity_reconnecting == true
+    or activityFreshness == "reconnecting"
+  local notLive = activityReconnecting
+    or activityFreshness == "stale"
+    or activityFreshness == "unavailable"
 
   if overall == "connected" then
-    busy = currentStatus.busy == true
-      and activityFreshness ~= "stale"
-      and activityFreshness ~= "unavailable"
-    if type(currentStatus.display_model) == "string" and currentStatus.display_model ~= "" then
-      rawModel = currentStatus.display_model
+    busy = currentStatus.busy == true and not notLive
+    local preferredModel = currentStatus.display_model
+    if notLive then preferredModel = currentStatus.last_model end
+    if type(preferredModel) == "string" and preferredModel ~= "" then
+      rawModel = preferredModel
     elseif type(currentStatus.last_model) == "string" and currentStatus.last_model ~= "" then
       rawModel = currentStatus.last_model
     end
@@ -92,21 +98,21 @@ local function apply(status)
     if busy then
       glyph, glyphColor, textColor = "bolt", "primary", "primary"
       text = shortModel ~= "" and shortModel or tr("status.working")
-    elseif reconnecting then
+    elseif reconnecting or activityReconnecting then
       glyph, glyphColor, textColor = "cloud-off", "on_surface_variant", "on_surface_variant"
       text = tr("status.reconnecting")
     elseif activityFreshness == "stale" then
       glyph, glyphColor, textColor = "cloud-off", "on_surface_variant", "on_surface_variant"
       text = tr("status.stale")
+    elseif activityFreshness == "unavailable" then
+      glyph, glyphColor, textColor = "cloud-off", "on_surface_variant", "on_surface_variant"
+      text = tr("status.unavailable")
     else
       glyph, glyphColor, textColor = "route", "primary", "on_surface"
       if shortModel ~= "" then
         text = "last: " .. shortModel
-      elseif activityFreshness == "fresh" then
-        text = tr("status.no_requests")
       else
-        text = tr("status.unavailable")
-        textColor = "on_surface_variant"
+        text = tr("status.no_requests")
       end
     end
   end
@@ -136,7 +142,9 @@ local function apply(status)
   end
 
   if overall == "connected" then
-    if reconnecting then addRow(tr("tooltip.status"), tr("panel.reconnecting")) end
+    if reconnecting or activityReconnecting then
+      addRow(tr("tooltip.status"), tr("panel.reconnecting"))
+    end
     if busy then addRow(tr("tooltip.activity"), tr("status.request_in_flight")) end
     if rawModel ~= "" then addRow(tr("tooltip.last_model"), rawModel) end
     if currentStatus.last_provider and currentStatus.last_provider ~= "" then

@@ -254,7 +254,7 @@ assertEqual(stale.glyph, "cloud-off", "stale/reconnecting activity glyph is not 
 assertEqual(stale.color, "on_surface_variant", "stale bar text is muted")
 assertEqual(stale.text, "Reconnecting…", "reconnecting bar shows compact indicator instead of last model")
 local staleTip = tooltipText()
-assertTrue(contains(staleTip, "Last model: claude-sonnet"), "tooltip keeps last model during outage")
+assertTrue(contains(staleTip, "Last model: antigravity/claude-sonnet"), "tooltip keeps genuine last model during outage")
 assertTrue(contains(staleTip, "Reconnecting…"), "tooltip shows reconnecting status")
 assertTrue(contains(staleTip, "Stale: Activity stream stalled"), "tooltip shows activity stale reason")
 assertTrue(contains(staleTip, "12 reqs · $0.500 (stale)"), "stale usage marked stale")
@@ -264,18 +264,104 @@ assertTrue(not contains(staleTip, "Request in flight"), "stale tooltip does not 
 local reconnectingFresh = apply({
   status = "connected",
   base_url = "https://vps.example:20128",
-  busy = false,
-  last_model = "antigravity/claude-sonnet",
+  busy = true,
+  display_model = "openai/gpt-5",
+  last_model = "openai/gpt-5",
+  last_provider = "openai",
+  active_requests = { { model = "openai/gpt-5", provider = "openai", count = 1 } },
+  recent_requests = {},
   activity_available = true,
   activity_freshness = "fresh",
+  activity_reconnecting = true,
   show_model_label = true,
   period_totals = {},
   quotas_available = false,
   reconnecting = true,
 })
 assertEqual(reconnectingFresh.glyph, "cloud-off", "reconnecting remote keeps offline glyph")
+assertEqual(reconnectingFresh.glyphColor, "on_surface_variant", "reconnecting glyph is muted")
 assertEqual(reconnectingFresh.color, "on_surface_variant", "reconnecting remote text is muted")
 assertEqual(reconnectingFresh.text, "Reconnecting…", "reconnecting remote shows compact indicator even before activity goes stale")
+local reconnectingFreshTip = tooltipText()
+assertTrue(contains(reconnectingFreshTip, "Status: Reconnecting…"), "reconnecting tooltip reports status")
+assertTrue(contains(reconnectingFreshTip, "Last model: openai/gpt-5"), "reconnecting tooltip keeps last model")
+assertTrue(not contains(reconnectingFreshTip, "Request in flight"),
+  "reconnecting tooltip does not present busy activity as live")
+
+-- Masked REST fallback active display_model must not replace genuine last_model.
+local maskedFallback = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = true,
+  display_model = "fallback-active-model",
+  last_model = "vendor/genuine-last-model",
+  last_provider = "vendor",
+  active_requests = { { model = "fallback-active-model", provider = "vendor", count = 1 } },
+  recent_requests = {},
+  activity_available = true,
+  activity_freshness = "fresh",
+  activity_reconnecting = true,
+  reconnecting = true,
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+})
+assertEqual(maskedFallback.text, "Reconnecting…", "masked fallback keeps compact outage label")
+local maskedFallbackTip = tooltipText()
+assertTrue(contains(maskedFallbackTip, "Last model: vendor/genuine-last-model"),
+  "masked tooltip uses genuine last model")
+assertTrue(not contains(maskedFallbackTip, "fallback-active-model"),
+  "masked tooltip does not leak fallback display model")
+
+-- 8b. Quota/usage retries on a healthy stream keep live activity visible.
+local quotaOnlyRetry = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = true,
+  display_model = "openai/gpt-5",
+  last_model = "openai/gpt-5",
+  last_provider = "openai",
+  active_requests = { { model = "openai/gpt-5", provider = "openai", count = 1 } },
+  recent_requests = {},
+  activity_available = true,
+  activity_freshness = "fresh",
+  activity_reconnecting = false,
+  usage_freshness = "stale",
+  usage_reason = "Unable to reach 9Router",
+  quotas_available = true,
+  quotas_freshness = "stale",
+  quotas_reason = "Unable to reach 9Router",
+  quotas = { { id = "a" } },
+  reconnecting = true,
+  show_model_label = true,
+  period_totals = {},
+})
+assertEqual(quotaOnlyRetry.glyph, "bolt", "healthy stream active keeps live glyph")
+assertEqual(quotaOnlyRetry.glyphColor, "primary", "healthy stream active keeps accent")
+assertEqual(quotaOnlyRetry.text, "gpt-5", "healthy stream active shows active model")
+assertEqual(quotaOnlyRetry.color, "primary", "healthy stream active keeps primary color")
+local quotaOnlyTip = tooltipText()
+assertTrue(contains(quotaOnlyTip, "Request in flight"), "healthy stream keeps live activity tooltip")
+assertTrue(contains(quotaOnlyTip, "Status: Reconnecting…"), "global retry status remains in tooltip")
+assertTrue(contains(quotaOnlyTip, "1 active (stale)"), "stale quota detail remains in tooltip")
+
+-- 8c. Idle healthy stream still uses the compact global outage label on retry.
+local quotaOnlyIdle = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = false,
+  last_model = "openai/gpt-5",
+  activity_available = true,
+  activity_freshness = "fresh",
+  activity_reconnecting = false,
+  reconnecting = true,
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+})
+assertEqual(quotaOnlyIdle.glyph, "cloud-off", "global retry keeps compact offline glyph")
+assertEqual(quotaOnlyIdle.text, "Reconnecting…", "global retry keeps compact outage label when idle")
+assertEqual(quotaOnlyIdle.color, "on_surface_variant", "global retry label stays muted")
 
 local staleNoReconnect = apply({
   status = "connected",

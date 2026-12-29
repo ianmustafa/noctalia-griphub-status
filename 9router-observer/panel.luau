@@ -31,6 +31,7 @@ local status = {
   activity_available = false,
   activity_freshness = "unavailable",
   activity_reason = nil,
+  activity_reconnecting = false,
   period_totals = {},
   models_usage = {},
   period_freshness = {},
@@ -367,22 +368,29 @@ end
 local function renderActivityView()
   local items = {}
   local activityState = freshnessOf(status.activity_available, status.activity_freshness)
-  local busy = status.busy == true and activityState ~= "stale" and activityState ~= "unavailable"
-  local activeList = (activityState == "fresh" and type(status.active_requests) == "table")
+  local activityReconnecting = status.activity_reconnecting == true
+    or activityState == "reconnecting"
+  local liveActivity = activityState == "fresh" and not activityReconnecting
+  local busy = status.busy == true and liveActivity
+  local activeList = (liveActivity and type(status.active_requests) == "table")
     and status.active_requests or {}
   local recentList = type(status.recent_requests) == "table" and status.recent_requests or {}
   local activityAvailable = status.activity_available == true
 
   local displayModel = ""
-  if type(status.display_model) == "string" and status.display_model ~= "" then
-    displayModel = status.display_model
+  local liveModel = liveActivity and status.display_model or nil
+  if type(liveModel) == "string" and liveModel ~= "" then
+    displayModel = liveModel
   elseif type(status.last_model) == "string" and status.last_model ~= "" then
     displayModel = status.last_model
   end
 
   local metaText = busy and tr("status.request_in_flight") or tr("status.idle")
   local metaColor = busy and "primary" or "secondary"
-  if activityState == "stale" then
+  if activityReconnecting then
+    metaText = tr("panel.reconnecting")
+    metaColor = "on_surface_variant"
+  elseif activityState == "stale" then
     metaText = tr("panel.stale")
     metaColor = "on_surface_variant"
   elseif activityState == "unavailable" then
@@ -402,7 +410,11 @@ local function renderActivityView()
 
   local heroChildren = {
     ui.row({ align = "center", gap = 6 }, {
-      ui.glyph({ name = busy and "bolt" or "activity", size = 13, color = metaColor }),
+      ui.glyph({
+        name = activityReconnecting and "cloud-off" or (busy and "bolt" or "activity"),
+        size = 13,
+        color = metaColor,
+      }),
       ui.label({ text = metaText, fontSize = 11, fontWeight = "heavy", color = metaColor }),
     }),
     ui.label({ text = heroDetail, fontSize = 15, fontWeight = "bold", color = "on_surface" }),

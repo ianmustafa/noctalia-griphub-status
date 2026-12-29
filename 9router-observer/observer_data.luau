@@ -10,9 +10,11 @@ local DEFAULT_BUSY_HOLD_SECONDS = 12
 local MIN_POLL_SECONDS = 6
 local HEARTBEAT_SECONDS = 25
 local STREAM_LINE_TIMEOUT_SECONDS = 50
--- Capped 20 s reconnect wait + this deadline + one 1 s tick + initial 2 s
--- retry stays under the one-minute target (20 + 35 + 1 + 2 = 58 s).
+-- Capped 20 s reconnect wait + the 35 s first-line or first-snapshot deadline
+-- + one 1 s tick + initial 2 s retry stays under the one-minute target
+-- (20 + 35 + 1 + 2 = 58 s).
 local STREAM_START_TIMEOUT_SECONDS = 35
+local STREAM_SNAPSHOT_TIMEOUT_SECONDS = 35
 local REQUEST_TIMEOUT_SECONDS = 35
 local RETRY_INITIAL_SECONDS = 2
 local RETRY_MAX_SECONDS = 20
@@ -207,6 +209,7 @@ local function freshState()
     activity_freshness = "unavailable",
     activity_updated_at = nil,
     activity_reason = nil,
+    activity_reconnecting = false,
     period_totals = {},
     models_usage = {},
     period_freshness = {},
@@ -264,6 +267,25 @@ local function normRecent(items)
     end
   end
   return out
+end
+
+-- Noctalia's json.decode builds JSON arrays and objects as plain Lua tables.
+-- Luau's length operator gives the array size for decoded arrays, while JSON
+-- objects with string keys have length 0 and a non-nil next() entry. Empty []
+-- and {} both decode to the same empty plain table with no marker, so an empty
+-- table is accepted as an empty list. Only the retained prefix up to the UI cap
+-- is validated, keeping validation bounded without scanning oversized tails.
+local function isSnapshotList(value, limit)
+  if type(value) ~= "table" then return false end
+  local length = #value
+  if length == 0 then
+    return next(value) == nil
+  end
+  local checked = math.min(length, limit)
+  for index = 1, checked do
+    if type(value[index]) ~= "table" then return false end
+  end
+  return true
 end
 
 local function normModels(byModel)
@@ -488,6 +510,8 @@ function M.new(adapters)
   local seenPrimed = false
   local lastSeenKey = ""
   local streamHasSnapshot = false
+  local streamAwaitingSnapshot = false
+  local streamSnapshotSince = nil
   local streamEventName = nil
   local streamDataLines = {}
 
@@ -700,6 +724,7 @@ function M.new(adapters)
   end
 
   local function refreshReconnecting()
+    state.activity_reconnecting = streamReconnecting
     state.reconnecting = streamReconnecting or usageRetrying or quotasRetrying
   end
 
@@ -801,6 +826,8 @@ function M.new(adapters)
     streamActive = false
     streamStartedAt = nil
     streamLastLineAt = nil
+    streamAwaitingSnapshot = false
+    streamSnapshotSince = nil
   end
 
   function self:snapshot()
@@ -819,6 +846,7 @@ function M.new(adapters)
       activity_freshness = state.activity_freshness,
       activity_updated_at = state.activity_updated_at,
       activity_reason = state.activity_reason,
+      activity_reconnecting = state.activity_reconnecting == true,
       period_totals = copyPeriodTotals(state.period_totals),
       models_usage = copyModelsUsage(state.models_usage),
       period_freshness = copyScalarMap(state.period_freshness),
@@ -906,22 +934,33 @@ function M.new(adapters)
   end
 
   local function applyActivitySnapshot(data, fromStream)
-    if type(data) ~= "table" then return false end
-    local applied = false
-    if type(data.activeRequests) == "table" then
+    if type(data) ~= "table" then return false, false end
+    local activeField = data.activeRequests ~= nil
+    local recentField = data.recentRequests ~= nil
+    if not activeField and not recentField then return false, false end
+    local validActive = isSnapshotList(data.activeRequests, MAX_ACTIVE)
+    local validRecent = isSnapshotList(data.recentRequests, MAX_RECENT)
+    local mutated = false
+    if validActive then
       state.active_requests = normActive(data.activeRequests)
-      applied = true
+      mutated = true
+    elseif (activeField or validRecent) and #state.active_requests > 0 then
+      -- A partial snapshot without activeRequests, or a malformed
+      -- activeRequests shape, cannot confirm live activity; clear stale active
+      -- requests instead of retaining them.
+      state.active_requests = {}
+      mutated = true
     end
-    if type(data.recentRequests) == "table" then
+    if validRecent then
       state.recent_requests = normRecent(data.recentRequests)
-      applied = true
+      mutated = true
       local top = state.recent_requests[1]
       if top ~= nil then
         if top.model ~= "" then state.last_model = top.model end
         if top.provider ~= "" then state.last_provider = top.provider end
         if top.timestamp ~= "" then state.last_timestamp = top.timestamp end
         local topKey = tostring(top.timestamp or "") .. "|" .. tostring(top.model or "")
-        if fromStream then
+        if fromStream and validActive then
           if topKey ~= "" and topKey ~= lastSeenKey then
             lastSeenKey = topKey
             if seenPrimed then lastArrivalAt = now() end
@@ -931,14 +970,20 @@ function M.new(adapters)
             lastArrivalAt = nil
           end
         end
-      elseif fromStream and not seenPrimed then
+      elseif fromStream and validActive and not seenPrimed then
         seenPrimed = true
       end
     end
-    if applied then
-      markActivityFresh()
+    if fromStream and not validActive and lastArrivalAt ~= nil then
+      -- Unconfirmed partial/malformed frames must not leave a busy hold active.
+      lastArrivalAt = nil
+      mutated = true
     end
-    return applied
+    if validActive then
+      markActivityFresh()
+      return true, true
+    end
+    return mutated, false
   end
 
   local function quotaRequestFailureReason(response)
@@ -1306,6 +1351,8 @@ function M.new(adapters)
     streamActive = true
     streamStartedAt = now()
     streamLastLineAt = nil
+    streamAwaitingSnapshot = true
+    streamSnapshotSince = streamStartedAt
     streamEventName = nil
     streamDataLines = {}
     local ended = false
@@ -1338,10 +1385,27 @@ function M.new(adapters)
         return
       end
       if eventName == nil or eventName == "" or eventName == "message" then
-        if type(decoded) ~= "table" or decoded[1] ~= nil then return end
-        if applyActivitySnapshot(decoded, true) then
+        local confirmed = false
+        if type(decoded) == "table" and decoded[1] == nil then
+          local _, isConfirmed = applyActivitySnapshot(decoded, true)
+          confirmed = isConfirmed
+        end
+        if confirmed then
+          streamReconnecting = false
+          streamRetryDelay = 0
+          streamAwaitingSnapshot = false
+          streamSnapshotSince = nil
           streamHasSnapshot = true
           state.last_fetch_at = now()
+          refreshReconnecting()
+          changed()
+        else
+          if not streamAwaitingSnapshot or streamSnapshotSince == nil then
+            streamAwaitingSnapshot = true
+            streamSnapshotSince = now()
+          end
+          streamReconnecting = true
+          markActivityStale("Activity snapshot incomplete")
           changed()
         end
       end
@@ -1351,11 +1415,7 @@ function M.new(adapters)
       if ended or gen ~= generation or attempt ~= streamAttempt then return end
       if type(line) ~= "string" then return end
       streamLastLineAt = now()
-      local wasReconnecting = streamReconnecting
-      streamReconnecting = false
       streamRetryDelay = 0
-      refreshReconnecting()
-      if wasReconnecting then changed() end
       -- Avoid pattern matching on stream lines: Luau invokes its interrupt hook
       -- for every scanned character, so a long stats frame can exceed the host
       -- callback CPU budget. The host already trims CR; keep a byte check for
@@ -1385,6 +1445,8 @@ function M.new(adapters)
       streamActive = false
       streamStartedAt = nil
       streamLastLineAt = nil
+      streamAwaitingSnapshot = false
+      streamSnapshotSince = nil
       local code = type(result) == "table" and tonumber(result.status) or nil
       if code == 401 or code == 403 then
         markActivityStale("Session expired")
@@ -1402,6 +1464,8 @@ function M.new(adapters)
       streamHandle = nil
       streamStartedAt = nil
       streamLastLineAt = nil
+      streamAwaitingSnapshot = false
+      streamSnapshotSince = nil
       scheduleStreamReconnect("Unable to open activity stream")
       changed()
       return
@@ -1576,9 +1640,14 @@ function M.new(adapters)
       local silentStart = streamLastLineAt == nil
       local timeout = streamLastLineAt ~= nil and STREAM_LINE_TIMEOUT_SECONDS
         or STREAM_START_TIMEOUT_SECONDS
-      if anchor ~= nil and current - anchor > timeout then
+      local lineStalled = anchor ~= nil and current - anchor > timeout
+      local snapshotStalled = streamAwaitingSnapshot and streamSnapshotSince ~= nil
+        and current - streamSnapshotSince > STREAM_SNAPSHOT_TIMEOUT_SECONDS
+      if lineStalled or snapshotStalled then
         stopStreamHandle()
-        scheduleStreamReconnect("Activity stream stalled", silentStart)
+        local reason = lineStalled and "Activity stream stalled"
+          or "Activity stream snapshot stalled"
+        scheduleStreamReconnect(reason, silentStart)
         changed()
       end
     end
@@ -1632,6 +1701,7 @@ M.STREAM_RECONNECT_SECONDS = STREAM_RECONNECT_SECONDS
 M.HEARTBEAT_SECONDS = HEARTBEAT_SECONDS
 M.STREAM_LINE_TIMEOUT_SECONDS = STREAM_LINE_TIMEOUT_SECONDS
 M.STREAM_START_TIMEOUT_SECONDS = STREAM_START_TIMEOUT_SECONDS
+M.STREAM_SNAPSHOT_TIMEOUT_SECONDS = STREAM_SNAPSHOT_TIMEOUT_SECONDS
 M.REQUEST_TIMEOUT_SECONDS = REQUEST_TIMEOUT_SECONDS
 M.RETRY_INITIAL_SECONDS = RETRY_INITIAL_SECONDS
 M.RETRY_MAX_SECONDS = RETRY_MAX_SECONDS
