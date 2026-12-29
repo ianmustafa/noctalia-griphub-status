@@ -5426,4 +5426,76 @@ do
   end
 end
 
+-- 46. A previous credential's save that completes during a newer forwarded
+-- trial must restore truthfully on forwarded rejection without erasing the
+-- preserved B keyring entry.
+do
+  local P = "http://p-reject.example:20128"
+  local C = "http://c-reject.example:20128"
+  local D = "http://d-reject.example:20128"
+  local B = "http://b-reject.example:20128"
+  local stored = {
+    [P] = "p-reject-secret",
+    [C] = "c-reject-secret",
+    [D] = "d-reject-secret",
+  }
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = P, refresh_seconds = 5 }),
+    now = 100,
+    files = {},
+    dataDir = "/data/observer-forward-reject-preserve-keyring-test",
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      stored[scope] = secret
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=p-reject-cookie" })
+  -- P->B write active, C->B write queued behind it.
+  h.settings.base_url = B
+  h.controller:onConfigChanged()
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=b-p-reject-cookie" })
+  assertEqual(#storeCalls, 1, "P->B write active")
+  h.settings.base_url = C
+  h.controller:onConfigChanged()
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=c-reject-cookie" })
+  h.settings.base_url = B
+  h.controller:onConfigChanged()
+  h.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=b-c-reject-cookie" })
+  assertEqual(#storeCalls, 1, "C->B write queued behind active P write")
+  -- Switch to D and start D->B trial while C write remains queued.
+  h.settings.base_url = D
+  h.controller:onConfigChanged()
+  h.loginCalls[5].callback({ outcome = "success", cookie = "auth_token=d-reject-cookie" })
+  h.settings.base_url = B
+  h.controller:onConfigChanged()
+  assertEqual(h.loginCalls[6].password, "d-reject-secret", "D->B trial starts with D credential")
+
+  -- Drain P finish and let C save complete while D trial is still in flight.
+  storeCalls[1].callback({ ok = true })
+  assertEqual(#storeCalls, 2, "queued C->B write dispatches")
+  assertEqual(storeCalls[2].secret, "c-reject-secret", "C write stores C credential")
+  storeCalls[2].callback({ ok = true })
+  local during = h.controller:getState()
+  assertEqual(during.status, "connecting", "D trial remains in flight")
+  assertEqual(during.storage_status, "not_requested", "completed prior write does not update active trial UI")
+  assertEqual(during.remembered, false, "active trial does not claim prior remembered state yet")
+  assertEqual(stored[B], "c-reject-secret", "B keyring holds completed C credential")
+
+  h.loginCalls[6].callback({ outcome = "rejected", reason = "Password rejected" })
+  local after = h.controller:getState()
+  assertEqual(after.status, "authentication_required", "forwarded rejection requires correction")
+  assertEqual(after.remembered, true, "prior completed credential restored as remembered")
+  assertEqual(after.storage_status, "saved", "prior completed credential restored as saved")
+  assertEqual(after.storage_warning, nil, "restored saved state has no storage warning")
+  assertEqual(stored[B], "c-reject-secret", "B keyring entry remains preserved after rejection")
+  assertEqual(#h.secretStoreCalls.erase, 0, "forwarded rejection skips erasing preserved B keyring entry")
+end
+
 print("observer controller setup and auth state tests passed")

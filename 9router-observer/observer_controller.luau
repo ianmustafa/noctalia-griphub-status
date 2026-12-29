@@ -1432,7 +1432,11 @@ function M.new(adapters)
         end
         if forwardedRejected then restoreCommittedIdentity() end
         self:clearRetry()
-        local wantsErase = self.remember_password and self.eraseOnReject
+        -- A rejected forwarded trial must never erase a preserved prior
+        -- credential/keyring entry, even if that prior save just restored
+        -- saved UI state with eraseOnReject semantics for normal logins.
+        local wantsErase = (not forwardedRejected)
+          and self.remember_password and self.eraseOnReject
         local shouldErase = wantsErase and type(secretStore.erase) == "function"
         self.eraseOnReject = false
         self:setState("authentication_required", result.reason or "Authentication required")
