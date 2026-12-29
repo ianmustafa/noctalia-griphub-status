@@ -2798,4 +2798,294 @@ do
   assertEqual(replacement.controller:getState().status, "connected", "replacement rate-limit retry connects")
 end
 
+-- 33. Accepting an explicit replacement marks the superseded stored-credential
+-- guard before login and keeps it until a store or erase is confirmed.
+do
+  local A = "http://a.example:20128"
+  local function markersIn(files)
+    local out = {}
+    for path, content in pairs(files) do
+      if path:find(".superseded-", 1, true) then out[#out + 1] = { path = path, content = content } end
+    end
+    return out
+  end
+  local function sharedHarness(options)
+    options = options or {}
+    local files = options.files or {}
+    local stored = options.stored or {}
+    local loadCalls, storeCalls, eraseCalls = {}, {}, {}
+    local h = newHarness({
+      config = config({ remember_password = options.remember ~= false, base_url = A }),
+      files = files,
+      dataDir = options.dataDir or "/data/observer-superseded-accept-test",
+      writeFile = options.writeFile,
+      removeFile = options.removeFile,
+      readFile = options.readFile,
+      fileExists = options.fileExists,
+      now = options.now or 100,
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope }
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        if options.storeHandler then return options.storeHandler(scope, secret, callback) end
+        stored[scope] = secret
+        callback({ ok = true })
+        return true
+      end,
+      eraseHandler = function(scope, callback)
+        eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+        if options.eraseHandler then return options.eraseHandler(scope, callback) end
+        stored[scope] = nil
+        callback({ ok = true })
+        return true
+      end,
+    })
+    h.loadCalls, h.storeCalls, h.eraseCalls = loadCalls, storeCalls, eraseCalls
+    h.files, h.stored = files, stored
+    return h
+  end
+
+  -- Guard is written before login outcome, survives 429/timeout and reload, and
+  -- blocks the old keyring password until confirmed storage or erasure.
+  local files = {}
+  local stored = { [A] = "accept-guard-old-secret" }
+  local h = sharedHarness({ files = files, stored = stored })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=accept-old-cookie" })
+  assertEqual(#markersIn(files), 0, "stored login does not mark a superseded guard")
+  assertTrue(h.controller:login("accept-guard-replacement-secret"), "replacement accepted")
+  assertEqual(#markersIn(files), 1, "superseded guard is marked before login completes")
+  assertEqual(markersIn(files)[1].content, "1", "acceptance marker has no secret")
+  h.loginCalls[2].callback({
+    outcome = "connection_error",
+    reason = "Too many login attempts; try again later",
+    rate_limited = true,
+    retry_after = 30,
+  })
+  assertEqual(#markersIn(files), 1, "429 keeps superseded guard marked")
+  assertEqual(#h.eraseCalls, 0, "429 does not erase old keyring entry")
+
+  local reloaded = sharedHarness({ files = files, stored = stored })
+  reloaded.controller:start()
+  assertEqual(#reloaded.loadCalls, 0, "reloaded guard blocks old keyring load after 429")
+  assertEqual(#reloaded.loginCalls, 0, "reloaded guard blocks old password login")
+  assertEqual(reloaded.controller:getState().status, "unconfigured", "guarded reload asks for password")
+  assertSecretsAbsent(reloaded.emits, { "accept-guard-old-secret", "accept-guard-replacement-secret" },
+    "guard after 429 reload emits")
+
+  -- A timeout keeps the marker too; recreation still blocks the old credential.
+  assertTrue(reloaded.controller:login("accept-timeout-replacement-secret"), "timeout replacement starts")
+  assertEqual(#markersIn(files), 1, "timeout replacement keeps guard marked")
+  reloaded.setNow(136)
+  reloaded.controller:tick()
+  assertEqual(reloaded.controller:getState().status, "connection_error", "replacement login times out")
+  assertEqual(#markersIn(files), 1, "guard survives login timeout")
+  local afterTimeout = sharedHarness({ files = files, stored = stored })
+  afterTimeout.controller:start()
+  assertEqual(#afterTimeout.loadCalls, 0, "timeout guard survives reload")
+  assertEqual(#afterTimeout.loginCalls, 0, "timeout guard blocks stale auto-login")
+
+  -- Remember-off replacement marks the old stored credential; re-enabling
+  -- remember keeps the replacement and does not load the old keyring until a
+  -- confirmed replacement save.
+  local offFiles = {}
+  local offStored = { [A] = "remember-off-old-stored-secret" }
+  local storeCallbacks = {}
+  local off = sharedHarness({
+    files = offFiles,
+    stored = offStored,
+    remember = false,
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  off.controller:start()
+  assertEqual(#off.loadCalls, 0, "remember-off start skips keyring load")
+  assertTrue(off.controller:login("remember-off-replacement-secret"), "remember-off replacement accepted")
+  assertEqual(#markersIn(offFiles), 1, "remember-off acceptance still guards old stored credential")
+  off.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=off-cookie" })
+  assertEqual(off.controller:getState().status, "connected", "remember-off replacement connects")
+  assertEqual(#storeCallbacks, 0, "remember-off does not store replacement")
+  assertEqual(#markersIn(offFiles), 1, "remember-off guard remains until store or erase")
+  off.settings.remember_password = true
+  off.controller:onConfigChanged()
+  assertEqual(#off.loadCalls, 0, "re-enabling remember does not load superseded old keyring")
+  assertEqual(#off.loginCalls, 2, "re-enabling remember reuses replacement login")
+  assertEqual(off.loginCalls[2].password, "remember-off-replacement-secret", "replacement preserved across remember re-enable")
+  off.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=off-remember-cookie" })
+  assertEqual(#storeCallbacks, 1, "remember-enabled replacement starts save")
+  assertEqual(#markersIn(offFiles), 1, "marker waits for confirmed store result")
+  storeCallbacks[1].callback({ ok = true })
+  assertEqual(#markersIn(offFiles), 0, "confirmed store clears superseded guard")
+
+  -- Confirmed erasure clears the guard; a failed erase retains it.
+  local eraseFiles = {}
+  local eraseStored = { [A] = "rejected-guard-old-secret" }
+  local rejected = sharedHarness({
+    files = eraseFiles,
+    stored = eraseStored,
+    eraseHandler = function(_, callback)
+      callback({ ok = false, error = "raw-rejected-erase-failure" })
+      return true
+    end,
+  })
+  rejected.controller:start()
+  rejected.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=rejected-old-cookie" })
+  rejected.controller:login("rejected-replacement-secret")
+  assertEqual(#markersIn(eraseFiles), 1, "rejected candidate marks guard before login")
+  rejected.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+  assertEqual(#markersIn(eraseFiles), 1, "failed erase keeps superseded guard marked")
+  local afterEraseFail = sharedHarness({ files = eraseFiles, stored = eraseStored })
+  afterEraseFail.controller:start()
+  assertEqual(#afterEraseFail.loadCalls, 0, "failed erase guard survives reload")
+
+  local erasedFiles = {}
+  local erased = sharedHarness({
+    files = erasedFiles,
+    stored = { [A] = "erased-guard-old-secret" },
+    eraseHandler = function(scope, callback)
+      callback({ ok = true })
+      return true
+    end,
+  })
+  erased.controller:start()
+  erased.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=erased-old-cookie" })
+  erased.controller:login("erased-replacement-secret")
+  assertEqual(#markersIn(erasedFiles), 1, "erase scenario guard marked")
+  erased.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+  assertEqual(#markersIn(erasedFiles), 0, "confirmed erase clears superseded guard")
+
+  -- Successful store whose marker removal cannot be confirmed keeps the guard.
+  local removalFiles = {}
+  local removeFails = true
+  local removal = sharedHarness({
+    files = removalFiles,
+    stored = { [A] = "removal-old-secret" },
+    removeFile = function(path)
+      if removeFails then return false end
+      removalFiles[path] = nil
+      return true
+    end,
+  })
+  removal.controller:start()
+  removal.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=removal-old-cookie" })
+  removal.controller:login("removal-new-secret")
+  removal.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=removal-new-cookie" })
+  assertEqual(#markersIn(removalFiles), 1, "unconfirmed marker removal leaves guard")
+  assertEqual(removal.controller:getState().storage_status, "failed", "unconfirmed marker removal stays failed")
+  local afterRemovalFail = sharedHarness({ files = removalFiles, stored = { [A] = "removal-new-secret" } })
+  afterRemovalFail.controller:start()
+  assertEqual(#afterRemovalFail.loadCalls, 0, "unconfirmed removal guard survives reload")
+end
+
+-- 34. Per-server 429 deadlines survive wake, clock-gap and config paths while
+-- preserving legitimate manual replacement changes.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+  local function rateLimited(harness, retryAfter)
+    harness.loginCalls[#harness.loginCalls].callback({
+      outcome = "connection_error",
+      reason = "Too many login attempts; try again later",
+      rate_limited = true,
+      retry_after = retryAfter,
+    })
+  end
+
+  local resumed = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadResult = { ok = true, secret = "resume-rate-secret" },
+  })
+  resumed.controller:start()
+  rateLimited(resumed, 30)
+  resumed.setNow(110)
+  resumed.controller:onResume()
+  assertEqual(#resumed.loginCalls, 1, "resume does not bypass 429 deadline")
+  assertEqual(resumed.controller:getState().status, "connection_error", "resume keeps rate-limit state")
+  assertTrue(not contains(resumed.controller:getState().reason, "Password"), "resume reason is not rejection")
+  resumed.setNow(130)
+  resumed.controller:tick()
+  assertEqual(#resumed.loginCalls, 2, "resume deadline retry waits until Retry-After")
+  assertEqual(resumed.loginCalls[2].password, "resume-rate-secret", "deadline retry keeps credential")
+  resumed.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=resume-rate-cookie" })
+
+  local gap = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadResult = { ok = true, secret = "gap-rate-secret" },
+  })
+  gap.controller:start()
+  rateLimited(gap, 120)
+  gap.setNow(190)
+  gap.controller:update()
+  assertEqual(#gap.loginCalls, 1, "clock-gap wake does not bypass 429 deadline")
+  assertEqual(gap.controller:getState().status, "connection_error", "clock gap keeps rate-limit state")
+  gap.setNow(219)
+  gap.controller:tick()
+  assertEqual(#gap.loginCalls, 1, "clock gap tick still before deadline")
+  gap.setNow(220)
+  gap.controller:tick()
+  assertEqual(#gap.loginCalls, 2, "clock-gap retry starts at deadline")
+  assertEqual(gap.loginCalls[2].password, "gap-rate-secret", "clock-gap retry keeps credential")
+
+  local clear = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadResult = { ok = true, secret = "clear-rate-secret" },
+  })
+  clear.controller:start()
+  rateLimited(clear, 120)
+  clear.setNow(220)
+  clear.controller:tick()
+  clear.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=clear-rate-cookie" })
+  assertEqual(clear.controller:getState().status, "connected", "rate-limited retry connected")
+  clear.controller:handleSessionRejected("Session expired")
+  assertEqual(#clear.loginCalls, 3, "successful login clears the old 429 deadline")
+
+  local settings = config({ remember_password = true, base_url = A, refresh_seconds = 5 })
+  local configH = newHarness({
+    config = settings,
+    now = 100,
+    loadResult = { ok = true, secret = "config-old-secret" },
+  })
+  configH.controller:start()
+  configH.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=config-old-cookie" })
+  assertTrue(configH.controller:login("config-replacement-429-secret"), "config replacement accepted")
+  rateLimited(configH, 120)
+  configH.setNow(110)
+  settings.refresh_seconds = 30
+  configH.controller:onConfigChanged()
+  assertEqual(#configH.secretStoreCalls.load, 1, "rate-limited config reload does not load old keyring")
+  assertEqual(#configH.loginCalls, 2, "config reload respects per-server 429 deadline")
+  assertEqual(configH.controller:getState().status, "connection_error", "config reload keeps rate-limit state")
+
+  assertTrue(configH.controller:login("config-manual-during-429"), "manual replacement accepted during deadline")
+  assertEqual(#configH.loginCalls, 2, "manual replacement preserves deadline instead of launching early")
+  assertEqual(configH.controller:getState().status, "connection_error", "manual change stays rate-limited")
+
+  settings.base_url = B
+  configH.setNow(120)
+  configH.controller:onConfigChanged()
+  assertEqual(#configH.loginCalls, 3, "different server is not blocked by old server deadline")
+  assertEqual(configH.loginCalls[3].base_url, B, "manual replacement targets new server")
+  assertEqual(configH.loginCalls[3].password, "config-manual-during-429", "manual replacement preserved on server change")
+  configH.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=config-b-cookie" })
+
+  settings.base_url = A
+  configH.setNow(130)
+  configH.controller:onConfigChanged()
+  assertEqual(#configH.loginCalls, 3, "switching back enforces original server deadline")
+  assertEqual(configH.controller:getState().status, "connection_error", "switch-back keeps rate-limit state")
+  configH.setNow(220)
+  configH.controller:tick()
+  assertEqual(#configH.loginCalls, 4, "switch-back retries at original server deadline")
+  assertEqual(configH.loginCalls[4].base_url, A, "deadline retry returns to original server")
+  assertEqual(configH.loginCalls[4].password, "config-manual-during-429", "manual replacement survives deadline wait")
+end
+
 print("observer controller setup and auth state tests passed")

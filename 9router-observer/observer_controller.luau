@@ -225,15 +225,6 @@ function M.new(adapters)
     return existing
   end
 
-  local function stripSaveWarning(warning)
-    if not warningContains(warning, SAVE_FAILURE_WARNING) then return warning end
-    local before = warning:find(SAVE_FAILURE_WARNING, 1, true)
-    local rest = warning:sub(1, (before or 1) - 1) .. warning:sub((before or 1) + #SAVE_FAILURE_WARNING)
-    rest = rest:gsub("^%s+", ""):gsub("%s+$", "")
-    if rest == "" then return nil end
-    return rest
-  end
-
   -- Secret-store operations are serialized per server scope so async erases
   -- cannot race later stores or same-scope loads. Queued reads are dropped on
   -- generation changes or failed-erase guards; pending mutations coalesce to
@@ -244,6 +235,8 @@ function M.new(adapters)
   local failedSaveScopes = {}
   local supersededScopes = {}
   local pendingEraseCounts = {}
+  local rateLimitedUntil = {}
+  local rateLimitReason = {}
 
   local function incPendingErase(scope)
     if type(scope) ~= "string" or scope == "" then return end
@@ -468,6 +461,17 @@ function M.new(adapters)
       if ok then return value end
     end
     return nil
+  end
+
+  function self:rateLimitDeadline(scope)
+    local untilTime = rateLimitedUntil[scope]
+    if untilTime == nil then return nil end
+    if self:now() >= untilTime then
+      rateLimitedUntil[scope] = nil
+      rateLimitReason[scope] = nil
+      return nil
+    end
+    return untilTime
   end
 
   local function authOpTimeout(op)
@@ -770,6 +774,16 @@ function M.new(adapters)
   end
 
   function self:startLogin(password, generation, manual)
+    local rateDeadline = self:rateLimitDeadline(self.base_url)
+    if rateDeadline ~= nil then
+      self.loginInFlight = false
+      self.pendingAuthAt = nil
+      self.pendingAuthRestart = false
+      self.pendingAuthOp = nil
+      self:setState("connection_error", rateLimitReason[self.base_url] or "Too many login attempts; try again later")
+      self.retry_at = rateDeadline
+      return
+    end
     self.loginInFlight = true
     self.pendingAuthAt = nil
     if type(login) ~= "function" then
@@ -802,6 +816,8 @@ function M.new(adapters)
       if outcome == "success" and type(result.cookie) == "string" and result.cookie ~= "" then
         self.sessionCookie = result.cookie
         self.eraseOnReject = true
+        rateLimitedUntil[self.base_url] = nil
+        rateLimitReason[self.base_url] = nil
         local remember = self.remember_password
         if not remember then
           self.credentialStored = false
@@ -921,8 +937,13 @@ function M.new(adapters)
         self.sessionCookie = nil
         local reason = result and result.reason or "Unable to reach 9Router"
         local retryAfter = type(result) == "table" and tonumber(result.retry_after) or nil
+        local rateLimited = type(result) == "table" and (result.rate_limited == true or retryAfter ~= nil)
         self:setState("connection_error", reason)
         self:scheduleRetry(retryAfter)
+        if rateLimited and self.retry_at ~= nil and self.retry_at > self:now() then
+          rateLimitedUntil[self.base_url] = self.retry_at
+          rateLimitReason[self.base_url] = reason
+        end
       end
     end
     op.inFlight = true
@@ -1096,17 +1117,24 @@ function M.new(adapters)
       failedEraseScopes[self.base_url] = true
     end
     local supersededMarker = supersededState(self.base_url)
-    if supersededMarker ~= "absent" then
+    local markerGuard = supersededMarker ~= "absent"
+    if erasePending then
+      -- A pending erase is already ordered ahead of any same-scope lookup;
+      -- once it settles it either clears the marker or establishes the
+      -- failed-erase guard.
+      supersededScopes[self.base_url] = nil
+    elseif markerGuard then
       supersededScopes[self.base_url] = true
-      failedSaveScopes[self.base_url] = true
     end
     local eraseGuard = failedEraseScopes[self.base_url] == true
     local supersededGuard = supersededScopes[self.base_url] == true
-    local saveGuard = failedSaveScopes[self.base_url] == true
+    local hadFailedSave = failedSaveScopes[self.base_url] == true
+    local displaySaveGuard = hadFailedSave or markerGuard or supersededGuard
     local scopeGuard = eraseGuard or supersededGuard
+    local rateDeadline = self:rateLimitDeadline(self.base_url)
     if scopeGuard then
       self.storage_status = "failed"
-      self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, nil)
+      self.storage_warning = guardedStorageWarning(eraseGuard, displaySaveGuard, nil)
     end
 
     -- An explicit server-address change authorizes trying the current
@@ -1119,6 +1147,7 @@ function M.new(adapters)
       self.currentPassword = previousPassword
       self.currentPasswordManual = previousManual == true
       self.storage_status = "not_requested"
+      beginSupersededGuard(self.base_url)
       self:startLogin(previousPassword, generation, self.currentPasswordManual)
       return
     end
@@ -1127,7 +1156,8 @@ function M.new(adapters)
     -- in-memory credential (including an explicit replacement) instead of
     -- re-reading a possibly superseded keyring entry.
     local safeStoredReload = self.remember_password and previousRemember
-      and previousCredentialStored and previousStorageStatus == "saved" and not scopeGuard
+      and previousCredentialStored and previousStorageStatus == "saved"
+      and not scopeGuard and rateDeadline == nil
     local sameServerPassword = previousMode == "password" and mode == "password"
       and previousBaseUrl ~= "" and previousBaseUrl == self.base_url
       and type(previousPassword) == "string" and previousPassword ~= ""
@@ -1146,7 +1176,7 @@ function M.new(adapters)
         else
           self.storage_warning = nil
         end
-      elseif self.remember_password and previousStorageStatus == "failed" then
+      elseif self.remember_password and hadFailedSave then
         failedSaveScopes[self.base_url] = true
         self.storage_status = "failed"
         self.remembered = false
@@ -1159,10 +1189,15 @@ function M.new(adapters)
         self.storage_status = "saved"
         self.storage_warning = nil
       elseif scopeGuard then
-        self.storage_status = "failed"
         self.remembered = false
         self.credentialStored = false
-        self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, previousStorageWarning)
+        if eraseGuard or hadFailedSave then
+          self.storage_status = "failed"
+          self.storage_warning = guardedStorageWarning(eraseGuard, true, previousStorageWarning)
+        else
+          self.storage_status = "not_requested"
+          self.storage_warning = nil
+        end
       else
         self.storage_status = "not_requested"
         self.remembered = false
@@ -1178,8 +1213,14 @@ function M.new(adapters)
       if scopeGuard then
         self:clearRetry()
         self.storage_status = "failed"
-        self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+        self.storage_warning = guardedStorageWarning(eraseGuard, displaySaveGuard, self.storage_warning)
         self:setUnconfigured("Enter a password to connect")
+        return
+      end
+      if rateDeadline ~= nil then
+        self:clearRetry()
+        self.retry_at = rateDeadline
+        self:setState("connection_error", rateLimitReason[self.base_url] or "Too many login attempts; try again later")
         return
       end
       if type(secretStore.load) == "function" then
@@ -1315,6 +1356,7 @@ function M.new(adapters)
     else
       self.storage_warning = nil
     end
+    beginSupersededGuard(self.base_url)
     self:startLogin(password, generation, true)
     return true
   end
