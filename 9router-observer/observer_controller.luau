@@ -579,7 +579,7 @@ function M.new(adapters)
       and not self.loginInFlight and self.pendingAuthAt == nil then
       self.pendingAuthAt = nil
       self.lookupRetry = true
-      self:setState("connection_error", "Remembered password lookup timed out")
+      self:setState("storage_error", "Remembered password lookup timed out")
       self:scheduleRetry()
     end
     for _, cancel in ipairs(queueCancels) do cancel() end
@@ -1027,7 +1027,7 @@ function M.new(adapters)
           self.storage_warning = READ_FAILURE_WARNING
           self.lookupRetry = true
           self:scheduleRetry()
-          self:setUnconfigured("Enter a password to connect")
+          self:setState("storage_error", "Waiting for the system secret store")
         end
         local function onLoaded(result)
           self:finishAuthOp(op)
@@ -1393,7 +1393,7 @@ function M.new(adapters)
     elseif self.status == "connecting" or self.loginInFlight
       or self.pendingAuthAt ~= nil or self.pendingSecretOp ~= nil then
       return self:restartAuthWork()
-    elseif self.status == "connection_error" then
+    elseif self.status == "connection_error" or self.status == "storage_error" then
       self:clearRetry()
       return self:retry()
     end
@@ -1413,7 +1413,7 @@ function M.new(adapters)
         return data:onWake()
       end
       return false
-    elseif self.status == "connection_error" then
+    elseif self.status == "connection_error" or self.status == "storage_error" then
       self:clearRetry()
       return self:retry()
     elseif self.status == "connecting" or self.loginInFlight

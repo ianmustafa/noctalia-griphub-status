@@ -149,7 +149,8 @@ do
     },
   })
   local initial = scenario.state["9router-observer.status"]
-  assertEqual(initial.status, "unconfigured", "service-error lookup leaves setup unconfigured")
+  assertEqual(initial.status, "storage_error", "service-error lookup reports storage state, not fresh setup")
+  assertEqual(initial.reason, "Waiting for the system secret store", "service-error reason explains retry wait")
   assertEqual(initial.storage_status, "failed", "exit 1 with stderr is classified as storage failure")
   assertTrue(contains(initial.storage_warning or "", "read the remembered password"), "read warning is shown")
   assertEqual(scenario.getLookupIndex(), 1, "initial lookup attempted once")
@@ -163,7 +164,8 @@ do
   scenario.advance(2)
   assertEqual(scenario.getLookupIndex(), 2, "first retry runs after 2s backoff")
   local second = scenario.state["9router-observer.status"]
-  assertEqual(second.status, "unconfigured", "second storage error stays unconfigured")
+  assertEqual(second.status, "storage_error", "second storage error stays a storage state")
+  assertEqual(second.reason, "Waiting for the system secret store", "second storage error keeps retry-wait reason")
   assertEqual(second.storage_status, "failed", "second exit-1 service error is a failure")
   assertEqual(scenario.getCurlCount(), 0, "second storage error still submits no credentials")
   assertAbsent(scenario.published, "Could not connect", "published retry-error states")
@@ -196,6 +198,7 @@ do
   })
   local initial = scenario.state["9router-observer.status"]
   assertEqual(initial.status, "unconfigured", "missing entry leaves setup unconfigured")
+  assertEqual(initial.reason, "Enter a password to connect", "missing entry keeps fresh setup prompt")
   assertEqual(initial.storage_status, "not_requested", "missing entry is not a storage failure")
   assertEqual(initial.storage_warning, nil, "missing entry shows no storage warning")
   assertEqual(scenario.getLookupIndex(), 1, "missing entry attempted once")

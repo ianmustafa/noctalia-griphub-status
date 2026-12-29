@@ -78,7 +78,7 @@ end
 local function statusColor(overall)
   if overall == "connected" then return "primary" end
   if overall == "authentication_required" then return "error" end
-  if overall == "connection_error" then return "error" end
+  if overall == "connection_error" or overall == "storage_error" then return "error" end
   return "on_surface_variant"
 end
 
@@ -268,7 +268,12 @@ local function renderHeader()
   })
   return ui.row({ key = "observer-header", align = "center", justify = "space_between", gap = 8 }, {
     ui.row({ align = "center", gap = 8 }, {
-      ui.glyph({ name = overall == "authentication_required" and "lock" or "route", size = 20, color = statusColor(overall) }),
+      ui.glyph({
+        name = overall == "authentication_required" and "lock"
+          or (overall == "storage_error" and "key" or "route"),
+        size = 20,
+        color = statusColor(overall),
+      }),
       ui.label({ text = tr("panel.title"), fontSize = 16, fontWeight = "bold", color = "on_surface" }),
     }),
     ui.row({ align = "center", gap = 4 }, actions),
@@ -1063,7 +1068,8 @@ function render()
       }, passwordChildren)
     end
 
-    if overall == "connection_error" or (status.auth_mode == "cli_token" and overall ~= "connecting") then
+    if overall == "connection_error" or overall == "storage_error"
+      or (status.auth_mode == "cli_token" and overall ~= "connecting") then
       content[#content + 1] = ui.row({ align = "center", gap = 8 }, {
         ui.button({
           text = tr("panel.retry"),
