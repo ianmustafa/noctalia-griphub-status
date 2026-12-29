@@ -32,6 +32,10 @@ local authClient = AuthClient.new({
   run = run,
   writeFile = function(path, content) return noctalia.writeFile(path, content) end,
   removeFile = function(path) return noctalia.removeFile(path) end,
+  fileExists = function(path)
+    if type(noctalia.fileExists) ~= "function" then return nil end
+    return noctalia.fileExists(path)
+  end,
   dataDir = dataDir,
   clock = function() return os.time() end,
 })

@@ -6,6 +6,7 @@ local M = {}
 
 local LOGIN_TIMEOUT_MS = 20000
 local LOGIN_TEMP_TTL_SECONDS = (LOGIN_TIMEOUT_MS / 1000) + 1
+local LOGIN_TEMP_SLOTS = 8
 local CURL_MAX_TIME_SECONDS = "15"
 local MONTHS = {
   Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6,
@@ -185,9 +186,10 @@ function M.new(adapters)
   local run = adapters.run
   local writeFile = adapters.writeFile
   local removeFile = adapters.removeFile
+  local fileExists = adapters.fileExists
   local dataDir = adapters.dataDir
   local clock = adapters.clock or adapters.now
-  local counter = 0
+  local nextSlot = 0
   local pendingTemps = {}
 
   local self = {}
@@ -201,28 +203,75 @@ function M.new(adapters)
   end
 
   local function removeTempFile(temp)
-    if temp == nil or temp.removed then return end
-    temp.removed = true
-    pendingTemps[temp.path] = nil
-    pcall(removeFile, temp.path)
+    if temp == nil or temp.removed then return true end
+    local ok, result = pcall(removeFile, temp.path)
+    if ok and result ~= false then
+      temp.removed = true
+      pendingTemps[temp.path] = nil
+      return true
+    end
+    local current = now()
+    if temp.expiresAt == nil or current < temp.expiresAt then
+      temp.expiresAt = current
+    end
+    return false
+  end
+
+  local function slotPath(slot)
+    return dataDir .. "/.login-" .. tostring(slot)
+  end
+
+  local function cleanupLeftoverSlots()
+    if type(fileExists) ~= "function" then return true end
+    for slot = 1, LOGIN_TEMP_SLOTS do
+      local path = slotPath(slot)
+      if pendingTemps[path] == nil then
+        local ok, exists = pcall(fileExists, path)
+        local present = (not ok) or exists == true
+        if present then
+          local temp = { path = path, expiresAt = now(), removed = false }
+          pendingTemps[path] = temp
+          if not removeTempFile(temp) then return false end
+        end
+      end
+    end
+    return true
+  end
+
+  local function allocateSlotPath()
+    for offset = 1, LOGIN_TEMP_SLOTS do
+      local slot = ((nextSlot + offset - 1) % LOGIN_TEMP_SLOTS) + 1
+      local path = slotPath(slot)
+      if pendingTemps[path] == nil then
+        nextSlot = slot
+        return path
+      end
+    end
+    return nil
   end
 
   function self:cleanupExpired(currentTime)
     local current = tonumber(currentTime)
     if current == nil then current = now() end
-    local expired = {}
+    local pending = {}
     for _, temp in pairs(pendingTemps) do
-      if current >= temp.expiresAt then expired[#expired + 1] = temp end
+      if current >= temp.expiresAt then pending[#pending + 1] = temp end
     end
-    for _, temp in ipairs(expired) do removeTempFile(temp) end
-    return #expired
+    local removed = 0
+    for _, temp in ipairs(pending) do
+      if removeTempFile(temp) then removed = removed + 1 end
+    end
+    return removed
   end
 
   function self:cleanupAll()
     local pending = {}
     for _, temp in pairs(pendingTemps) do pending[#pending + 1] = temp end
-    for _, temp in ipairs(pending) do removeTempFile(temp) end
-    return #pending
+    local removed = 0
+    for _, temp in ipairs(pending) do
+      if removeTempFile(temp) then removed = removed + 1 end
+    end
+    return removed
   end
 
   function self:login(baseUrl, password, callback)
@@ -240,22 +289,30 @@ function M.new(adapters)
     end
 
     self:cleanupExpired()
-    counter = counter + 1
-    local startedAt = now()
-    local path = dataDir .. "/.login-" .. tostring(startedAt) .. "-" .. tostring(counter)
-    local payload = "{\"password\":" .. jsonString(password) .. "}"
-    local written = writeFile(path, payload)
-    if not written then
+    if not cleanupLeftoverSlots() then
       finish({ outcome = "connection_error", reason = "Could not prepare login request" })
       return true
     end
-
+    local path = allocateSlotPath()
+    if path == nil then
+      finish({ outcome = "connection_error", reason = "Could not prepare login request" })
+      return true
+    end
+    local startedAt = now()
+    local payload = "{\"password\":" .. jsonString(password) .. "}"
     local temp = {
       path = path,
       expiresAt = startedAt + LOGIN_TEMP_TTL_SECONDS,
       removed = false,
     }
     pendingTemps[path] = temp
+    local writeOk, written = pcall(writeFile, path, payload)
+    if not writeOk or not written then
+      removeTempFile(temp)
+      finish({ outcome = "connection_error", reason = "Could not prepare login request" })
+      return true
+    end
+
     local function cleanup()
       removeTempFile(temp)
     end

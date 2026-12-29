@@ -30,15 +30,18 @@ local function newHarness(options)
     end,
     writeFile = function(path, content)
       writeCalls[#writeCalls + 1] = { path = path, content = content }
+      if options.writeHandler then return options.writeHandler(path, content, written) end
       if options.writeResult ~= nil then return options.writeResult end
       written[path] = content
       return true
     end,
     removeFile = function(path)
       removeCalls[#removeCalls + 1] = path
+      if options.removeHandler then return options.removeHandler(path, written) end
       written[path] = nil
       return true
     end,
+    fileExists = options.fileExists,
     dataDir = options.dataDir or "/data/observer",
     now = function() return options.now or 1234 end,
   })
@@ -284,6 +287,116 @@ do
   assertEqual(written[writeCalls[3].path], nil, "cleanupAll removes pending payload")
   client:cleanupAll()
   assertEqual(#runCalls, 3, "cleanup never launches login processes")
+end
+
+-- 8. Temporary payload tracking starts before write, removal failures stay
+-- pending for retry, and a previous instance's deterministic slots are cleaned.
+do
+  local state = { now = 100, content = nil, removeShouldFail = true, removeAttempts = 0 }
+  local client = AuthClient.new({
+    run = function() return true end,
+    writeFile = function(path, content)
+      state.content = content
+      state.path = path
+      return false
+    end,
+    removeFile = function()
+      state.removeAttempts = state.removeAttempts + 1
+      if state.removeShouldFail then return false end
+      state.content = nil
+      return true
+    end,
+    dataDir = "/data/observer",
+    clock = function() return state.now end,
+  })
+  local captured = {}
+  client:login("http://127.0.0.1:20128", "partial-write-secret", function(outcome)
+    captured[#captured + 1] = outcome
+  end)
+  assertEqual(captured[1].outcome, "connection_error", "failed write reports connection error")
+  assertTrue(state.removeAttempts >= 1, "partial write triggers cleanup attempt")
+  assertTrue(state.content ~= nil, "failed removal retains the payload for retry")
+  client:cleanupExpired()
+  assertTrue(state.removeAttempts >= 2, "failed removal remains queued for a later sweep")
+  state.removeShouldFail = false
+  client:cleanupExpired()
+  assertEqual(state.content, nil, "later sweep removes the retained payload")
+
+  local callbackState = { now = 500, file = nil, removeShouldFail = true, removeAttempts = 0 }
+  local runCallback = nil
+  local successClient = AuthClient.new({
+    run = function(argv, callback)
+      runCallback = callback
+      return true
+    end,
+    writeFile = function(path, content)
+      callbackState.file = { path = path, content = content }
+      return true
+    end,
+    removeFile = function(path)
+      callbackState.removeAttempts = callbackState.removeAttempts + 1
+      if callbackState.removeShouldFail then return false end
+      if callbackState.file and callbackState.file.path == path then callbackState.file = nil end
+      return true
+    end,
+    dataDir = "/data/observer",
+    clock = function() return callbackState.now end,
+  })
+  local successOutcome = nil
+  successClient:login("http://127.0.0.1:20128", "retained-removal-secret", function(outcome)
+    successOutcome = outcome
+  end)
+  runCallback({
+    exitCode = 0,
+    stdout = "HTTP/1.1 200 OK\r\nSet-Cookie: auth_token=retained-cookie; Path=/\r\n\r\n{}",
+  })
+  assertEqual(successOutcome.outcome, "success", "login succeeds even when temp removal fails")
+  assertTrue(callbackState.file ~= nil, "failed callback cleanup retains payload")
+  assertTrue(callbackState.removeAttempts >= 1, "callback cleanup attempted removal")
+  callbackState.removeShouldFail = false
+  successClient:cleanupExpired()
+  assertEqual(callbackState.file, nil, "later sweep retries and removes retained payload")
+
+  local sharedFiles = {}
+  local function sharedClient()
+    local calls = {}
+    local c = AuthClient.new({
+      run = function(argv, callback)
+        calls[#calls + 1] = { argv = argv, callback = callback }
+        return true
+      end,
+      writeFile = function(path, content)
+        sharedFiles[path] = content
+        return true
+      end,
+      removeFile = function(path)
+        sharedFiles[path] = nil
+        return true
+      end,
+      fileExists = function(path) return sharedFiles[path] ~= nil end,
+      dataDir = "/data/shared-observer",
+      clock = function() return 100 end,
+    })
+    return c, calls
+  end
+  local first, firstCalls = sharedClient()
+  first:login("http://127.0.0.1:20128", "old-leftover-one-secret", function() end)
+  first:login("http://127.0.0.1:20128", "old-leftover-two-secret", function() end)
+  assertTrue(firstCalls[1].argv[1] ~= nil, "first instance launched payloads")
+  local leftoverCount = 0
+  for _ in pairs(sharedFiles) do leftoverCount = leftoverCount + 1 end
+  assertTrue(leftoverCount >= 2, "first instance left deterministic slot payloads")
+
+  local second, secondCalls = sharedClient()
+  second:login("http://127.0.0.1:20128", "new-instance-secret", function() end)
+  local remaining = 0
+  for _, content in pairs(sharedFiles) do
+    remaining = remaining + 1
+    assertTrue(contains(content, "new-instance-secret"), "new payload contains only new secret")
+    assertTrue(not contains(content, "old-leftover"), "previous instance leftover was removed")
+  end
+  assertEqual(remaining, 1, "previous deterministic leftovers cleaned before new payload")
+  assertEqual(#secondCalls, 1, "new instance launched one login")
 end
 
 print("auth client tests passed")
