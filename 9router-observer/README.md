@@ -108,16 +108,23 @@ file in the plugin data directory rather than argv. Temporary login files use
 uniquely generated per-runtime paths (an instance token plus a counter), never
 reusing a filename across runtime reloads or unconfirmed detached processes,
 and are tracked before writing so a failed or partial write is still cleaned.
-They are removed on completion, launch failure, timeout sweep, plugin exit, or
-the next login call. A removal failure keeps the file tracked for retry on
-later sweeps; if `removeFile` reports false because the file is already absent,
-`fileExists` confirms absence and frees the tracking entry. Legacy deterministic
-`.login-<slot>` leftovers from earlier builds are cleaned separately when
-`fileExists` is available, without reusing those names for new passwords. A
-host without `fileExists` or directory listing cannot enumerate arbitrary old
-unique filenames, and a host or process failure that stops callbacks and
-updates before cleanup can still leave an owner-only file behind. Those limits
-are stated rather than hidden.
+On Linux, Noctalia v5.4.0–v5.8.0 `writeFile` opens with
+`O_WRONLY|O_CREAT|O_TRUNC` and is not exclusive, so the service additionally
+allocates each path through the supported `runAsync` argv API with
+`/bin/sh -c 'umask 077; set -C; : > "$1"'` (shell no-clobber) before writing
+the secret; a collision retries a fresh path. AuthClient hosts without that
+allocator adapter fall back to unique paths plus `fileExists` and do not claim
+an OS-exclusive guarantee. Files are removed on completion, launch failure,
+timeout sweep, plugin exit, or the next login call. A removal failure keeps the
+file tracked for retry on later sweeps; if `removeFile` reports false because
+the file is already absent, `fileExists` confirms absence and frees the tracking
+entry. Aged `.login-*` orphan files (mtime at least 60 s old, exceeding the 20 s
+process timeout) are reclaimed through the supported `listDir`/`fileInfo`/
+`removeFile` APIs while tracked pending files and recent files are skipped, so
+active detached authentication is not disturbed. Hosts without those APIs or
+listing permission cannot enumerate old files, and a host or process failure
+that stops callbacks and updates before cleanup can still leave an owner-only
+file behind. Those limits are stated rather than hidden.
 
 ### Session recovery and password changes
 
@@ -144,7 +151,8 @@ one hour before normal backoff resumes. That deadline is tracked per server
 scope so wake/resume, wall-clock wake fallback and same-server configuration
 reloads cannot retry early, while another server is not blocked; a stale `429`
 callback arriving after switching servers records the cooldown for its original
-dispatch scope without mutating the current server's credentials or UI. A
+dispatch scope without mutating the current server's credentials or UI; a
+shorter current `429` never shortens an already longer recorded cooldown. A
 manual replacement accepted during the deadline still replaces the in-memory
 credential and guard but waits to be submitted until the deadline, rather than
 being lost. A same-server configuration reload reuses the current in-memory
@@ -152,9 +160,16 @@ credential when no saved credential can safely be reloaded, including an
 unsaved replacement; accepting any explicit replacement writes a non-secret
 superseded-credential marker before the login request, including remember-off,
 timeout and `429` paths, so the old keyring entry stays blocked across
-recreations until a replacement store or erase is confirmed. A successful store
-for its latest replacement scope settles that scope's guard even after
-switching to another server, without updating the current server's UI.
+recreations until a replacement store or erase is confirmed. Replacement login
+is gated until that marker is durable or the old stored credential is confirmed
+erased; if neither can be confirmed, a truthful persistent storage error is
+shown and the replacement is not submitted. Guard settlement uses per-scope
+tokens: a stale fallback erase cannot clear a newer replacement's guard and a
+queued stale store is skipped. A successful store for its latest replacement
+scope settles that scope's guard even after switching to another server,
+without updating the current server's UI; a late store after remember is turned
+off or auth mode changes also settles only the scope guard and never updates
+current UI state.
 
 An explicitly rejected password stops automatic submission and leaves the panel
 prompting for correction. Entering a replacement password starts a fresh login
@@ -223,8 +238,12 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   polls.
 - **Requests have watchdogs and real concurrency bounds.** Usage and quota HTTP
   requests are abandoned logically after 35 s without a callback and retried
-  with the same 2–20 s paced backoff. Per-cycle work is sequential (five usage
-  periods, then active quota accounts). At most 6 real data HTTP requests may
+  with the same 2–20 s paced backoff. Usage periods run sequentially, while
+  active quota accounts are fetched with bounded parallelism of 4 (within the
+  existing physical cap of 6) so 12 accounts with 2 s latency still finish
+  inside the one-minute target; generation checks ignore stale callbacks and
+  partial/transport failures preserve successful accounts and last-known stale
+  values. At most 6 real data HTTP requests may
   be outstanding at once across sessions and generations. Superseded callbacks
   are ignored by generation invalidation, and their physical slots stay
   occupied until the host request callback arrives (or dispatch is rejected);
@@ -261,6 +280,9 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   request dispatch prevent an older REST response from overwriting a newer
   stream snapshot; a stream outage advances an activity epoch so a pre-outage
   REST callback can still apply usage totals but cannot restore stale activity.
+  The first confirmed replacement stream snapshot after an outage re-primes the
+  recent-request baseline so a historical completion does not create a false
+  busy hold, while a non-empty active request list still marks the bar busy.
   A detected stream outage forces usage and quota refreshes even with a long
   refresh interval, once per outage episode; if an outage coincides with an
   active usage or quota cycle, one follow-up per kind is queued and its due time
@@ -292,9 +314,15 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   `OpenAI exposes no quota API for Sign in with ChatGPT...` message for that
   provider. Observer classifies only those known static unsupported messages
   (and keeps transient or unrecognized provider messages as failures that mark
-  stale and retry). Unsupported connections stay listed as unavailable without
-  marking the quota snapshot stale, recording a failure reason or entering
-  reconnecting backoff; supported accounts in the same cycle stay fresh.
+  stale and retry). The MiniMax Code provider reuses `Usage API not implemented
+  for minimax-code` / `minimax-code-global` when its desktop broker lease is
+  temporarily unavailable, so those providers and messages are deliberately
+  treated as retriable failures preserving last-known quota values rather than
+  as known unsupported. Unsupported connections stay listed as unavailable
+  without marking the quota snapshot stale, recording a failure reason or
+  entering reconnecting backoff; supported accounts in the same cycle stay
+  fresh. The panel's stale-usage detail uses `usage_updated_at`, falling back
+  only to the selected period's update time, never activity `last_fetch_at`.
 
 These timing defaults are internal and are not user settings. They are chosen
 for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target after
@@ -310,9 +338,10 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   block queued HTTP work once the six physical slots are occupied.
 - Silent-stream liveness is 35 s plus the initial 2 s reconnect delay = 37 s
   from the last line, or at most 38 s including the 1 s update tick; this leaves
-  room for sequential nonzero-latency usage and quota requests inside the
-  one-minute target while 25 s heartbeats keep idle streams alive. Reconnect
-  waits cap at 20 s after repeated failures.
+  room for sequential nonzero-latency usage and bounded-parallel quota requests
+  (including a 12-account, 2 s-latency regression where all three kinds become
+  fresh within one minute) while 25 s heartbeats keep idle streams alive.
+  Reconnect waits cap at 20 s after repeated failures.
 - The stream-start and initial-valid-snapshot deadlines are both 35 s, still
   above the 25 s heartbeat interval with 10 s slack. Either deadline works with
   a capped 20 s reconnect wait, the 1 s update tick and the initial 2 s retry
@@ -325,8 +354,8 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   external conditions.
 - Automated controlled-clock checks assert fresh status within 60 s of
   reachability for delayed boot connectivity, sustained outage retry, silent
-  stream replacement (including a healthy server with nonzero sequential REST
-  and quota latency where activity, usage and quotas must all become fresh),
+  stream replacement (including a healthy server with nonzero latency and 12
+  quota accounts where activity, usage and quotas must all become fresh),
   a silent initial stream start and a silent stream after a capped reconnect
   wait scheduled just before reachability, and cover wake
   recovery with `onResume()` and with no resume callback at all. They account
@@ -533,11 +562,13 @@ old keyring entry stays blocked across recreation until a replacement store or
 an erase is confirmed, with the same fail-closed marker and persistence
 limitations as the erase tombstone. If marker persistence fails, Observer
 immediately attempts to confirm the old stored credential gone by erasing it;
-if that also fails or is unavailable it keeps the in-memory guard and an
-explicit persistent storage warning, retries marker persistence on reload if
-the filesystem recovers, and otherwise a hard restart without either persisted
+replacement login is gated until that erase or the marker is confirmed, and if
+neither can be confirmed it keeps the in-memory guard, reports a truthful
+persistent storage error, retries marker persistence on reload if the
+filesystem recovers, and otherwise a hard restart without either persisted
 guard or successful erase remains a host-storage limitation rather than a
-silent pass.
+silent pass. Erase callbacks and queued stores carry per-scope tokens so stale
+settlement cannot clear a newer guard or run an older credential store.
 Queued remembered-password lookups are dropped when a generation change
 invalidates them. Pending (non-active) mutations are coalesced to at most one
 erase followed by the newest store for that scope, preserving final ordering
@@ -575,8 +606,8 @@ termination. Password-login temporary files use bounded expiry (the 20 s host
 timeout plus one second) and are swept by the service's periodic update tick,
 the next login call, and service exit even when the subprocess callback is
 dropped; if the host stops delivering updates and never calls exit, or is
-killed before the sweep, the owner-only temporary file can remain until manual
-or OS cleanup.
+killed before the sweep, the owner-only temporary file can remain until aged
+orphan reclamation or manual/OS cleanup.
 
 HTTP and HTTPS are both accepted without a security-trade-off warning. Observer
 does not use `secret = true` settings because that requires plugin API 47 and
