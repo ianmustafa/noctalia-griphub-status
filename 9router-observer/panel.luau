@@ -47,6 +47,7 @@ local status = {
 local password = ""
 local passwordKey = 0
 local formError = ""
+local updatePasswordOpen = false
 local selected_tab = "activity"
 local selected_overview_period = "today"
 local selected_models_period = "today"
@@ -240,27 +241,37 @@ end
 
 local function renderHeader()
   local overall = tostring(status.status or "connecting")
+  local actions = {}
+  if overall == "connected" and status.auth_mode ~= "cli_token" then
+    actions[#actions + 1] = ui.button({
+      text = tr("panel.update_password"),
+      variant = "ghost",
+      glyph = "lock",
+      glyphSize = 13,
+      tooltip = tr("panel.update_password_title"),
+      onClick = "onToggleUpdatePassword",
+    })
+  end
+  actions[#actions + 1] = ui.button({
+    glyph = "settings",
+    variant = "ghost",
+    glyphSize = 15,
+    tooltip = tr("panel.settings"),
+    onClick = "onOpenSettings",
+  })
+  actions[#actions + 1] = ui.button({
+    glyph = "x",
+    variant = "ghost",
+    glyphSize = 16,
+    tooltip = tr("panel.close"),
+    onClick = "onClosePanel",
+  })
   return ui.row({ key = "observer-header", align = "center", justify = "space_between", gap = 8 }, {
     ui.row({ align = "center", gap = 8 }, {
       ui.glyph({ name = overall == "authentication_required" and "lock" or "route", size = 20, color = statusColor(overall) }),
       ui.label({ text = tr("panel.title"), fontSize = 16, fontWeight = "bold", color = "on_surface" }),
     }),
-    ui.row({ align = "center", gap = 4 }, {
-      ui.button({
-        glyph = "settings",
-        variant = "ghost",
-        glyphSize = 15,
-        tooltip = tr("panel.settings"),
-        onClick = "onOpenSettings",
-      }),
-      ui.button({
-        glyph = "x",
-        variant = "ghost",
-        glyphSize = 16,
-        tooltip = tr("panel.close"),
-        onClick = "onClosePanel",
-      }),
-    }),
+    ui.row({ align = "center", gap = 4 }, actions),
   })
 end
 
@@ -916,6 +927,57 @@ local function renderQuotasView()
   return items
 end
 
+local function renderUpdatePasswordForm()
+  if not updatePasswordOpen or status.status ~= "connected" or status.auth_mode == "cli_token" then
+    return nil
+  end
+  local rememberOn = status.remember_password ~= false
+  local children = {
+    ui.label({ text = tr("panel.update_password_title"), fontSize = 12, fontWeight = "bold", color = "on_surface" }),
+    ui.label({ text = tr("panel.update_password_hint"), fontSize = 11, color = "on_surface_variant" }),
+    ui.label({ text = tr("panel.update_password_label"), fontSize = 12, fontWeight = "medium", color = "on_surface" }),
+    ui.input({
+      key = "observer-update-password-" .. tostring(passwordKey),
+      value = "",
+      placeholder = tr("panel.update_password_placeholder"),
+      password = true,
+      focus = true,
+      enabled = true,
+      onChange = "onPasswordChange",
+      onSubmit = "onLogin",
+    }),
+    ui.row({ align = "center", gap = 8 }, {
+      ui.button({
+        text = tr("panel.update_password_submit"),
+        variant = "primary",
+        onClick = "onLogin",
+      }),
+      ui.button({
+        text = tr("panel.cancel"),
+        variant = "ghost",
+        onClick = "onCancelUpdatePassword",
+      }),
+    }),
+    ui.label({
+      text = rememberOn and tr("panel.remember_on") or tr("panel.remember_off"),
+      fontSize = 11,
+      color = "on_surface_variant",
+    }),
+  }
+  if formError ~= "" then
+    children[#children + 1] = ui.label({ text = formError, fontSize = 11, color = "error" })
+  end
+  return ui.column({
+    key = "observer-update-password-form",
+    fill = "surface_container/0.25",
+    border = "on_surface_variant/0.25",
+    borderWidth = 1,
+    radius = 8,
+    padding = 10,
+    gap = 8,
+  }, children)
+end
+
 function render()
   local overall = tostring(status.status or "connecting")
   local content = { renderHeader() }
@@ -927,6 +989,8 @@ function render()
   end
 
   if overall == "connected" then
+    local updateForm = renderUpdatePasswordForm()
+    if updateForm ~= nil then content[#content + 1] = updateForm end
     content[#content + 1] = renderTabs()
     local viewItems
     if selected_tab == "quotas" then
@@ -1052,7 +1116,25 @@ function onLogin()
   password = ""
   passwordKey = passwordKey + 1
   formError = ""
+  updatePasswordOpen = false
   noctalia.state.set(COMMAND_KEY, { action = "login", password = submitted })
+  render()
+end
+
+function onToggleUpdatePassword()
+  if status.status ~= "connected" or status.auth_mode == "cli_token" then return end
+  updatePasswordOpen = not updatePasswordOpen
+  password = ""
+  passwordKey = passwordKey + 1
+  formError = ""
+  render()
+end
+
+function onCancelUpdatePassword()
+  updatePasswordOpen = false
+  password = ""
+  passwordKey = passwordKey + 1
+  formError = ""
   render()
 end
 
@@ -1069,6 +1151,7 @@ function onClosePanel()
   password = ""
   passwordKey = passwordKey + 1
   formError = ""
+  updatePasswordOpen = false
   panel.close()
 end
 
@@ -1080,12 +1163,14 @@ function onOpen(_context)
   password = ""
   passwordKey = passwordKey + 1
   formError = ""
+  updatePasswordOpen = false
   render()
 end
 
 function onClose()
   password = ""
   formError = ""
+  updatePasswordOpen = false
 end
 
 function onIpc(event, payload)
@@ -1118,6 +1203,9 @@ end
 noctalia.state.watch(STATUS_KEY, function(value)
   if type(value) == "table" then
     status = value
+    if status.status ~= "connected" then
+      updatePasswordOpen = false
+    end
     render()
   end
 end)

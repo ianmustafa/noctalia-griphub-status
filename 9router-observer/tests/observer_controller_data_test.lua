@@ -262,6 +262,49 @@ do
   assertSecretsAbsent(h.emits, { "logout-failure-password", "logout-failure-cookie" }, "logout failure emits")
 end
 
+-- 3b. Connected password update stops the old session data and starts fresh with the new cookie.
+do
+  local h = newHarness({ config = { remember_password = true } })
+  h.controller:start()
+  h.controller:login("initial-data-password")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=initial-data-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "initial session connected")
+  local initialStream = h.streamCalls[1]
+  assertTrue(initialStream ~= nil, "initial session stream started")
+
+  assertTrue(h.controller:login("rotated-data-password"), "connected data update starts")
+  assertEqual(h.controller:getState().status, "connecting", "connected data update reports connecting")
+  assertTrue(initialStream.stopped == true, "connected update stops old stream before replacement")
+  assertEqual(#h.loginCalls, 2, "connected data update submits replacement login")
+  assertEqual(h.loginCalls[2].password, "rotated-data-password", "connected data update uses replacement password")
+
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=rotated-data-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "replacement session connected")
+  assertEqual(#h.streamCalls, 2, "connected update starts a fresh stream")
+  local replacementStreamHeaders = table.concat(h.streamCalls[2].request.headers or {}, "\n")
+  assertTrue(contains(replacementStreamHeaders, "Cookie: auth_token=rotated-data-cookie"),
+    "replacement stream uses new cookie")
+  assertTrue(not contains(replacementStreamHeaders, "initial-data-cookie"),
+    "replacement stream never uses old cookie")
+  local replacementStats = nil
+  for index = #h.httpCalls, 1, -1 do
+    local call = h.httpCalls[index]
+    if contains(call.request.url, "/api/usage/stats?period=today") then
+      replacementStats = call
+      break
+    end
+  end
+  assertTrue(replacementStats ~= nil, "connected update starts fresh usage fetch")
+  assertTrue(contains(headerText(replacementStats.request), "Cookie: auth_token=rotated-data-cookie"),
+    "replacement usage uses new cookie")
+  assertTrue(not contains(headerText(replacementStats.request), "initial-data-cookie"),
+    "replacement usage never uses old cookie")
+  for _, event in ipairs(h.emits) do
+    assertTrue(event.reason ~= "Signed out", "connected data update never logs out")
+  end
+  assertSecretsAbsent(h.emits, { "initial-data-password", "rotated-data-password", "initial-data-cookie", "rotated-data-cookie" }, "connected data update emits")
+end
+
 -- 4. CLI-token mode uses the derived token for data requests and keeps it out of published state.
 do
   local token = "b2239f2cb0eea829"

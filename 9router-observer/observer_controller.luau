@@ -101,6 +101,62 @@ function M.new(adapters)
     return result
   end
 
+  -- Mutating the keyring entry is serialized per server scope so an async
+  -- logout erase cannot race a later credential store, and a pending save
+  -- cannot land after logout's erase. Loads and non-mutating reads are not
+  -- queued.
+  local secretMutationQueues = {}
+
+  local function drainSecretQueue(scope, queue)
+    if queue.active then return end
+    local item = table.remove(queue.items, 1)
+    if item == nil then
+      secretMutationQueues[scope] = nil
+      return
+    end
+    queue.active = true
+    local completed = false
+    local function complete(result, accepted)
+      if completed then return end
+      completed = true
+      if type(item.onComplete) == "function" then
+        item.onComplete(result, accepted)
+      end
+      queue.active = false
+      drainSecretQueue(scope, queue)
+    end
+    local accepted = nil
+    local ok = pcall(function()
+      if item.kind == "store" then
+        accepted = callSecret("store", scope, item.secret, function(result)
+          complete(result, true)
+        end)
+      else
+        accepted = callSecret("erase", scope, function(result)
+          complete(result, true)
+        end)
+      end
+    end)
+    if (not ok or accepted == false) and not completed then
+      complete({ ok = false }, false)
+    end
+  end
+
+  local function enqueueSecretMutation(kind, scope, secret, onComplete)
+    local queue = secretMutationQueues[scope]
+    if queue == nil then
+      queue = { active = false, items = {} }
+      secretMutationQueues[scope] = queue
+    end
+    queue.items[#queue.items + 1] = {
+      kind = kind,
+      secret = secret,
+      onComplete = onComplete,
+    }
+    drainSecretQueue(scope, queue)
+    return true
+  end
+
   local self = {
     generation = 0,
     loginInFlight = false,
@@ -336,9 +392,7 @@ function M.new(adapters)
           if type(secretStore.store) == "function" then
             local scope = self.base_url
             local epoch = self.credential_epoch
-            local delivered = false
             local function onStored(storeResult)
-              delivered = true
               if epoch ~= self.credential_epoch or scope ~= self.base_url then return end
               if type(storeResult) == "table" and storeResult.ok == true then
                 self.credentialStored = true
@@ -353,15 +407,10 @@ function M.new(adapters)
               end
               self:emit()
             end
-            local accepted = callSecret("store", scope, password, onStored)
-            if accepted == false and not delivered and epoch == self.credential_epoch
-              and scope == self.base_url then
-              self.credentialStored = false
-              self.remembered = false
-              self.storage_status = "failed"
-              self.storage_warning = "Could not save password in the system secret store"
-              self:emit()
-            end
+            enqueueSecretMutation("store", scope, password, function(storeResult, accepted)
+              if accepted == false then storeResult = { ok = false } end
+              onStored(storeResult)
+            end)
           else
             self.remembered = false
             self.storage_status = "failed"
@@ -382,7 +431,7 @@ function M.new(adapters)
         self.storage_warning = nil
         self:clearRetry()
         if self.remember_password and self.eraseOnReject and type(secretStore.erase) == "function" then
-          callSecret("erase", self.base_url, function() end)
+          enqueueSecretMutation("erase", self.base_url, nil, function() end)
         end
         self.eraseOnReject = false
         self:setState("authentication_required", result.reason or "Authentication required")
@@ -836,9 +885,7 @@ function M.new(adapters)
     self:setState("authentication_required", "Signed out")
     self:resetData()
     if shouldErase then
-      local delivered = false
       local function onErased(result)
-        delivered = true
         if generation ~= self.generation then return end
         if not (type(result) == "table" and result.ok == true) then
           self.storage_status = "failed"
@@ -846,12 +893,10 @@ function M.new(adapters)
           self:emit()
         end
       end
-      local accepted = callSecret("erase", scope, onErased)
-      if accepted == false and not delivered and generation == self.generation then
-        self.storage_status = "failed"
-        self.storage_warning = "Could not remove the remembered password from the system secret store"
-        self:emit()
-      end
+      enqueueSecretMutation("erase", scope, nil, function(result, accepted)
+        if accepted == false then result = { ok = false } end
+        onErased(result)
+      end)
     end
     return true
   end

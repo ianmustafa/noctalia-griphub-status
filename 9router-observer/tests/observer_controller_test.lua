@@ -683,6 +683,61 @@ do
   assertEqual(explicit.loginCalls[1].password, "manual-replacement", "explicit login replaces remembered credential")
 end
 
+-- 20b. Connected password update reuses login, replaces the session and stored credential, and never logs out.
+do
+  local oldPassword = "connected-old-password"
+  local newPassword = "connected-new-password"
+  local storeCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = oldPassword },
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=connected-old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "old remembered password connected")
+
+  assertEqual(h.controller:login(""), false, "empty update is rejected")
+  assertEqual(h.controller:getState().status, "connected", "empty update keeps the connected session")
+  assertEqual(#h.loginCalls, 1, "empty update makes no login request")
+
+  assertEqual(h.controller:login(newPassword), true, "connected password update starts")
+  local connecting = h.controller:getState()
+  assertEqual(connecting.status, "connecting", "connected update reports connecting")
+  assertTrue(connecting.reason ~= "Signed out", "connected update is not a logout")
+  assertEqual(#h.loginCalls, 2, "connected update submits one fresh login")
+  assertEqual(h.loginCalls[2].base_url, "http://localhost:20128", "connected update targets configured server")
+  assertEqual(h.loginCalls[2].password, newPassword, "connected update submits replacement password")
+  assertEqual(#h.secretStoreCalls.erase, 0, "connected update does not erase before trying replacement")
+
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=connected-new-cookie" })
+  local connected = h.controller:getState()
+  assertEqual(connected.status, "connected", "successful connected update stays connected")
+  assertEqual(connected.storage_status, "pending", "successful connected update saves the replacement")
+  assertEqual(#h.secretStoreCalls.store, 1, "replacement credential stored once")
+  assertEqual(h.secretStoreCalls.store[1].scope, "http://localhost:20128", "replacement scoped to server")
+  assertEqual(storeCallbacks[1].scope, "http://localhost:20128", "replacement save scoped to server")
+  assertEqual(storeCallbacks[1].secret, newPassword, "replacement password saved")
+  storeCallbacks[1].callback({ ok = true })
+  local saved = h.controller:getState()
+  assertEqual(saved.storage_status, "saved", "replacement save recorded")
+  assertEqual(saved.remembered, true, "replacement credential remembered")
+
+  h.controller:handleSessionRejected("Session expired")
+  assertEqual(#h.loginCalls, 3, "renewal after update submits fresh login")
+  assertEqual(h.loginCalls[3].password, newPassword, "renewal uses replacement, not old password")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=connected-renewed-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "renewed replacement session connects")
+  assertEqual(#h.secretStoreCalls.store, 1, "renewal does not save replacement again")
+  assertEqual(#h.secretStoreCalls.erase, 0, "successful connected update never erases the stored credential")
+  for _, event in ipairs(h.emits) do
+    assertTrue(event.reason ~= "Signed out", "connected update never emits signed out")
+  end
+  assertSecretsAbsent(h.emits, { oldPassword, newPassword, "connected-old-cookie", "connected-new-cookie", "connected-renewed-cookie" }, "connected update state")
+end
+
 -- 21. Rotation with failed or pending storage keeps the session usable and the warning accurate.
 do
   local rotated = "rotated-secret-with-broken-keyring"
@@ -734,6 +789,152 @@ do
   assertEqual(settled.storage_status, "saved", "pending save result still applies after renewal")
   assertEqual(settled.remembered, true, "remembered set when pending save settles")
   assertEqual(settled.storage_warning, nil, "no warning after successful save")
+end
+
+-- 21b. Logout's asynchronous secret erase completes before a replacement credential is stored.
+do
+  local eraseCallbacks = {}
+  local storeCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = "race-old-stored-password" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=race-old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "race setup connected")
+
+  h.controller:logout()
+  assertEqual(h.controller:getState().status, "authentication_required", "logout starts sign out")
+  assertEqual(#eraseCallbacks, 1, "logout launches async erase")
+  assertEqual(eraseCallbacks[1].scope, "http://localhost:20128", "logout erase uses server scope")
+
+  assertEqual(h.controller:login("race-new-password"), true, "replacement login starts while erase pending")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=race-new-cookie" })
+  local waiting = h.controller:getState()
+  assertEqual(waiting.status, "connected", "replacement session connects")
+  assertEqual(waiting.storage_status, "pending", "replacement credential waits to save")
+  assertEqual(#storeCallbacks, 0, "replacement store does not race the pending logout erase")
+
+  eraseCallbacks[1].callback({ ok = true })
+  assertEqual(#storeCallbacks, 1, "replacement store starts after logout erase completes")
+  assertEqual(storeCallbacks[1].scope, "http://localhost:20128", "replacement store uses server scope")
+  assertEqual(storeCallbacks[1].secret, "race-new-password", "replacement store receives new password")
+  storeCallbacks[1].callback({ ok = true })
+  local settled = h.controller:getState()
+  assertEqual(settled.status, "connected", "settled replacement remains connected")
+  assertEqual(settled.storage_status, "saved", "settled replacement saved")
+  assertEqual(settled.remembered, true, "settled replacement remembered")
+  assertEqual(settled.storage_warning, nil, "settled replacement has no warning")
+  assertSecretsAbsent(h.emits, { "race-old-stored-password", "race-new-password", "race-old-cookie", "race-new-cookie" }, "race replacement emits")
+end
+
+-- 21c. Logout erase waits for a pending credential save, so the credential cannot land after sign out.
+do
+  local storeCallbacks = {}
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = nil },
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.controller:login("pending-before-logout-secret")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=pending-before-logout-cookie" })
+  assertEqual(#storeCallbacks, 1, "initial credential save pending")
+  assertEqual(h.controller:getState().storage_status, "pending", "initial save pending in state")
+
+  h.controller:logout()
+  assertEqual(h.controller:getState().status, "authentication_required", "logout signs out while save pending")
+  assertEqual(#eraseCallbacks, 0, "logout erase waits for pending save")
+  storeCallbacks[1].callback({ ok = true })
+  assertEqual(#eraseCallbacks, 1, "logout erase starts after pending save completes")
+  assertEqual(eraseCallbacks[1].scope, "http://localhost:20128", "logout erase keeps server scope")
+  eraseCallbacks[1].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "authentication_required", "logout remains signed out")
+  assertEqual(final.storage_status, "not_requested", "stale save result cannot mark signed-out state saved")
+  assertEqual(final.remembered, false, "logout remains not remembered")
+  assertEqual(final.storage_warning, nil, "successful ordered erase has no warning")
+  assertSecretsAbsent(h.emits, { "pending-before-logout-secret", "auth_token=pending-before-logout-cookie" }, "ordered save then logout emits")
+end
+
+-- 21d. A rejected replacement's async erase completes before a corrected credential is stored.
+do
+  local eraseCallbacks = {}
+  local storeCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = "rejected-old-stored-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=rejected-old-cookie" })
+  assertEqual(h.controller:login("rejected-wrong-secret"), true, "rejected replacement starts")
+  h.loginCalls[2].callback({ outcome = "rejected", reason = "Password rejected" })
+  assertEqual(#eraseCallbacks, 1, "rejected replacement starts async erase of old credential")
+  assertEqual(h.controller:getState().status, "authentication_required", "rejected replacement asks for correction")
+
+  assertEqual(h.controller:login("corrected-replacement-secret"), true, "corrected replacement starts")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=corrected-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "corrected replacement connects")
+  assertEqual(#storeCallbacks, 0, "corrected save waits for rejected erase")
+  eraseCallbacks[1].callback({ ok = true })
+  assertEqual(#storeCallbacks, 1, "corrected save starts after rejected erase completes")
+  assertEqual(storeCallbacks[1].secret, "corrected-replacement-secret", "corrected save uses corrected password")
+  storeCallbacks[1].callback({ ok = true })
+  assertEqual(h.controller:getState().storage_status, "saved", "corrected save settles")
+  assertSecretsAbsent(h.emits, { "rejected-old-stored-secret", "rejected-wrong-secret", "corrected-replacement-secret", "rejected-old-cookie", "corrected-cookie" }, "rejected then corrected emits")
+end
+
+-- 21e. A failed logout erase still releases the queue so a later replacement save runs and settles cleanly.
+do
+  local storeCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    loadResult = { ok = true, secret = "failed-erase-old-secret" },
+    eraseResult = { ok = false, error = "keyring locked" },
+    storeHandler = function(scope, secret, callback)
+      storeCallbacks[#storeCallbacks + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=failed-erase-old-cookie" })
+  h.controller:logout()
+  assertEqual(h.controller:getState().storage_status, "failed", "logout erase failure is visible")
+  assertEqual(#storeCallbacks, 0, "no replacement save before logout")
+  h.controller:login("failed-erase-new-secret")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=failed-erase-new-cookie" })
+  assertEqual(#storeCallbacks, 1, "replacement save runs after failed logout erase")
+  assertEqual(storeCallbacks[1].secret, "failed-erase-new-secret", "replacement save uses new password")
+  storeCallbacks[1].callback({ ok = true })
+  local settled = h.controller:getState()
+  assertEqual(settled.status, "connected", "replacement remains connected after previous erase failure")
+  assertEqual(settled.storage_status, "saved", "replacement save settles")
+  assertEqual(settled.storage_warning, nil, "previous erase failure warning is cleared by new session")
+  assertSecretsAbsent(h.emits, { "failed-erase-old-secret", "failed-erase-new-secret", "failed-erase-old-cookie", "failed-erase-new-cookie", "keyring locked" }, "failed erase queue emits")
 end
 
 -- 22. Server changes retry when unreachable, stop on rejection, and never follow redirects.

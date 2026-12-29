@@ -88,6 +88,15 @@ plugin data directory rather than argv.
 Session rejection (for example HTTP 401/403 from an authenticated request) starts
 a fresh login with the current remembered password when one is available. If it
 is unavailable, Observer asks for a password instead of inventing credentials.
+9Router 0.6.5 does not revoke existing session cookies/JWTs when the dashboard
+password is rotated, so a connected Observer can keep working on its old
+session. In connected password mode, the panel header offers an explicit
+**Update sign-in password** control with a masked input. It reuses the normal
+fresh-login path without logging out first, replaces the in-memory session
+cookie and (when remembering is enabled) saves the replacement under the same
+server scope, and leaves Monitor-derived settings untouched. A rejected update
+clears the stale stored credential and asks for correction instead of falling
+back to the old cookie or password.
 Transport failures are treated as connection problems: the session stays in
 `connection_error` rather than `authentication_required`, and periodic service
 updates retry with short bounded backoff (2 seconds initially, doubling and
@@ -341,7 +350,11 @@ included in rendered UI, published plugin state, logs, tests or diagnostics.
 Observer does not persist the login cookie; a remembered password is optional
 and lives only in the system secret store outside Monitor's keyring entries.
 Logging out clears the in-memory session and the remembered password for the
-configured server when present.
+configured server when present. Secret-store writes and erases are serialized
+per server scope, so an asynchronous logout erase completes before a later
+credential save and a pending save cannot land after logout. If the host never
+delivers a callback for a secret-store mutation, later mutations for that scope
+wait rather than racing.
 
 HTTP and HTTPS are both accepted without a security-trade-off warning. Observer
 does not use `secret = true` settings because that requires plugin API 47 and
