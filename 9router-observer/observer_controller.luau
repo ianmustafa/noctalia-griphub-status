@@ -544,6 +544,7 @@ function M.new(adapters)
     pendingAuthOp = nil,
     pendingSecretOp = nil,
     pendingAuthRestart = false,
+    pendingAuthRestartExplicit = false,
     active_auth_ops = {},
     active_auth_count = 0,
     unconfirmed_auth_ops = {},
@@ -792,7 +793,8 @@ function M.new(adapters)
     if scope ~= self.base_url then return end
     if self.currentPassword ~= pending.password then return end
     self.loginInFlight = false
-    self:startLogin(pending.password, self.generation, pending.manual)
+    self.loginInFlightManual = false
+    self:startLogin(pending.password, self.generation, pending.manual, pending.explicit == true)
   end
 
   function self:dropQueuedSecretLoads()
@@ -999,11 +1001,13 @@ function M.new(adapters)
     end
   end
 
-  function self:startLogin(password, generation, manual)
+  function self:startLogin(password, generation, manualCredential, explicitRequest)
     if pendingReplacementLogins[self.base_url] ~= nil then
       self.loginInFlight = false
+      self.loginInFlightManual = false
       self.pendingAuthAt = nil
       self.pendingAuthRestart = false
+      self.pendingAuthRestartExplicit = false
       self.pendingAuthOp = nil
       self:waitForReplacementGuard()
       return
@@ -1011,25 +1015,32 @@ function M.new(adapters)
     local rateDeadline = self:rateLimitDeadline(self.base_url)
     if rateDeadline ~= nil then
       self.loginInFlight = false
+      self.loginInFlightManual = false
       self.pendingAuthAt = nil
       self.pendingAuthRestart = false
+      self.pendingAuthRestartExplicit = false
       self.pendingAuthOp = nil
       self:setState("connection_error", rateLimitReason[self.base_url] or "Too many login attempts; try again later")
       self.retry_at = rateDeadline
       return
     end
     self.loginInFlight = true
-    self.loginInFlightManual = manual == true
+    -- Request origin (explicit validated user replacement) is distinct from
+    -- password provenance (`manualCredential`) used for reserved-slot retries.
+    self.loginInFlightManual = explicitRequest == true
     self.pendingAuthAt = nil
     if type(login) ~= "function" then
       self.loginInFlight = false
+      self.loginInFlightManual = false
       self:setState("connection_error", "Login is unavailable")
       return
     end
-    local op = self:reserveAuthOp("login", false, manual == true)
+    local op = self:reserveAuthOp("login", false, manualCredential == true)
     if op == nil then
       self.loginInFlight = false
+      self.loginInFlightManual = false
       self.pendingAuthRestart = true
+      self.pendingAuthRestartExplicit = explicitRequest == true
       self:setState("connecting", "Waiting to retry sign in")
       return
     end
@@ -1078,14 +1089,10 @@ function M.new(adapters)
       self.pendingAuthAt = nil
       local outcome = type(result) == "table" and result.outcome or "connection_error"
       if outcome == "success" and type(result.cookie) == "string" and result.cookie ~= "" then
-        local forwardedSuccess = type(self.forwardTrial) == "table"
-          and self.forwardTrial.scope == loginScope
-          and self.forwardTrial.password == password
         self.preLoginCredential = nil
         self.forwardTrial = nil
         self.loginInFlightManual = false
         rejectedTrialReasons[loginScope] = nil
-        if forwardedSuccess then bumpReplacementToken(loginScope) end
         self.sessionCookie = result.cookie
         self.eraseOnReject = true
         local existingDeadline = rateLimitedUntil[loginScope]
@@ -1522,6 +1529,7 @@ function M.new(adapters)
     self.pendingAuthOp = nil
     self.pendingSecretOp = nil
     self.pendingAuthRestart = false
+    self.pendingAuthRestartExplicit = false
     self.sessionCookie = nil
     self.currentPassword = nil
     self.currentPasswordManual = false
@@ -1658,6 +1666,11 @@ function M.new(adapters)
       if generation ~= self.generation then return end
       if not self.remember_password or self.auth_mode ~= "password" then return end
       if self.forwardTrial ~= trial or trial.scope ~= self.base_url then return end
+      if type(trial.token) ~= "number" then
+        -- Bind this trial's credential identity/saved state from trial start
+        -- so older pending save callbacks cannot mark or suppress this one.
+        trial.token = bumpReplacementToken(self.base_url)
+      end
       self.currentPassword = trial.password
       self.currentPasswordManual = trial.manual == true
       self.credentialStored = false
@@ -1668,7 +1681,7 @@ function M.new(adapters)
       -- No superseded marker/erase guard and no new-server keyring lookup are
       -- used for this trial: the remembered A credential is tried first, and
       -- failure leaves B's own stored credential safely untouched.
-      self:startLogin(trial.password, generation, self.currentPasswordManual)
+      self:startLogin(trial.password, generation, self.currentPasswordManual, false)
       return
     end
 
@@ -1758,11 +1771,12 @@ function M.new(adapters)
       end
       if settled then
         pendingReplacementLogins[self.base_url] = nil
-        self:startLogin(self.currentPassword, generation, self.currentPasswordManual)
+        self:startLogin(self.currentPassword, generation, self.currentPasswordManual, false)
       else
         pendingReplacementLogins[self.base_url] = {
           password = self.currentPassword,
           manual = self.currentPasswordManual,
+          explicit = false,
           token = guardToken,
         }
         self:waitForReplacementGuard()
@@ -1819,7 +1833,7 @@ function M.new(adapters)
               self.storage_status = "saved"
               self.currentPassword = result.secret
               self.currentPasswordManual = false
-              self:startLogin(result.secret, generation, false)
+              self:startLogin(result.secret, generation, false, false)
               return
             end
             self:setUnconfigured("Enter a password to connect")
@@ -1939,6 +1953,7 @@ function M.new(adapters)
     self:stopDataSession()
     self.loginInFlight = true
     self.pendingAuthRestart = false
+    self.pendingAuthRestartExplicit = false
     self.pendingAuthOp = nil
     self.pendingSecretOp = nil
     self.currentPassword = password
@@ -1964,11 +1979,12 @@ function M.new(adapters)
     end
     if settled then
       pendingReplacementLogins[self.base_url] = nil
-      self:startLogin(password, generation, true)
+      self:startLogin(password, generation, true, true)
     else
       pendingReplacementLogins[self.base_url] = {
         password = password,
         manual = true,
+        explicit = true,
         token = guardToken,
       }
       self.loginInFlight = false
@@ -1999,9 +2015,11 @@ function M.new(adapters)
     end
     if type(self.currentPassword) == "string" and self.currentPassword ~= "" then
       local manual = self.currentPasswordManual == true
+      local explicit = self.pendingAuthRestartExplicit == true
       if not self:canReserveAuthOp("login", manual) then return false end
       self.pendingAuthRestart = false
-      self:startLogin(self.currentPassword, self.generation, manual)
+      self.pendingAuthRestartExplicit = false
+      self:startLogin(self.currentPassword, self.generation, manual, explicit)
       return true
     end
     if self.remember_password and not self:canReserveAuthOp("secret", false) then return false end
@@ -2021,6 +2039,7 @@ function M.new(adapters)
     self.sessionCookie = nil
     self:clearRetry()
     self.pendingAuthRestart = true
+    self.pendingAuthRestartExplicit = false
     self:maybeRunPendingAuthOp()
     return true
   end
@@ -2078,7 +2097,7 @@ function M.new(adapters)
     self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
-    self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true)
+    self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true, false)
     return true
   end
 
@@ -2096,7 +2115,7 @@ function M.new(adapters)
     self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
-    self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true)
+    self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true, false)
     return true
   end
 
@@ -2141,7 +2160,7 @@ function M.new(adapters)
       self:dropQueuedSecretLoads()
       local generation = self.generation
       self.sessionCookie = nil
-      self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true)
+      self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true, false)
       return true
     end
     return self:initialize()

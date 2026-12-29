@@ -5169,4 +5169,106 @@ do
   end
 end
 
+-- 44. Forwarded-trial saved-state identity starts at trial start, and
+-- automatic renewal of a manual-provenance password remains automatic origin.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+  local C = "http://c.example:20128"
+
+  -- Older A->B store completing after C->B login starts but before its result
+  -- must not mark the newer trial credential stored or suppress its save.
+  do
+    local stored = { [A] = "order-a-secret", [C] = "order-c-secret" }
+    local storeCalls = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+      now = 100,
+      files = {},
+      dataDir = "/data/observer-forward-trial-identity-order-test",
+      loadHandler = function(scope, callback)
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=order-a-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=order-b-a-cookie" })
+    assertEqual(#storeCalls, 1, "A->B pending store started")
+    assertEqual(storeCalls[1].secret, "order-a-secret", "A->B pending store holds A credential")
+
+    h.settings.base_url = C
+    h.controller:onConfigChanged()
+    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=order-c-cookie" })
+    assertEqual(h.controller:getState().storage_status, "saved", "C remembered confirmed")
+
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 4, "C->B trial login starts")
+    assertEqual(h.loginCalls[4].password, "order-c-secret", "C->B trial uses C credential")
+    -- Old A->B save completes before the newer trial login result arrives.
+    storeCalls[1].callback({ ok = true })
+    local duringTrial = h.controller:getState()
+    assertEqual(duringTrial.status, "connecting", "newer C->B trial remains connecting")
+    assertEqual(duringTrial.storage_status, "not_requested",
+      "old A->B completion cannot mark newer trial credential stored")
+    assertEqual(duringTrial.remembered, false, "old A->B completion cannot mark newer trial remembered")
+
+    h.loginCalls[4].callback({ outcome = "success", cookie = "auth_token=order-b-c-cookie" })
+    assertEqual(#storeCalls, 2, "newer C->B success still starts its own save")
+    assertEqual(storeCalls[2].scope, B, "newer save scope B")
+    assertEqual(storeCalls[2].secret, "order-c-secret", "newer save stores C credential")
+    local pendingNewer = h.controller:getState()
+    assertEqual(pendingNewer.storage_status, "pending", "newer C->B save remains pending")
+    storeCalls[2].callback({ ok = true })
+    assertEqual(h.controller:getState().storage_status, "saved", "newer C->B save completes")
+  end
+
+  -- Automatic renewal of a password originally entered manually is still an
+  -- automatic request origin; an explicit validated replacement supersedes it.
+  do
+    local h = newHarness({
+      config = config({ remember_password = true }),
+      now = 200,
+      files = {},
+      dataDir = "/data/observer-manual-provenance-renewal-test",
+      storeHandler = function(scope, secret, callback)
+        callback({ ok = true })
+        return true
+      end,
+    })
+    h.controller:start()
+    assertTrue(h.controller:login("manual-origin-secret"), "manual login accepted")
+    assertEqual(#h.loginCalls, 1, "manual login dispatched")
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=manual-origin-cookie" })
+    assertEqual(h.controller:getState().status, "connected", "manual login connects")
+    -- Session rejection starts automatic renewal using the manual-provenance
+    -- password; this request origin is automatic.
+    assertTrue(h.controller:handleSessionRejected("Session expired"), "automatic renewal starts")
+    assertEqual(#h.loginCalls, 2, "renewal login dispatched")
+    assertEqual(h.loginCalls[2].password, "manual-origin-secret", "renewal reuses manual-provenance password")
+    assertTrue(h.controller:login("validated-replacement-secret"),
+      "explicit validated replacement supersedes automatic renewal")
+    assertEqual(#h.loginCalls, 3, "replacement login dispatched over renewal")
+    assertEqual(h.loginCalls[3].password, "validated-replacement-secret", "replacement uses new password")
+    -- Stale renewal callback cannot mutate the superseded replacement attempt.
+    h.loginCalls[2].callback({ outcome = "rejected", reason = "stale renewal rejection" })
+    assertEqual(h.controller:getState().status, "connecting",
+      "stale automatic renewal rejection cannot refuse replacement")
+    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=renewal-replacement-cookie" })
+    local final = h.controller:getState()
+    assertEqual(final.status, "connected", "replacement connects")
+    assertEqual(final.storage_status, "saved", "replacement credential saved")
+    assertEqual(#h.secretStoreCalls.store, 2, "original manual and replacement saves only")
+    assertEqual(h.secretStoreCalls.store[2].secret, "validated-replacement-secret",
+      "replacement password stored, not stale renewal")
+  end
+end
+
 print("observer controller setup and auth state tests passed")
