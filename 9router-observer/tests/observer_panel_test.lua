@@ -520,6 +520,35 @@ local staleQuotaText = allText(rendered)
 assertTrue(staleQuotaText:find("Gemini (5h)", 1, true) ~= nil, "stale last-known quota value visible")
 assertTrue(staleQuotaText:find("Stale", 1, true) ~= nil, "stale account marked stale")
 
+-- Reconnecting hides busy/active activity even before activity itself is stale.
+resetOutputs()
+local reconnectingFreshState = {
+  status = "connected", base_url = "https://vps.example:20128",
+  auth_mode = "password", remember_password = false, show_model_label = true,
+  busy = true, display_model = "antigravity/claude-sonnet",
+  last_model = "antigravity/claude-sonnet", last_provider = "antigravity",
+  last_timestamp = recentIso, last_fetch_at = os.time(),
+  activity_available = true, activity_freshness = "fresh",
+  active_requests = {
+    { model = "claude-sonnet", provider = "antigravity", account = "work", count = 2 },
+  },
+  recent_requests = {},
+  period_totals = {}, models_usage = {},
+  usage_freshness = "fresh",
+  quotas_available = false, quotas_freshness = "unavailable", quotas = {},
+  reconnecting = true,
+}
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(reconnectingFreshState)
+if findButton(rendered, "Activity") then click(findButton(rendered, "Activity")) end
+local reconnectingFreshText = allText(rendered)
+assertTrue(reconnectingFreshText:find("Reconnecting…", 1, true) ~= nil,
+  "panel shows reconnecting state")
+assertTrue(reconnectingFreshText:find("Request in flight", 1, true) == nil,
+  "reconnecting panel does not show busy activity")
+assertTrue(reconnectingFreshText:find("ACTIVE NOW", 1, true) == nil,
+  "reconnecting panel hides active request list")
+
 click(findButton(rendered, "Activity"))
 local recoveredStatus = {
   status = "connected", base_url = "https://vps.example:20128",

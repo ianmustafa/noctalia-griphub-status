@@ -264,8 +264,12 @@ assertTrue(not contains(staleTip, "Request in flight"), "stale tooltip does not 
 local reconnectingFresh = apply({
   status = "connected",
   base_url = "https://vps.example:20128",
-  busy = false,
-  last_model = "antigravity/claude-sonnet",
+  busy = true,
+  display_model = "openai/gpt-5",
+  last_model = "openai/gpt-5",
+  last_provider = "openai",
+  active_requests = { { model = "openai/gpt-5", provider = "openai", count = 1 } },
+  recent_requests = {},
   activity_available = true,
   activity_freshness = "fresh",
   show_model_label = true,
@@ -274,8 +278,14 @@ local reconnectingFresh = apply({
   reconnecting = true,
 })
 assertEqual(reconnectingFresh.glyph, "cloud-off", "reconnecting remote keeps offline glyph")
+assertEqual(reconnectingFresh.glyphColor, "on_surface_variant", "reconnecting glyph is muted")
 assertEqual(reconnectingFresh.color, "on_surface_variant", "reconnecting remote text is muted")
 assertEqual(reconnectingFresh.text, "Reconnecting…", "reconnecting remote shows compact indicator even before activity goes stale")
+local reconnectingFreshTip = tooltipText()
+assertTrue(contains(reconnectingFreshTip, "Status: Reconnecting…"), "reconnecting tooltip reports status")
+assertTrue(contains(reconnectingFreshTip, "Last model: openai/gpt-5"), "reconnecting tooltip keeps last model")
+assertTrue(not contains(reconnectingFreshTip, "Request in flight"),
+  "reconnecting tooltip does not present busy activity as live")
 
 local staleNoReconnect = apply({
   status = "connected",

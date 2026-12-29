@@ -238,6 +238,57 @@ do
   assertEqual(recovered.busy, true, "recovered active request is live again")
 end
 
+-- 1b. A network outage with a silent stream and failing REST checks stays
+-- reconnecting across the stream liveness deadline while stale activity clears.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 5 } })
+  h.decoded["stream-initial"] = {
+    activeRequests = { { model = "claude-sonnet", provider = "antigravity", count = 1 } },
+    recentRequests = {
+      { model = "claude-sonnet", provider = "antigravity", timestamp = "2026-12-28T10:00:00Z" },
+    },
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  respondStatsCycle(h, usagePayload(1))
+  respondEmptyQuotas(h)
+  local firstStream = h.streamCalls[1]
+  sendStreamFrame(firstStream, "stream-initial")
+
+  local function failPending()
+    local pending = {}
+    for _, call in ipairs(h.httpCalls) do
+      if not call.done then pending[#pending + 1] = call end
+    end
+    for _, call in ipairs(pending) do
+      call.done = true
+      call.callback({ ok = false, status = 0, body = "" })
+    end
+    return #pending
+  end
+
+  h.setNow(1030)
+  h.data:update()
+  assertTrue(failPending() > 0, "due offline checks started")
+  assertEqual(h.data:snapshot().reconnecting, true, "failed checks report reconnecting immediately")
+  assertEqual(h.data:snapshot().activity_freshness, "fresh", "activity awaits its liveness deadline")
+
+  local clearedAt = nil
+  for t = 1031, 1120 do
+    h.setNow(t)
+    h.data:update()
+    failPending()
+    local s = h.data:snapshot()
+    assertEqual(s.reconnecting, true, "outage stays reconnecting at second " .. tostring(t))
+    if s.activity_freshness == "stale" and clearedAt == nil then
+      clearedAt = t
+      assertEqual(s.busy, false, "stale activity is not shown as busy")
+      assertEqual(#s.active_requests, 0, "stale active requests are cleared")
+      assertEqual(s.last_model, "claude-sonnet", "last model is preserved as stale last-known")
+    end
+  end
+  assertTrue(clearedAt ~= nil and clearedAt > 1050, "silent stream becomes stale after deadline")
+end
+
 -- 2. Usage freshness is independent, missing callbacks are replaced after the
 -- request watchdog, retries are paced, and superseded responses cannot apply.
 do
