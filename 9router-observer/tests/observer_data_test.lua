@@ -742,4 +742,109 @@ do
   assertEqual(state.busy, false, "clamped settings keep fresh state idle")
 end
 
+-- 11. Snapshots deep-isolate nested tables from live state and other snapshots.
+do
+  local statsJson = "snapshot-stats"
+  local streamJson = "snapshot-stream"
+  local streamJson2 = "snapshot-stream-2"
+  local providersJson = "snapshot-providers"
+  local quotaJson = "snapshot-quota"
+  local h = newHarness({
+    now = 500,
+    decodeTable = {
+      ['["openai"]'] = { "openai" },
+      [streamJson] = {
+        activeRequests = { { model = "active-1", provider = "openai", account = "work", count = 1 } },
+        recentRequests = {
+          { model = "recent-1", provider = "openai", timestamp = "2026-12-28T10:00:00Z",
+            promptTokens = 10, completionTokens = 5, cachedTokens = 1, cost = 0.01, status = "ok" },
+        },
+      },
+      [streamJson2] = {
+        activeRequests = { { model = "active-2", provider = "openai", account = "work", count = 1 } },
+        recentRequests = {
+          { model = "recent-2", provider = "openai", timestamp = "2026-12-28T10:01:00Z",
+            promptTokens = 20, completionTokens = 6, status = "ok" },
+        },
+      },
+      [statsJson] = {
+        totalRequests = 5, totalCost = 1.5, totalPromptTokens = 100,
+        totalCompletionTokens = 20, totalCachedTokens = 5,
+        activeRequests = {}, recentRequests = {},
+        byModel = {
+          ["model-key"] = { rawModel = "model-name", provider = "openai", requests = 5,
+            promptTokens = 100, completionTokens = 20, cachedTokens = 5, cost = 1.5,
+            lastUsed = "2026-12-28T10:00:00Z" },
+        },
+      },
+      [providersJson] = {
+        connections = { { id = "conn-a", provider = "openai", name = "Conn A", isActive = true } },
+      },
+      [quotaJson] = {
+        plan = "Pro",
+        quotas = {
+          quota_1 = { displayName = "Quota One", used = 30, total = 100,
+            remainingPercentage = 70, resetAt = "2026-12-30T00:00:00Z" },
+        },
+      },
+    },
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+  stream.onLine("event: activity")
+  stream.onLine('data: ["openai"]')
+  stream.onLine("")
+  stream.onLine("data: " .. streamJson)
+  stream.onLine("")
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/stats?period=today" end)[1]
+    .call.callback({ ok = true, status = 200, body = statsJson })
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1]
+    .call.callback({ ok = true, status = 200, body = providersJson })
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/conn-a" end)[1]
+    .call.callback({ ok = true, status = 200, body = quotaJson })
+
+  local snap1 = h.data:snapshot()
+  assertEqual(snap1.period_totals.today.requests, 5, "snapshot has period totals")
+  assertEqual(snap1.models_usage.today[1].requests, 5, "snapshot has model usage")
+  assertEqual(snap1.active_requests[1].model, "active-1", "snapshot has active request")
+  assertEqual(snap1.recent_requests[1].model, "recent-1", "snapshot has recent request")
+  assertEqual(snap1.quotas[1].quotas[1].used, 30, "snapshot has quota row")
+  assertEqual(snap1.period_freshness.today, "fresh", "snapshot has period freshness")
+
+  snap1.period_totals.today.requests = 999
+  snap1.period_totals.extra = { requests = 1 }
+  snap1.models_usage.today[1].requests = 888
+  snap1.models_usage.extra = {}
+  snap1.active_requests[1].model = "mutated-active"
+  snap1.recent_requests[1].model = "mutated-recent"
+  snap1.active_providers[1] = "mutated-provider"
+  table.insert(snap1.active_providers, "extra-provider")
+  snap1.quotas[1].name = "Mutated Conn"
+  snap1.quotas[1].quotas[1].used = 777
+  snap1.period_freshness.today = "mutated"
+
+  local snap2 = h.data:snapshot()
+  assertEqual(snap2.period_totals.today.requests, 5, "snapshot totals mutation does not reach live state")
+  assertNil(snap2.period_totals.extra, "snapshot map key addition does not reach live state")
+  assertEqual(snap2.models_usage.today[1].requests, 5, "snapshot model mutation does not reach live state")
+  assertNil(snap2.models_usage.extra, "snapshot models map key addition does not reach live state")
+  assertEqual(snap2.active_requests[1].model, "active-1", "snapshot active list mutation does not reach live state")
+  assertEqual(snap2.recent_requests[1].model, "recent-1", "snapshot recent list mutation does not reach live state")
+  assertEqual(snap2.active_providers[1], "openai", "snapshot provider mutation does not reach live state")
+  assertEqual(#snap2.active_providers, 1, "snapshot provider list length is isolated")
+  assertEqual(snap2.quotas[1].name, "Conn A", "snapshot quota entry mutation does not reach live state")
+  assertEqual(snap2.quotas[1].quotas[1].used, 30, "snapshot quota row mutation does not reach live state")
+  assertEqual(snap2.period_freshness.today, "fresh", "snapshot freshness mutation does not reach live state")
+
+  local beforeUpdate = h.data:snapshot()
+  stream.onLine("data: " .. streamJson2)
+  stream.onLine("")
+  local latest = h.data:snapshot()
+  assertEqual(latest.active_requests[1].model, "active-2", "later stream frame updates live active request")
+  assertEqual(latest.recent_requests[1].model, "recent-2", "later stream frame updates live recent request")
+  assertEqual(beforeUpdate.active_requests[1].model, "active-1", "earlier snapshot keeps its active request")
+  assertEqual(beforeUpdate.recent_requests[1].model, "recent-1", "earlier snapshot keeps its recent request")
+  assertEqual(snap2.active_requests[1].model, "active-1", "other snapshot remains isolated from live updates")
+end
+
 print("observer data tests passed")

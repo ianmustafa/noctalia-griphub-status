@@ -44,21 +44,153 @@ local function round4(value)
   return math.floor((finite(value) or 0) * 10000 + 0.5) / 10000
 end
 
-local function deepCopy(value)
-  if type(value) ~= "table" then return value end
-  local result = {}
-  for key, nested in pairs(value) do result[key] = deepCopy(nested) end
-  return result
+-- Structured snapshot copies keep every nested table isolated without the
+-- per-field recursive Lua calls of a generic deepCopy (each Lua call hits the
+-- host CPU-budget interrupt hook).
+local function copyActiveRequests(items)
+  local out = {}
+  if type(items) ~= "table" then return out end
+  for index = 1, #items do
+    local item = items[index]
+    if type(item) == "table" then
+      out[index] = {
+        id = item.id,
+        model = item.model,
+        provider = item.provider,
+        account = item.account,
+        count = item.count,
+        duration_ms = item.duration_ms,
+        started_at = item.started_at,
+      }
+    end
+  end
+  return out
 end
 
--- Snapshots own their top-level containers so later key additions or
--- replacements cannot leak into an already published snapshot. Entry tables
--- stored inside those containers are treated as immutable once created.
-local function shallowCopyTable(value)
-  if type(value) ~= "table" then return value end
-  local result = {}
-  for key, entry in pairs(value) do result[key] = entry end
-  return result
+local function copyRecentRequests(items)
+  local out = {}
+  if type(items) ~= "table" then return out end
+  for index = 1, #items do
+    local item = items[index]
+    if type(item) == "table" then
+      out[index] = {
+        model = item.model,
+        provider = item.provider,
+        timestamp = item.timestamp,
+        status = item.status,
+        prompt_tokens = item.prompt_tokens,
+        completion_tokens = item.completion_tokens,
+        cached_tokens = item.cached_tokens,
+        cost = item.cost,
+      }
+    end
+  end
+  return out
+end
+
+local function copyStringList(items)
+  local out = {}
+  if type(items) ~= "table" then return out end
+  for index = 1, #items do out[index] = items[index] end
+  return out
+end
+
+local function copyScalarMap(map)
+  local out = {}
+  if type(map) ~= "table" then return out end
+  for key, value in pairs(map) do out[key] = value end
+  return out
+end
+
+local function copyPeriodTotals(map)
+  local out = {}
+  if type(map) ~= "table" then return out end
+  for period, totals in pairs(map) do
+    if type(totals) == "table" then
+      out[period] = {
+        requests = totals.requests,
+        cost = totals.cost,
+        prompt_tokens = totals.prompt_tokens,
+        completion_tokens = totals.completion_tokens,
+        cached_tokens = totals.cached_tokens,
+      }
+    else
+      out[period] = totals
+    end
+  end
+  return out
+end
+
+local function copyModelsUsage(map)
+  local out = {}
+  if type(map) ~= "table" then return out end
+  for period, models in pairs(map) do
+    local copied = {}
+    if type(models) == "table" then
+      for index = 1, #models do
+        local model = models[index]
+        if type(model) == "table" then
+          copied[index] = {
+            key = model.key,
+            model = model.model,
+            provider = model.provider,
+            requests = model.requests,
+            prompt_tokens = model.prompt_tokens,
+            completion_tokens = model.completion_tokens,
+            cached_tokens = model.cached_tokens,
+            cost = model.cost,
+            last_used = model.last_used,
+          }
+        end
+      end
+    end
+    out[period] = copied
+  end
+  return out
+end
+
+local function copyQuotaRows(rows)
+  local out = {}
+  if type(rows) ~= "table" then return out end
+  for index = 1, #rows do
+    local quota = rows[index]
+    if type(quota) == "table" then
+      out[index] = {
+        id = quota.id,
+        display_name = quota.display_name,
+        used = quota.used,
+        total = quota.total,
+        remaining_percentage = quota.remaining_percentage,
+        reset_at = quota.reset_at,
+        unlimited = quota.unlimited,
+      }
+    end
+  end
+  return out
+end
+
+local function copyQuotas(entries)
+  local out = {}
+  if type(entries) ~= "table" then return out end
+  for index = 1, #entries do
+    local entry = entries[index]
+    if type(entry) == "table" then
+      out[index] = {
+        id = entry.id,
+        provider = entry.provider,
+        name = entry.name,
+        plan = entry.plan,
+        available = entry.available,
+        freshness = entry.freshness,
+        stale = entry.stale,
+        order = entry.order,
+        prov_order = entry.prov_order,
+        quotas = copyQuotaRows(entry.quotas),
+        updated_at = entry.updated_at,
+      }
+    end
+  end
+  return out
 end
 
 local function freshState()
@@ -680,21 +812,21 @@ function M.new(adapters)
       last_provider = state.last_provider,
       last_timestamp = state.last_timestamp,
       last_fetch_at = state.last_fetch_at,
-      active_requests = shallowCopyTable(state.active_requests),
-      recent_requests = shallowCopyTable(state.recent_requests),
-      active_providers = shallowCopyTable(state.active_providers),
+      active_requests = copyActiveRequests(state.active_requests),
+      recent_requests = copyRecentRequests(state.recent_requests),
+      active_providers = copyStringList(state.active_providers),
       activity_available = state.activity_available,
       activity_freshness = state.activity_freshness,
       activity_updated_at = state.activity_updated_at,
       activity_reason = state.activity_reason,
-      period_totals = shallowCopyTable(state.period_totals),
-      models_usage = shallowCopyTable(state.models_usage),
-      period_freshness = shallowCopyTable(state.period_freshness),
-      period_updated_at = shallowCopyTable(state.period_updated_at),
+      period_totals = copyPeriodTotals(state.period_totals),
+      models_usage = copyModelsUsage(state.models_usage),
+      period_freshness = copyScalarMap(state.period_freshness),
+      period_updated_at = copyScalarMap(state.period_updated_at),
       usage_freshness = state.usage_freshness,
       usage_updated_at = state.usage_updated_at,
       usage_reason = state.usage_reason,
-      quotas = shallowCopyTable(state.quotas),
+      quotas = copyQuotas(state.quotas),
       quotas_available = state.quotas_available,
       quotas_freshness = state.quotas_freshness,
       quota_fetched_at = state.quota_fetched_at,
@@ -927,7 +1059,7 @@ function M.new(adapters)
         local previous = previousById[entry.id]
         if type(previous) == "table" and previous.available == true then
           entry.plan = tostring(previous.plan or "")
-          entry.quotas = deepCopy(previous.quotas or {})
+          entry.quotas = copyQuotaRows(previous.quotas or {})
           entry.available = true
           entry.freshness = "stale"
           entry.stale = true
