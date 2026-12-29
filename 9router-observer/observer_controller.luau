@@ -1430,7 +1430,16 @@ function M.new(adapters)
           self.storage_warning = guardedStorageWarning(true,
             failedSaveScopes[self.base_url] == true or guardWriteFailedScopes[self.base_url] == true, nil)
         end
-        if forwardedRejected then restoreCommittedIdentity() end
+        if forwardedRejected then
+          restoreCommittedIdentity()
+          local eraseGuard = failedEraseScopes[self.base_url] == true
+          local saveGuard = failedSaveScopes[self.base_url] == true
+            or guardWriteFailedScopes[self.base_url] == true
+          if eraseGuard or saveGuard then
+            self.storage_status = "failed"
+            self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+          end
+        end
         self:clearRetry()
         -- A rejected forwarded trial must never erase a preserved prior
         -- credential/keyring entry, even if that prior save just restored
@@ -1665,6 +1674,22 @@ function M.new(adapters)
 
     if rejectedTrialReasons[self.base_url] ~= nil then
       self:clearRetry()
+      local eraseGuard = failedEraseScopes[self.base_url] == true
+      local saveGuard = failedSaveScopes[self.base_url] == true
+        or guardWriteFailedScopes[self.base_url] == true
+      local storedToken = scopeStoredTokens[self.base_url]
+      local committedToken = scopeReplacementToken[self.base_url]
+      if self.remember_password and storedToken ~= nil
+        and committedToken ~= nil and storedToken == committedToken then
+        self.credentialStored = true
+        self.remembered = true
+        self.storage_status = "saved"
+        self.storage_warning = nil
+      end
+      if eraseGuard or saveGuard then
+        self.storage_status = "failed"
+        self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+      end
       self:setState("authentication_required", rejectedTrialReasons[self.base_url])
       return
     end
@@ -1728,7 +1753,7 @@ function M.new(adapters)
     self.forwardTrial = authorizedTrial
     if authorizedTrial ~= nil then
       local trial = authorizedTrial
-      if scopeGuard then
+      if scopeGuard and retainedForwardTrial == nil then
         self.forwardTrial = nil
         self.guardBlockedLookupScope = self.base_url
         self.storage_status = "failed"

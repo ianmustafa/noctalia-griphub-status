@@ -5498,4 +5498,155 @@ do
   assertEqual(#h.secretStoreCalls.erase, 0, "forwarded rejection skips erasing preserved B keyring entry")
 end
 
+-- 47. Same-server reload retains an authorized forwarded trial while keeping a
+-- prior B keyring guard; suppressed save-failure warning returns on rejection
+-- without resubmitting; refresh after forwarded rejection restores known saved
+-- state without loading or submitting.
+do
+  local P = "http://p-guard.example:20128"
+  local D = "http://d-guard.example:20128"
+  local B = "http://b-guard.example:20128"
+
+  -- Older B save fails during newer authorized trial transport failure.
+  do
+    local files = {}
+    local stored = { [P] = "p-guard-secret", [D] = "d-guard-secret" }
+    local storeCalls = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = P, refresh_seconds = 5 }),
+      now = 100,
+      files = files,
+      dataDir = "/data/observer-trial-guard-retain-test",
+      writeFile = function(path, content) files[path] = content; return true end,
+      readFile = function(path)
+        if files[path] == nil then return nil, "not found" end
+        return files[path]
+      end,
+      fileExists = function(path) return files[path] ~= nil end,
+      removeFile = function(path) files[path] = nil; return true end,
+      loadHandler = function(scope, callback)
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        stored[scope] = secret
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=p-guard-cookie" })
+    -- P->B pending save, then D remembered, then authorized D->B trial.
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=b-p-guard-cookie" })
+    assertEqual(#storeCalls, 1, "older P->B save pending")
+    h.settings.base_url = D
+    h.controller:onConfigChanged()
+    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=d-guard-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 4, "D->B authorized trial starts")
+    assertEqual(h.loginCalls[4].password, "d-guard-secret", "trial uses D remembered password")
+    h.loginCalls[4].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+    assertEqual(h.controller:getState().status, "connection_error", "trial transport failure reported")
+
+    -- Older B save fails while trial is in transport failure.
+    storeCalls[1].callback({ ok = false, error = "raw-old-save-failure" })
+    local failedDuringTrial = h.controller:getState()
+    assertEqual(failedDuringTrial.status, "connection_error", "trial remains in transport failure")
+    assertEqual(failedDuringTrial.storage_warning, nil, "save failure warning suppressed during active trial")
+    local markerCount = 0
+    for path in pairs(files) do
+      if path:find(".superseded-", 1, true) then markerCount = markerCount + 1 end
+    end
+    assertEqual(markerCount, 1, "older save failure writes B keyring guard")
+
+    -- Same-server settings reload must retain trial, not cancel due guard.
+    h.settings.refresh_seconds = 30
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 5, "same-server reload retains authorized trial despite B guard")
+    assertEqual(h.loginCalls[5].base_url, B, "retained trial targets B")
+    assertEqual(h.loginCalls[5].password, "d-guard-secret", "retained trial keeps D password")
+    assertEqual(h.controller:getState().status, "connecting", "retained trial reports connecting")
+    local markersAfterReload = 0
+    for path in pairs(files) do
+      if path:find(".superseded-", 1, true) then markersAfterReload = markersAfterReload + 1 end
+    end
+    assertEqual(markersAfterReload, 1, "B keyring guard remains while trial is retained")
+
+    -- Forwarded rejection restores the suppressed save-failure warning without
+    -- resubmitting the failed older save.
+    h.loginCalls[5].callback({ outcome = "rejected", reason = "Password rejected" })
+    local rejected = h.controller:getState()
+    assertEqual(rejected.status, "authentication_required", "forwarded rejection requires correction")
+    assertEqual(rejected.remembered, false, "failed prior save is not reported saved")
+    assertEqual(rejected.storage_status, "failed", "suppressed save failure restored on rejection")
+    assertTrue(contains(rejected.storage_warning or "", "save password"),
+      "save-failure warning restored on rejection")
+    assertEqual(#storeCalls, 1, "failed older save is not resubmitted")
+    assertEqual(#h.secretStoreCalls.store, 1, "only original save attempt reached store")
+    assertEqual(#h.secretStoreCalls.erase, 0, "forwarded rejection erases no preserved keyring")
+  end
+
+  -- Prior B save completed while D trial active; rejection restores saved UI
+  -- and refresh keeps that known state without loading/submitting.
+  do
+    local stored = { [P] = "p-known-secret", [D] = "d-known-secret" }
+    local storeCalls = {}
+    local loadScopes = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = P, refresh_seconds = 5 }),
+      now = 200,
+      files = {},
+      dataDir = "/data/observer-reject-refresh-known-saved-test",
+      loadHandler = function(scope, callback)
+        loadScopes[#loadScopes + 1] = scope
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        stored[scope] = secret
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=p-known-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=b-p-known-cookie" })
+    assertEqual(#storeCalls, 1, "prior B save pending")
+    h.settings.base_url = D
+    h.controller:onConfigChanged()
+    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=d-known-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 4, "D->B trial starts")
+    -- Prior B save completes while D trial is in flight.
+    storeCalls[1].callback({ ok = true })
+    h.loginCalls[4].callback({ outcome = "rejected", reason = "Password rejected" })
+    local afterReject = h.controller:getState()
+    assertEqual(afterReject.status, "authentication_required", "D rejection correction required")
+    assertEqual(afterReject.remembered, true, "known prior B saved corrected remembered state")
+    assertEqual(afterReject.storage_status, "saved", "known prior B saved restored after rejection")
+    local loginsBefore = #h.loginCalls
+    local loadsBefore = #loadScopes
+    local storesBefore = #storeCalls
+
+    assertTrue(h.controller:refresh(), "refresh accepted in correction-required state")
+    local refreshed = h.controller:getState()
+    assertEqual(refreshed.status, "authentication_required", "refresh stays correction-required")
+    assertEqual(refreshed.remembered, true, "refresh restores known remembered state")
+    assertEqual(refreshed.storage_status, "saved", "refresh restores known saved state")
+    assertEqual(refreshed.storage_warning, nil, "restored known state has no warning")
+    assertEqual(#h.loginCalls, loginsBefore, "refresh does not submit/log in")
+    assertEqual(#loadScopes, loadsBefore, "refresh does not load B keyring")
+    assertEqual(#storeCalls, storesBefore, "refresh does not resubmit save")
+    assertEqual(#h.secretStoreCalls.store, 1, "no additional store operation")
+    assertEqual(#h.secretStoreCalls.erase, 0, "no erase operation")
+    assertEqual(stored[B], "p-known-secret", "preserved B keyring entry remains")
+  end
+end
+
 print("observer controller setup and auth state tests passed")
