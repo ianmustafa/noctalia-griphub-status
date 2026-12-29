@@ -990,7 +990,8 @@ across prior-save guard acquisition, restored suppressed save-failure warning
 without resubmission on rejection and policy denial, durable-marker guard
 checks before policy/rejection cached-identity restoration and refresh
 restoration of known saved/remembered state without keyring access or
-load/submit, exact rejected-start connection-failure reason in reconciliation
+load/submit (including erase-pending-only and superseded-only tombstone guard
+regressions), exact rejected-start connection-failure reason in reconciliation
 regression, guarded pending-save return auto-resume even from a remembered A
 server, forwarded 403 trial discard followed by B keyring retry, guard-cleanup
 reload continuation, panel password draft clearing and input/submit/container
