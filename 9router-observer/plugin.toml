@@ -1,12 +1,12 @@
 id = "ianmustafa/9router-observer"
 name = "9Router Observer"
-version = "0.2.4"
+version = "0.2.5"
 plugin_api = 43
 author = "ianmustafa"
 license = "MIT"
 icon = "route"
 description = "Community-maintained 9Router Observer with live activity, last model, usage and quotas."
-dependencies = ["curl", "secret-tool", "xdg-open"]
+dependencies = ["curl", "secret-tool", "gdbus", "xdg-open"]
 tags = ["ai", "indicator", "bar", "panel", "service", "utility"]
 
 [[setting]]

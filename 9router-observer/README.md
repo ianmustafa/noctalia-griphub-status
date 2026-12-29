@@ -89,13 +89,18 @@ only when both stdout and stderr are empty (verified against libsecret
 output, a D-Bus/bus failure, or a timeout is a storage failure that retries
 without exposing stderr. An abnormal environment with no session bus at all
 can make libsecret 0.21.8.2 exit 1 without output, which is not distinguishable
-from absence from the command result alone. The same ambiguity applies to
-`secret-tool clear`: exit 1 alone could mean an already-absent entry or a
-locked/unavailable Secret Service, so Observer confirms it with a read-only
-`secret-tool search --all service 9router-observer server <scope>` query and
-accepts only successful empty output as absence; a present row, failed query,
-or timeout remains fail-safe and does not infer erase success. A genuine
-missing entry is not a failure and is not retried. Manual login, configuration changes, logout, explicit credential
+from absence from the command result alone. `secret-tool clear` is ambiguous too: exit 1 can mean an already-absent entry
+or a locked/unavailable Secret Service, and exit 0 only removes unlocked
+matches. Observer therefore confirms absence after either exit 0 or 1 through
+a metadata-only `gdbus call --session` to
+`org.freedesktop.Secret.Service.SearchItems` for the Observer service/server
+attributes, which reports both unlocked and locked item object paths and never
+returns secret values. Only a bounded, successful query whose trimmed output
+is exactly the empty unlocked-and-locked result `(@ao [], @ao [])` counts as
+absence; a present unlocked or locked match, command/D-Bus failure, malformed
+output or timeout stays fail-safe and does not infer erase success. No
+`secret-tool search --all` output (which can print secret values) is requested
+or exposed. A genuine missing lookup entry is not a failure and is not retried. Manual login, configuration changes, logout, explicit credential
 rejection, or a pending erase guard supersedes the lookup retry; Observer does
 not bypass the guard to reload an old credential.
 
@@ -164,7 +169,10 @@ reloads cannot retry early, while another server is not blocked; a stale `429`
 callback arriving after switching servers records the cooldown for its original
 dispatch scope without mutating the current server's credentials or UI; a
 shorter current `429` never shortens an already longer recorded cooldown. A
-manual replacement accepted during the deadline still replaces the in-memory
+late `429` from a curl that was already dispatched before logout or a newer
+generation keeps its generic rate-limit metadata (never response bodies,
+cookies or credentials), and the controller records that cooldown before
+resuming any pending login. A manual replacement accepted during the deadline still replaces the in-memory
 credential and guard but waits to be submitted until the deadline, rather than
 being lost. A same-server configuration reload reuses the current in-memory
 credential when no saved credential can safely be reloaded, including an
@@ -176,11 +184,18 @@ is gated until that marker is durable or the old stored credential is confirmed
 erased; if neither can be confirmed, a truthful persistent storage error is
 shown and the replacement is not submitted. Guard settlement uses per-scope
 tokens: a stale fallback erase cannot clear a newer replacement's guard and a
-queued stale store is skipped. A successful store for its latest replacement
+queued stale store is skipped. Durable erase/superseded markers are rechecked
+at the actual lookup dispatch, and in-memory guards survive pending erases,
+CLI/password mode switches and reloads until a matching marker/erase/store
+resolution clears them; a stale erase failure cannot clear or bypass a newer
+guard. A successful store for its latest replacement
 scope settles that scope's guard even after switching to another server,
 without updating the current server's UI; a late store after remember is turned
 off or auth mode changes also settles only the scope guard and never updates
-current UI state.
+current UI state. Save attempts are tracked independently from warning/display
+status: a same-server reload with an existing erase warning still attempts to
+save a successful replacement login, while a genuinely pending or failed save
+for the same credential is not duplicated.
 
 An explicitly rejected password stops automatic submission and leaves the panel
 prompting for correction. Entering a replacement password starts a fresh login
@@ -255,7 +270,9 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   inside the one-minute target; generation checks ignore stale callbacks and
   partial/transport failures preserve successful accounts and last-known stale
   values. Queued HTTP work is strictly first-in/first-out, so quota
-  replenishment cannot jump ahead of a queued usage request. A transport
+  replenishment cannot jump ahead of a queued usage request, and usage
+  activity sequence/epoch capture occurs when the request actually dispatches
+  rather than when it was enqueued behind a saturated pool. A transport
   failure cancels quota requests that are queued but not yet started so their
   callbacks cannot dispatch later. If a quota account callback is lost and the
   35 s watchdog fires, completed account results are still finalized, unresolved
@@ -302,9 +319,10 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   recent-request baseline so a historical completion does not create a false
   busy hold, while a non-empty active request list still marks the bar busy.
   After priming, a busy hold is triggered by a newly seen recent completion
-  entry (tracked as a multiset across the recent list), not merely a changed
-  first row, so same-millisecond historical row reordering does not create
-  false busy. A detected stream outage forces usage and quota refreshes even
+  entry (tracked as a multiset across the bounded supported 20-entry server
+  feed, separate from the 15 displayed rows), not merely a changed first row,
+  so same-millisecond historical row reordering across the display cutoff does
+  not create false busy. A detected stream outage forces usage and quota refreshes even
   with a long
   refresh interval, once per outage episode; if an outage coincides with an
   active usage or quota cycle, one follow-up per kind is queued and its due time
@@ -319,7 +337,10 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   Failed refreshes preserve last-known values marked stale; never-fetched
   values stay unavailable rather than becoming zero, and a failed quota or
   partially failed usage cycle does not advance the displayed aggregate
-  last-successful-update time. Availability follows actual retained period
+  last-successful-update time. Provider-list failures after a first quota
+  cycle in which every account timed out or failed keep quotas unavailable
+  (not stale) when no quota values were ever fetched, even though account rows
+  exist from the provider list. Availability follows actual retained period
   data, so a partial first usage cycle with at least one valid period is stale
   (not unavailable) while its aggregate success time can remain unset. Stream
   failure or
@@ -698,16 +719,18 @@ Tests use injected HTTP, subprocess, stream, clock and secret-store adapters
 and checked-in fixtures. Recovery and lifecycle tests cover idle heartbeats,
 silent stream stalls, request watchdogs, late/superseded responses, partial
 usage and quota failures (including watchdog-finalized quota partials, FIFO
-queued work, transport abort of queued quota requests, MiniMax nested M Plan
-error rows and same-millisecond recent-row reordering), paced retry backoff,
-failed remembered-password
+queued work, transport abort of queued quota requests, fresh-dispatch usage
+activity capture, 20-entry recent-feed cutoff reordering, MiniMax nested
+M Plan error rows, and never-fetched quota availability after provider
+failure), paced retry backoff, failed remembered-password
 lookup recovery when secret storage becomes available after cold boot,
 `secret-tool` exit-1 service-error retries and clean missing-entry non-retry,
 lost lookup-callback timeout backoff and reserved manual-login capacity
 bounds, supported stream frames, delayed boot connectivity, onResume-driven checks,
 wall-clock no-resume wake fallback, wakes, network interruptions and
 capped-backoff recovery across reachability against the one-minute
-fresh-status target including update-tick granularity, and repeated refreshes
-with bounded real HTTP/auth concurrency.
-External commands declared in `plugin.toml` are `curl`, `secret-tool` and
-`xdg-open`; `secret-tool` is optional at runtime.
+fresh-status target including update-tick granularity, repeated refreshes with
+bounded real HTTP/auth concurrency, metadata-only secret absence confirmation,
+late rate-limit preservation/ordering, durable guard rechecks, and save-attempt
+tracking. External commands declared in `plugin.toml` are `curl`,
+`secret-tool`, `gdbus` and `xdg-open`; `secret-tool` is optional at runtime.

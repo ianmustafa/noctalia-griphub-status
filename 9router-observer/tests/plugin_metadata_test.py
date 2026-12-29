@@ -14,7 +14,7 @@ readme = (ROOT / "README.md").read_text()
 assert manifest["id"] == "ianmustafa/9router-observer"
 assert manifest["name"] == "9Router Observer"
 assert manifest["plugin_api"] == 43
-assert manifest["version"] == "0.2.4"
+assert manifest["version"] == "0.2.5"
 assert manifest["author"] == "ianmustafa"
 assert manifest["license"] == "MIT"
 assert manifest["icon"] == "route"
@@ -36,7 +36,7 @@ for required_file in (
 ):
     assert (ROOT / required_file).is_file(), f"missing plugin file {required_file}"
 
-required_dependencies = {"curl", "secret-tool", "xdg-open"}
+required_dependencies = {"curl", "secret-tool", "gdbus", "xdg-open"}
 assert required_dependencies.issubset(set(manifest.get("dependencies", [])))
 
 entries = {
