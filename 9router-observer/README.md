@@ -132,11 +132,14 @@ password. An explicit rejection of the forwarded trial stays
 correction-required across same-server settings reloads and refreshes: the new
 server's keyring entry is preserved even when it has the same value as the
 rejected trial, is not auto-resubmitted, and only an explicit manual correction
-clears the correction-required state. Each forwarded successful trial receives
-a unique persistence token so a delayed earlier A->B store callback cannot mark
-a newer C->B trial saved or suppress the newer store. A manual validated
-replacement supersedes an in-flight automatic login attempt, and delayed
-callbacks from the superseded automatic attempt are ignored. Login redirects
+clears the correction-required state. Each forwarded trial binds a unique
+credential/persistence token when the trial starts so a delayed earlier A->B
+store completion arriving either before or after a newer C->B trial login result
+cannot mark that newer trial stored or suppress its own save. A manual validated
+replacement supersedes an in-flight automatic login attempt, including an
+automatic renewal of a password originally entered manually (request origin is
+tracked separately from password provenance), and delayed callbacks from the
+superseded automatic attempt are ignored. Login redirects
 and discovered addresses are never followed or given credentials. Stored
 credentials remain separately scoped: success saves the password under the new
 server's own keyring entry when remembering is enabled, and the old server's
@@ -425,11 +428,14 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   is excluded even if it was previously unknown to observer state so a finished
   old model cannot come back from the ambiguous response. The ambiguous older
   recent-feed view is conservatively discarded and a fresh REST reconciliation
-  refresh is scheduled, coalesced into at most one pending reconciliation whose
-  polling-interval cooldown starts at actual forced-cycle dispatch so a
-  named-event storm cannot launch back-to-back five-period stats cycles; a
-  stream outage advances an activity epoch so a pre-outage REST callback can
-  still apply usage totals but cannot restore stale activity.
+  refresh is scheduled, coalesced into at most one pending reconciliation. Its
+  polling-interval cooldown starts only when that forced cycle's first usage
+  request actually dispatches over HTTP; if the queued request expires before
+  dispatch the pending reconciliation intent is retained for retry. This keeps
+  saturated-slot delays and named-event storms from launching back-to-back
+  five-period stats cycles; a stream outage advances an activity epoch so a
+  pre-outage REST callback can still apply usage totals but cannot restore stale
+  activity.
   The first confirmed replacement stream snapshot after an outage re-primes the
   recent-request baseline so a historical completion does not create a false
   busy hold, while a non-empty active request list still marks the bar busy.
@@ -912,9 +918,9 @@ OpenRouter transient 200 classification, exact Antigravity 403 quota messages,
 named-activity stale-row clearing, separate provider/full REST ordering with
 remaining-model preservation, removed-then-readded and unknown-provider
 exclusion from stale REST detail unless present in every named snapshot since
-dispatch, dispatch-perspective paced reconciliation under a repeated event
-storm, late stream line/close deadline rejection while healthy heartbeats stay
-alive, late usage-callback deadline rejection for both fresh success and stale
+dispatch, actual-usage-dispatch reconciliation cooldown with retained pending
+intent across queue expiry and saturation under an event storm, late stream
+line/close deadline rejection while healthy heartbeats stay alive, late usage-callback deadline rejection for both fresh success and stale
 401, bounded queued usage expiry before dispatch and on update, and
 removed-account display timestamp isolation from never-fetched quota
 availability), nonzero 2 s-latency all-kind recovery at the one-minute boundary
@@ -938,9 +944,10 @@ new-server keyring preference with B entry preservation on failure,
 remember-off same-server trial reuse gating, trial backoff retention,
 authenticated trial discard on switch/manual/logout/403, rejection remains
 correction-required across reload/refresh while preserving same-valued B
-keyring, unique forwarded-trial persistence tokens against delayed older saves,
-manual validated replacement superseding automatic login with stale callbacks
-ignored, guarded pending-save return auto-resume even from a remembered A
+keyring, trial-start forwarded credential identity tokens against delayed older
+saves in both completion orders, manual validated replacement superseding
+automatic renewals/login with stale callbacks ignored while preserving password
+provenance reservation, guarded pending-save return auto-resume even from a remembered A
 server, forwarded 403 trial discard followed by B keyring retry, guard-cleanup
 reload continuation, panel password draft clearing and input/submit/container
 node rekeying on any base URL, auth-mode change, or draft reset with real
