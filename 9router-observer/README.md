@@ -147,9 +147,12 @@ and introduces a keyring guard while the trial is in transport failure; the
 guard remains in place for B's stored keyring. A prior save failure suppressed
 while the trial was active restores its truthful failure warning on forwarded
 rejection or policy denial without resubmitting the failed save or accessing
-the keyring. Refreshing after forwarded rejection rechecks durable erase and
-superseded markers before restoring any cached saved state: when no durable
-guard exists it restores the known prior B saved/remembered state and warnings
+the keyring. Forwarded policy denial and rejection also recheck durable erase and
+superseded markers before restoring any cached committed identity: an active
+guard keeps remembered/credentialStored false with a truthful failed warning
+and no keyring access. Refreshing after forwarded rejection performs the same
+durable guard check before restoring cached saved state: when no durable guard
+exists it restores the known prior B saved/remembered state and warnings
 without loading the keyring or submitting a credential, while an active durable
 guard keeps correction-required with a truthful failure warning and no
 load/submit. A
@@ -985,8 +988,10 @@ same-server reload/auth restart, forwarded rejection keyring preservation with
 in-flight prior save completion and truthful saved UI, retained authorized trial
 across prior-save guard acquisition, restored suppressed save-failure warning
 without resubmission on rejection and policy denial, durable-marker guard
-checks before refresh restoration of known saved/remembered state without
-load/submit, guarded pending-save return auto-resume even from a remembered A
+checks before policy/rejection cached-identity restoration and refresh
+restoration of known saved/remembered state without keyring access or
+load/submit, exact rejected-start connection-failure reason in reconciliation
+regression, guarded pending-save return auto-resume even from a remembered A
 server, forwarded 403 trial discard followed by B keyring retry, guard-cleanup
 reload continuation, panel password draft clearing and input/submit/container
 node rekeying on any base URL, auth-mode change, or draft reset with real
