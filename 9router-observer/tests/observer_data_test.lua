@@ -1854,9 +1854,11 @@ do
   newOrder[1] = 21
   for index = 1, 19 do newOrder[index + 1] = index end
   local h = newHarness({ now = 1000, config = { refresh_seconds = 120, busy_hold_seconds = 12 } })
+  local newFrame = frame(newOrder)
+  newFrame.recentRequests[1].timestamp = "2026-12-28T10:00:00.001Z"
   h.decoded["feed-prime"] = frame(primeOrder)
   h.decoded["feed-reorder"] = frame(reorderedOrder)
-  h.decoded["feed-new"] = frame(newOrder)
+  h.decoded["feed-new"] = newFrame
   h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
   local stream = h.streamCalls[1]
   local function send(key)
@@ -1929,6 +1931,186 @@ do
   assertEqual(failed.quota_fetched_at, nil, "provider failure keeps no success time")
   assertEqual(failed.quotas[1].available, false, "account stays unavailable without values")
   assertEqual(failed.reconnecting, true, "provider failure still reports reconnecting")
+end
+
+-- 27. Individual quota request watchdogs expire old requests on their own
+-- deadlines without discarding newer in-flight healthy results.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.decoded["quota-stagger-stream"] = { activeRequests = {}, recentRequests = {} }
+  h.streamCalls[1].onLine("data: quota-stagger-stream")
+  h.streamCalls[1].onLine("")
+  local function pending(url)
+    local list = findHttp(h, function(request) return request.url == url end)
+    for index = #list, 1, -1 do
+      if not list[index].call.done then return list[index].call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    assertTrue(call ~= nil, "expected pending quota response")
+    call.done = true
+    call.callback(response)
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  local connections = {}
+  for index = 1, 5 do
+    connections[index] = {
+      id = "s" .. tostring(index), provider = "openai",
+      name = "S" .. tostring(index), isActive = true,
+    }
+  end
+  respond(pending(providersUrl), { ok = true, status = 200, body = { connections = connections } })
+  local function quotaUrl(id) return "http://localhost:20128/api/usage/" .. id end
+  local function quotaBody(used)
+    return { plan = "Pro", quotas = { codex = { displayName = "Codex", used = used, total = 100 } } }
+  end
+  local p1 = pending(quotaUrl("s1"))
+  assertTrue(p1 ~= nil, "s1 started in first quota wave")
+  -- Release s1 later so s5 receives a newer individual request deadline.
+  h.setNow(1020)
+  respond(p1, { ok = true, status = 200, body = quotaBody(1) })
+  local p2 = pending(quotaUrl("s2"))
+  local p5 = pending(quotaUrl("s5"))
+  assertTrue(p2 ~= nil and p5 ~= nil, "old s2 and newer s5 requests are active")
+  h.setNow(1036)
+  h.streamCalls[1].onLine(": ping")
+  h.streamCalls[1].onLine("")
+  h.data:update()
+  h.setNow(1037)
+  respond(p5, { ok = true, status = 200, body = quotaBody(5) })
+  local state = h.data:snapshot()
+  assertEqual(#state.quotas, 5, "all accounts retained after staggered timeout")
+  assertEqual(state.quotas[1].id, "s1", "first account order preserved")
+  assertEqual(state.quotas[1].available, true, "earlier completed account retained")
+  assertEqual(state.quotas[1].freshness, "fresh", "earlier completed account fresh")
+  assertEqual(state.quotas[2].available, false, "older expired account unavailable")
+  assertEqual(state.quotas[2].freshness, "unavailable", "older expired account freshness")
+  assertEqual(state.quotas[5].available, true, "newer in-flight account survives older timeout")
+  assertEqual(state.quotas[5].freshness, "fresh", "newer account succeeds fresh")
+  assertEqual(state.quotas[5].quotas[1].used, 5, "newer account value retained")
+  assertEqual(state.quotas_freshness, "stale", "partial timeout snapshot stale")
+  assertEqual(state.quota_fetched_at, nil, "partial first cycle records no success time")
+  assertEqual(state.reconnecting, true, "partial timeout reports reconnecting")
+  -- A late callback from the individually expired request stays ignored.
+  respond(p2, { ok = true, status = 200, body = quotaBody(99) })
+  local afterLate = h.data:snapshot()
+  assertEqual(afterLate.quotas[2].available, false, "late expired callback remains unavailable")
+  assertEqual(afterLate.quotas[2].freshness, "unavailable", "late expired callback cannot mark fresh")
+end
+
+-- 28. Saturated 20-row window shifts between full and lightweight 0.6.5
+-- snapshots with equal timestamps are ambiguous, not newer completions.
+do
+  local ts = "2026-12-28T10:00:00.000Z"
+  local function row(index, timestamp)
+    return {
+      model = "window-model-" .. tostring(index), provider = "openai",
+      timestamp = timestamp or ts, status = "ok",
+      promptTokens = index, completionTokens = index,
+    }
+  end
+  local function frame(from, to, step, override)
+    local list = {}
+    for index = from, to, step do
+      list[#list + 1] = row(index, override and override[index] or ts)
+    end
+    return { activeRequests = {}, recentRequests = list }
+  end
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120, busy_hold_seconds = 12 } })
+  -- Full stats order and lightweight ring order expose opposite 20-row windows
+  -- of the same 21 equal-timestamp historical completions.
+  h.decoded["window-full-1"] = frame(21, 2, -1)
+  h.decoded["window-light"] = frame(1, 20, 1)
+  h.decoded["window-full-2"] = frame(21, 2, -1)
+  local newerFrame = frame(21, 3, -1, { [21] = "2026-12-28T10:00:00.001Z" })
+  h.decoded["window-newer"] = newerFrame
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function send(key)
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  send("window-full-1")
+  assertEqual(h.data:snapshot().busy, false, "initial full 20-row window is not busy")
+  h.setNow(1005)
+  send("window-light")
+  local afterLight = h.data:snapshot()
+  assertEqual(afterLight.busy, false, "equal-timestamp lightweight window shift does not create busy")
+  assertEqual(afterLight.recent_requests[1].model, "window-model-1",
+    "lightweight window still updates displayed recent rows")
+  h.setNow(1010)
+  send("window-full-2")
+  local afterFull = h.data:snapshot()
+  assertEqual(afterFull.busy, false, "shifting back to equal-timestamp full window stays quiet")
+  assertEqual(afterFull.recent_requests[1].model, "window-model-21",
+    "full window updates displayed recent rows")
+  h.setNow(1015)
+  send("window-newer")
+  assertEqual(h.data:snapshot().busy, true,
+    "strictly newer timestamp remains unambiguous even in saturated window")
+end
+
+-- 29. A display timestamp from a removed account cannot make all-new
+-- never-fetched accounts stale after a later provider failure.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.decoded["quota-removed-stream"] = { activeRequests = {}, recentRequests = {} }
+  h.streamCalls[1].onLine("data: quota-removed-stream")
+  h.streamCalls[1].onLine("")
+  local function pending(url)
+    local list = findHttp(h, function(request) return request.url == url end)
+    for index = #list, 1, -1 do
+      if not list[index].call.done then return list[index].call end
+    end
+    return nil
+  end
+  local function respond(call, response)
+    assertTrue(call ~= nil, "expected pending response")
+    call.done = true
+    call.callback(response)
+  end
+  local providersUrl = "http://localhost:20128/api/providers"
+  respond(pending(providersUrl), { ok = true, status = 200, body = {
+    connections = { { id = "old-account", provider = "openai", name = "Old", isActive = true } },
+  } })
+  respond(pending("http://localhost:20128/api/usage/old-account"), {
+    ok = true, status = 200, body = {
+      plan = "Pro",
+      quotas = { codex = { displayName = "Codex", used = 10, total = 100 } },
+    },
+  })
+  assertEqual(h.data:snapshot().quota_fetched_at, 1000, "baseline quota display timestamp recorded")
+
+  h.setNow(1100)
+  assertTrue(h.data:refreshQuotas(), "removed-account quota refresh accepted")
+  respond(pending(providersUrl), { ok = true, status = 200, body = {
+    connections = { { id = "new-account", provider = "openai", name = "New", isActive = true } },
+  } })
+  respond(pending("http://localhost:20128/api/usage/new-account"), {
+    ok = true, status = 500, body = "",
+  })
+  local neverFetched = h.data:snapshot()
+  assertEqual(neverFetched.quotas[1].id, "new-account", "new account replaces removed account")
+  assertEqual(neverFetched.quotas[1].available, false, "new account never fetched")
+  assertEqual(neverFetched.quotas_freshness, "unavailable", "all-new never-fetched cycle unavailable")
+  assertEqual(neverFetched.quota_fetched_at, 1000, "display timestamp separately preserved")
+
+  h.setNow(1102)
+  h.streamCalls[1].onLine(": ping")
+  h.streamCalls[1].onLine("")
+  h.data:update()
+  local retryProviders = pending(providersUrl)
+  assertTrue(retryProviders ~= nil, "provider retry starts after backoff")
+  respond(retryProviders, { ok = false, status = 0, body = "" })
+  local afterFailure = h.data:snapshot()
+  assertEqual(afterFailure.quotas_freshness, "unavailable",
+    "provider failure keeps all-new never-fetched accounts unavailable")
+  assertEqual(afterFailure.quota_fetched_at, 1000,
+    "display timestamp remains preserved separately after provider failure")
+  assertEqual(afterFailure.quotas[1].available, false, "new account still has no quota values")
 end
 
 print("observer data tests passed")
