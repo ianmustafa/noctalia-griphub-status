@@ -105,13 +105,17 @@ is loaded. Login uses `curl` with `--disable` as the first option so the user's
 default curl configuration cannot inject redirects or other options, does not
 pass `-L`, and passes the JSON password payload through an owner-only temporary
 file in the plugin data directory rather than argv. Temporary login files use
-a bounded pool of deterministic slot names, are tracked before writing so a
-failed or partial write is still cleaned, and are removed on completion, launch
-failure, timeout sweep, plugin exit, or the next login call. A removal failure
-keeps the file tracked for retry on later sweeps, and a later login cleans known
-leftover slot files when the host exposes `fileExists` (or overwrites the
-chosen deterministic slot); a host that never reports file existence can leave
-unknown leftovers, and a host or process failure that stops callbacks and
+uniquely generated per-runtime paths (an instance token plus a counter), never
+reusing a filename across runtime reloads or unconfirmed detached processes,
+and are tracked before writing so a failed or partial write is still cleaned.
+They are removed on completion, launch failure, timeout sweep, plugin exit, or
+the next login call. A removal failure keeps the file tracked for retry on
+later sweeps; if `removeFile` reports false because the file is already absent,
+`fileExists` confirms absence and frees the tracking entry. Legacy deterministic
+`.login-<slot>` leftovers from earlier builds are cleaned separately when
+`fileExists` is available, without reusing those names for new passwords. A
+host without `fileExists` or directory listing cannot enumerate arbitrary old
+unique filenames, and a host or process failure that stops callbacks and
 updates before cleanup can still leave an owner-only file behind. Those limits
 are stated rather than hidden.
 
@@ -138,15 +142,19 @@ credentials are preserved and the next attempt waits at least the server's
 `Retry-After` seconds or HTTP-date (or JSON retry hint when present), bounded to
 one hour before normal backoff resumes. That deadline is tracked per server
 scope so wake/resume, wall-clock wake fallback and same-server configuration
-reloads cannot retry early, while another server is not blocked; a manual
-replacement accepted during the deadline still replaces the in-memory
+reloads cannot retry early, while another server is not blocked; a stale `429`
+callback arriving after switching servers records the cooldown for its original
+dispatch scope without mutating the current server's credentials or UI. A
+manual replacement accepted during the deadline still replaces the in-memory
 credential and guard but waits to be submitted until the deadline, rather than
 being lost. A same-server configuration reload reuses the current in-memory
 credential when no saved credential can safely be reloaded, including an
 unsaved replacement; accepting any explicit replacement writes a non-secret
 superseded-credential marker before the login request, including remember-off,
 timeout and `429` paths, so the old keyring entry stays blocked across
-recreations until a replacement store or erase is confirmed.
+recreations until a replacement store or erase is confirmed. A successful store
+for its latest replacement scope settles that scope's guard even after
+switching to another server, without updating the current server's UI.
 
 An explicitly rejected password stops automatic submission and leaves the panel
 prompting for correction. Entering a replacement password starts a fresh login
@@ -191,9 +199,10 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   9Router `: ping` comment and blank SSE frame separators, resets the line
   liveness clock. An idle stream that only receives heartbeats stays connected
   and is never treated as failed just because no request activity occurred.
-- **Silent streams are replaced.** A stream that receives no line for 50 s
-  after its last line (allowing one missed 25 s heartbeat plus slack), or does
-  not receive its first line within 35 s, or does not deliver a valid
+- **Silent streams are replaced.** A stream that receives no line for 35 s
+  after its last line (still above the 25 s heartbeat with 10 s slack; healthy
+  heartbeats at 25 s keep an idle stream alive), or does not receive its first
+  line within 35 s, or does not deliver a valid
   `activeRequests`-bearing activity snapshot within 35 s of stream start, is
   stopped and replaced with bounded reconnect backoff (2 s, doubling to 20 s,
   reset by a received line). The snapshot deadline is independent of line
@@ -250,12 +259,13 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   stream has delivered a snapshot, clearing a dropped stream completion event
   and stale busy state; sequence numbers captured at each individual REST
   request dispatch prevent an older REST response from overwriting a newer
-  stream snapshot. A detected stream outage forces usage and quota refreshes
-  even with a long refresh interval, once per outage episode; if an outage
-  coincides with an active usage or quota cycle, one follow-up per kind is
-  queued and its due time is preserved through completion. A scheduled poll
-  that comes due during an active usage or quota cycle waits instead of
-  superseding that cycle.
+  stream snapshot; a stream outage advances an activity epoch so a pre-outage
+  REST callback can still apply usage totals but cannot restore stale activity.
+  A detected stream outage forces usage and quota refreshes even with a long
+  refresh interval, once per outage episode; if an outage coincides with an
+  active usage or quota cycle, one follow-up per kind is queued and its due time
+  is preserved through completion. A scheduled poll that comes due during an
+  active usage or quota cycle waits instead of superseding that cycle.
 - **Freshness is per kind.** Published state carries
   `activity_freshness`, `usage_freshness` and `quotas_freshness` (`fresh`,
   `stale`, or `unavailable`), per-kind reasons and last-success times
@@ -265,19 +275,26 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   Failed refreshes preserve last-known values marked stale; never-fetched
   values stay unavailable rather than becoming zero, and a failed quota or
   partially failed usage cycle does not advance the displayed aggregate
-  last-successful-update time. Stream failure or
+  last-successful-update time. Availability follows actual retained period
+  data, so a partial first usage cycle with at least one valid period is stale
+  (not unavailable) while its aggregate success time can remain unset. Stream
+  failure or
   reconnection masks live activity and stale active requests are cleared so the
   bar never appears busy on stale activity. Usage/quota retries alone keep a
   healthy stream's live activity visible while still reporting stale usage and
   quota data. The panel and tooltips show stale/reconnecting details and
   reasons; stale quota accounts keep their last-known values marked stale.
-- **Unsupported quota accounts stay local to the account.** 9Router 0.6.5
-  answers `/api/usage/<connectionId>` with HTTP 200
-  `{ message: "Usage not available for this connection" }` for active
-  connections whose provider has no usage API. Observer keeps those connections
-  listed as unavailable without marking the quota snapshot stale, recording a
-  failure reason or entering reconnecting backoff; supported accounts in the
-  same cycle stay fresh.
+- **Unsupported quota accounts stay local to the account.** Verified against
+  9Router v0.6.5 source, `/api/usage/<connectionId>` answers HTTP 200
+  `{ message: "Usage not available for this connection" }` for ineligible
+  connection auth types, `{ message: "Usage API not implemented for <provider>" }`
+  when the provider has no usage handler, and the exact ChatGPT
+  `OpenAI exposes no quota API for Sign in with ChatGPT...` message for that
+  provider. Observer classifies only those known static unsupported messages
+  (and keeps transient or unrecognized provider messages as failures that mark
+  stale and retry). Unsupported connections stay listed as unavailable without
+  marking the quota snapshot stale, recording a failure reason or entering
+  reconnecting backoff; supported accounts in the same cycle stay fresh.
 
 These timing defaults are internal and are not user settings. They are chosen
 for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target after
@@ -291,10 +308,11 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   30 s transport timeout normally does); a host that never completes or calls
   back an HTTP request cannot be cancelled or timed out by the plugin and will
   block queued HTTP work once the six physical slots are occupied.
-- Silent-stream liveness is 50 s plus the initial 2 s reconnect delay = 52 s
-  from the last line, or at most 53 s including the 1 s update tick. Reconnect
-  waits cap at 20 s after repeated failures, and 25 s heartbeats keep idle
-  streams alive.
+- Silent-stream liveness is 35 s plus the initial 2 s reconnect delay = 37 s
+  from the last line, or at most 38 s including the 1 s update tick; this leaves
+  room for sequential nonzero-latency usage and quota requests inside the
+  one-minute target while 25 s heartbeats keep idle streams alive. Reconnect
+  waits cap at 20 s after repeated failures.
 - The stream-start and initial-valid-snapshot deadlines are both 35 s, still
   above the 25 s heartbeat interval with 10 s slack. Either deadline works with
   a capped 20 s reconnect wait, the 1 s update tick and the initial 2 s retry
@@ -307,8 +325,10 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   external conditions.
 - Automated controlled-clock checks assert fresh status within 60 s of
   reachability for delayed boot connectivity, sustained outage retry, silent
-  stream replacement, a silent initial stream start and a silent stream after
-  a capped reconnect wait scheduled just before reachability, and cover wake
+  stream replacement (including a healthy server with nonzero sequential REST
+  and quota latency where activity, usage and quotas must all become fresh),
+  a silent initial stream start and a silent stream after a capped reconnect
+  wait scheduled just before reachability, and cover wake
   recovery with `onResume()` and with no resume callback at all. They account
   for the 1 s update tick in the watchdog and deadline budgets and also assert
   the physical HTTP concurrency cap while watchdogs and repeated refreshes run.
@@ -511,9 +531,13 @@ accepted, before its login request, including remember-off, timeout and `429`
 outcomes; while present, unreadable, or unavailable, automatic loading of the
 old keyring entry stays blocked across recreation until a replacement store or
 an erase is confirmed, with the same fail-closed marker and persistence
-limitations as the erase tombstone. If marker persistence itself fails, the
-in-memory guard still blocks same-run reloads and keeps the warning visible,
-but a restart cannot be guaranteed fail-closed without the persisted marker.
+limitations as the erase tombstone. If marker persistence fails, Observer
+immediately attempts to confirm the old stored credential gone by erasing it;
+if that also fails or is unavailable it keeps the in-memory guard and an
+explicit persistent storage warning, retries marker persistence on reload if
+the filesystem recovers, and otherwise a hard restart without either persisted
+guard or successful erase remains a host-storage limitation rather than a
+silent pass.
 Queued remembered-password lookups are dropped when a generation change
 invalidates them. Pending (non-active) mutations are coalesced to at most one
 erase followed by the newest store for that scope, preserving final ordering
