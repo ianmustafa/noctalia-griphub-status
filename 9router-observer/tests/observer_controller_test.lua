@@ -56,6 +56,14 @@ local function newHarness(options)
   local httpCalls = {}
   local secretStoreCalls = { load = {}, store = {}, erase = {} }
   local files = options.files or {}
+  local writeFile = options.writeFile or function(path, content)
+    files[path] = content
+    return true
+  end
+  local removeFile = options.removeFile or function(path)
+    files[path] = nil
+    return true
+  end
   local controller
   local harness = {
     settings = settings,
@@ -91,6 +99,9 @@ local function newHarness(options)
         return files[path]
       end,
       expandPath = function(path) return path end,
+      pluginDataDir = function() return options.dataDir or "/data/observer-controller-test" end,
+      writeFile = writeFile,
+      removeFile = removeFile,
     },
     clock = function() return now end,
     http = options.http or function(request, callback)
@@ -1675,6 +1686,203 @@ do
     "coalesce-order-old-secret", "coalesce-order-1", "coalesce-order-2", "coalesce-order-3", "coalesce-order-4",
     "auth_token=coalesce-order-old-cookie", "auth_token=coalesce-order-4-cookie",
   }, "coalesced order emits")
+end
+
+-- 21s. Erase tombstones persist across controller recreation and clear on success/replacement.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local dataDir = "/data/observer-tombstone-test"
+  local stored = { [A] = "tombstone-old-secret" }
+  local function persistentHarness(options)
+    options = options or {}
+    local loadCalls = {}
+    local eraseCalls = {}
+    local storeCalls = {}
+    local writeCalls = {}
+    local defaultWrite = function(path, content)
+      files[path] = content
+      return true
+    end
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = A }),
+      files = files,
+      dataDir = dataDir,
+      writeFile = options.writeFile or defaultWrite,
+      removeFile = options.removeFile,
+      loadHandler = function(scope, callback)
+        loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      eraseHandler = function(scope, callback)
+        eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+        if options.eraseImmediate then
+          stored[scope] = nil
+          callback({ ok = true })
+        end
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        stored[scope] = secret
+        callback({ ok = true })
+        return true
+      end,
+    })
+    h.loadCalls = loadCalls
+    h.eraseCalls = eraseCalls
+    h.storeCalls = storeCalls
+    h.writeCalls = writeCalls
+    return h
+  end
+  local function tombstonePaths()
+    local paths = {}
+    for path, content in pairs(files) do
+      if path:find(".erase-pending-", 1, true) then
+        paths[#paths + 1] = { path = path, content = content }
+      end
+    end
+    return paths
+  end
+
+  local first = persistentHarness()
+  first.controller:start()
+  first.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-old-cookie" })
+  first.controller:logout()
+  assertEqual(#first.eraseCalls, 1, "first logout erase pending")
+  local paths = tombstonePaths()
+  assertEqual(#paths, 1, "non-secret tombstone written before erase completion")
+  assertEqual(paths[1].content, "1", "tombstone contains only non-secret marker")
+  assertTrue(not paths[1].path:find("tombstone-old-secret", 1, true), "tombstone path contains no secret")
+  assertTrue(not paths[1].path:find(A, 1, true), "tombstone path hashes server scope")
+
+  local restarted = persistentHarness()
+  restarted.controller:start()
+  assertEqual(#restarted.loadCalls, 0, "restart sees tombstone and blocks old credential load")
+  assertEqual(#restarted.loginCalls, 0, "restart does not auto-login with stale credential")
+  local blocked = restarted.controller:getState()
+  assertEqual(blocked.status, "unconfigured", "tombstone restart requires explicit password")
+  assertEqual(blocked.storage_status, "failed", "tombstone restart reports failed storage")
+  assertTrue(blocked.storage_warning ~= nil and blocked.storage_warning ~= "", "tombstone restart surfaces warning")
+  assertSecretsAbsent(restarted.emits, { "tombstone-old-secret", "auth_token=tombstone-old-cookie" }, "tombstone restart emits")
+
+  assertTrue(restarted.controller:login("tombstone-new-secret"), "explicit replacement starts from tombstone state")
+  restarted.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-new-cookie" })
+  assertEqual(#restarted.storeCalls, 1, "replacement store runs")
+  assertEqual(restarted.controller:getState().storage_status, "saved", "replacement clears tombstone guard")
+  assertEqual(#tombstonePaths(), 0, "successful replacement removes tombstone")
+  local afterReplacement = persistentHarness()
+  afterReplacement.controller:start()
+  assertEqual(#afterReplacement.loadCalls, 1, "restart after replacement loads saved credential")
+  assertEqual(afterReplacement.loginCalls[1].password, "tombstone-new-secret", "restart uses replacement credential")
+
+  local erased = persistentHarness({ eraseImmediate = true })
+  erased.controller:start()
+  erased.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-erased-cookie" })
+  erased.controller:logout()
+  assertEqual(#tombstonePaths(), 0, "successful erase removes tombstone")
+  assertEqual(erased.controller:getState().storage_warning, nil, "successful erase has no warning")
+  local afterErase = persistentHarness()
+  afterErase.controller:start()
+  assertEqual(#afterErase.loadCalls, 1, "restart after erase attempts normal lookup")
+  assertEqual(afterErase.controller:getState().status, "unconfigured", "normal lookup finds erased credential")
+  assertEqual(afterErase.controller:getState().storage_warning, nil, "normal lookup after erase has no warning")
+
+  -- Persistence failure is handled without crashing: current-run guard remains fail-closed.
+  stored[A] = "tombstone-write-old-secret"
+  local attemptedWrites = {}
+  local failedWrite = persistentHarness({
+    writeFile = function(path, content)
+      attemptedWrites[#attemptedWrites + 1] = { path = path, content = content }
+      return false
+    end,
+  })
+  failedWrite.controller:start()
+  assertEqual(#failedWrite.loginCalls, 1, "failed tombstone write setup loads old credential")
+  failedWrite.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-write-fail-cookie" })
+  failedWrite.controller:logout()
+  assertEqual(#attemptedWrites, 1, "tombstone write attempted before erase")
+  assertTrue(not attemptedWrites[1].path:find("tombstone-write-old-secret", 1, true), "failed tombstone write path contains no secret")
+  assertEqual(attemptedWrites[1].content, "1", "failed tombstone write contains no secret")
+  assertEqual(#tombstonePaths(), 0, "failed tombstone write leaves no persisted marker")
+  failedWrite.eraseCalls[1].callback({ ok = false, error = "raw-tombstone-write-fail" })
+  assertEqual(failedWrite.controller:getState().storage_status, "failed", "failed persistence still keeps in-memory guard")
+  failedWrite.controller:onConfigChanged()
+  assertEqual(#failedWrite.loadCalls, 1, "in-memory guard still blocks reload after persistence failure")
+  assertTrue(failedWrite.controller:getState().storage_warning ~= nil, "in-memory guard still surfaces warning after persistence failure")
+  assertSecretsAbsent(failedWrite.emits, {
+    "tombstone-write-old-secret", "auth_token=tombstone-write-fail-cookie", "raw-tombstone-write-fail",
+  }, "failed tombstone persistence emits")
+
+  -- A failed tombstone removal keeps the barrier fail-closed across recreation.
+  stored[A] = "tombstone-remove-fail-old-secret"
+  local removeFail = persistentHarness({
+    eraseImmediate = true,
+    removeFile = function(path) return false end,
+  })
+  removeFail.controller:start()
+  removeFail.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=tombstone-remove-fail-cookie" })
+  removeFail.controller:logout()
+  assertEqual(#tombstonePaths(), 1, "failed tombstone removal leaves marker in place")
+  assertTrue(removeFail.controller:getState().storage_warning ~= nil, "failed tombstone removal keeps warning visible")
+  local afterRemoveFail = persistentHarness()
+  afterRemoveFail.controller:start()
+  assertEqual(#afterRemoveFail.loadCalls, 0, "remaining tombstone remains fail-closed after recreation")
+  assertEqual(afterRemoveFail.controller:getState().status, "unconfigured", "remaining tombstone requires explicit password")
+end
+
+-- 21t. Failed replacement save preserves/combines the outstanding erase warning until a success.
+do
+  local A = "http://a.example:20128"
+  local storeCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    loadResult = { ok = true, secret = "combined-old-secret" },
+    eraseResult = { ok = false, error = "raw-combined-erase-detail" },
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=combined-old-cookie" })
+  h.controller:logout()
+  local eraseWarning = h.controller:getState().storage_warning
+  assertTrue(eraseWarning ~= nil and eraseWarning ~= "", "failed erase warning present")
+
+  assertTrue(h.controller:login("combined-replacement-secret"), "replacement starts with failed erase guard")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=combined-replacement-cookie" })
+  assertEqual(h.controller:getState().storage_warning, eraseWarning, "pending replacement preserves erase warning")
+  assertEqual(#storeCalls, 1, "replacement save pending")
+  storeCalls[1].callback({ ok = false, error = "raw-combined-save-detail" })
+  local combined = h.controller:getState()
+  assertEqual(combined.storage_status, "failed", "failed replacement save remains failed")
+  assertTrue(contains(combined.storage_warning, "remove the remembered password"), "failed save preserves erase warning")
+  assertTrue(contains(combined.storage_warning, "save password"), "failed save includes save warning")
+  assertTrue(not contains(combined.storage_warning, "raw-combined"), "combined warning has no adapter detail")
+
+  local loadsBefore = #h.secretStoreCalls.load
+  h.controller:onConfigChanged()
+  local reloaded = h.controller:getState()
+  assertEqual(#h.secretStoreCalls.load, loadsBefore, "combined guard blocks reload auto-load")
+  assertEqual(reloaded.status, "unconfigured", "combined guard reload asks for explicit password")
+  assertTrue(contains(reloaded.storage_warning, "remove the remembered password"), "reload preserves erase warning")
+  assertTrue(contains(reloaded.storage_warning, "save password"), "reload preserves save warning")
+
+  assertTrue(h.controller:login("combined-replacement-retry"), "replacement retry starts")
+  h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=combined-retry-cookie" })
+  assertEqual(#storeCalls, 2, "retry save runs")
+  storeCalls[2].callback({ ok = true })
+  local final = h.controller:getState()
+  assertEqual(final.status, "connected", "retry replacement connects")
+  assertEqual(final.storage_status, "saved", "successful replacement save settles")
+  assertEqual(final.storage_warning, nil, "successful replacement clears combined warning")
+  assertSecretsAbsent(h.emits, {
+    "combined-old-secret", "combined-replacement-secret",
+    "auth_token=combined-old-cookie", "auth_token=combined-replacement-cookie", "auth_token=combined-retry-cookie",
+    "raw-combined-erase-detail", "raw-combined-save-detail",
+  }, "combined warning emits")
 end
 
 -- 22. Server changes retry when unreachable, stop on rejection, and never follow redirects.

@@ -358,13 +358,26 @@ rejected replacement whose stored-credential erase fails shows the generic
 storage warning. Failed erasure records a per-server-scope guard that blocks
 automatic loading of the old saved password and keeps that warning visible
 across reloads, generation changes and switch-back until a later erase succeeds
-or an explicit replacement credential is saved. Queued remembered-password
-lookups are dropped when a generation change invalidates them. Pending
-(non-active) mutations are coalesced to at most one erase followed by the newest
-store for that scope, preserving final ordering while clearing superseded
-plaintext passwords and skipped callbacks. If the host never delivers a
-callback for an active mutation, later operations for that scope wait rather
-than racing.
+or an explicit replacement credential is saved. Before attempting an erase,
+Observer writes a non-secret tombstone (`1`) to an owner-only file in the
+plugin data directory named from the SHA-256 hash of the server scope, using
+Noctalia's `pluginDataDir`/`writeFile`/`removeFile` APIs (reviewed v5.4.0 and
+v5.8.0: owner-only data directory, `writeFile` creates mode `0600`, `readFile`
+returns nil when absent). A restart checks that tombstone and stays fail-closed
+if an erase was interrupted or failed. Successful erase or replacement store
+removes the tombstone; if removal fails the tombstone remains conservatively
+fail-closed. If the host filesystem refuses the tombstone write or the plugin
+data directory is unavailable, Observer still keeps the in-memory guard and
+attempts the erase, but a fail-closed guarantee across recreation is impossible
+without a persisted marker; that limitation is stated rather than hidden.
+A failed replacement save preserves and combines the outstanding erase warning
+with the generic save warning until an erase or replacement store succeeds.
+Queued remembered-password lookups are dropped when a generation change
+invalidates them. Pending (non-active) mutations are coalesced to at most one
+erase followed by the newest store for that scope, preserving final ordering
+while clearing superseded plaintext passwords and skipped callbacks. If the host
+never delivers a callback for an active mutation, later operations for that
+scope wait rather than racing.
 
 Noctalia v5.4.0–v5.8.0 `noctalia.runAsync(argv, callback, timeoutMs)` clamps
 timeouts to 50 ms–60 s, runs the command on a detached worker thread, and on
