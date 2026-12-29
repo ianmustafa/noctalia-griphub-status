@@ -282,14 +282,14 @@ function M.new(adapters)
     end
   end
 
-  local function dropQueuedItem(item)
+  local function dropQueuedItem(item, reason)
     if item == nil then return end
     item.secret = nil
     if item.kind == "erase" then decPendingErase(item.scope) end
     local callback = item.onComplete
     item.onComplete = nil
     if type(callback) == "function" then
-      pcall(callback, { ok = false }, false, true)
+      pcall(callback, { ok = false }, false, true, reason)
     end
   end
 
@@ -305,6 +305,7 @@ function M.new(adapters)
     local lastIndex = mutationIndices[#mutationIndices]
     local lastItem = items[lastIndex]
     local keep = {}
+    local preserveStoreIndex = nil
     if lastItem.kind == "store" then
       for index = #mutationIndices - 1, 1, -1 do
         local candidate = mutationIndices[index]
@@ -313,18 +314,35 @@ function M.new(adapters)
           break
         end
       end
+    elseif lastItem.keepStoreAfter and lastItem.token ~= nil then
+      for index = #mutationIndices - 1, 1, -1 do
+        local candidate = mutationIndices[index]
+        local item = items[candidate]
+        if item.kind == "store" and item.token == lastItem.token then
+          preserveStoreIndex = candidate
+          break
+        end
+      end
     end
     keep[lastIndex] = true
     local remaining = {}
     for index, item in ipairs(items) do
-      if item.kind == "store" or item.kind == "erase" then
+      if index == preserveStoreIndex then
+        -- Reinserted immediately after the newer erase to preserve erase-then-store order.
+      elseif item.kind == "store" or item.kind == "erase" then
         if keep[index] then
           remaining[#remaining + 1] = item
+          if index == lastIndex and preserveStoreIndex ~= nil then
+            remaining[#remaining + 1] = items[preserveStoreIndex]
+          end
         else
-          dropQueuedItem(item)
+          dropQueuedItem(item, "coalesced")
         end
       else
         remaining[#remaining + 1] = item
+        if index == lastIndex and preserveStoreIndex ~= nil then
+          remaining[#remaining + 1] = items[preserveStoreIndex]
+        end
       end
     end
     queue.items = remaining
@@ -340,14 +358,14 @@ function M.new(adapters)
     queue.active = true
     local completed = false
     local cancel = nil
-    local function complete(result, accepted, skipped)
+    local function complete(result, accepted, skipped, reason)
       if completed then return end
       completed = true
       if item.op ~= nil and cancel ~= nil and item.op.cancelQueue == cancel then
         item.op.cancelQueue = nil
       end
       if type(item.onComplete) == "function" then
-        item.onComplete(result, accepted, skipped)
+        item.onComplete(result, accepted, skipped, reason)
       end
       if item.kind == "erase" then decPendingErase(scope) end
       item.secret = nil
@@ -356,12 +374,12 @@ function M.new(adapters)
     end
     cancel = function()
       if completed then return end
-      complete({ ok = false }, false, true)
+      complete({ ok = false }, false, true, "cancelled")
     end
     if type(item.shouldSkip) == "function" then
       local okSkip, skip = pcall(item.shouldSkip)
       if not okSkip or skip == true then
-        complete({ ok = false }, false, true)
+        complete({ ok = false }, false, true, "should_skip")
         return
       end
     end
@@ -372,8 +390,8 @@ function M.new(adapters)
         return
       end
     end
+    item.dispatched = true
     if item.op ~= nil then
-      item.dispatched = true
       item.op.inFlight = true
       item.op.cancelQueue = cancel
     end
@@ -422,6 +440,9 @@ function M.new(adapters)
       onStart = options and options.onStart,
       onSettle = options and options.onSettle,
       op = options and options.op,
+      token = options and options.token,
+      keepStoreAfter = options and options.keepStoreAfter,
+      dispatched = false,
     }
     if kind == "erase" then incPendingErase(scope) end
     if kind == "store" or kind == "erase" then
@@ -429,6 +450,27 @@ function M.new(adapters)
     end
     drainSecretQueue(scope, queue)
     return true
+  end
+
+  local function invalidateQueuedStores(onlyScope)
+    local emptyScopes = {}
+    for scope, queue in pairs(secretQueues) do
+      if onlyScope == nil or onlyScope == scope then
+        local remaining = {}
+        for _, item in ipairs(queue.items) do
+          if item.kind == "store" and item.dispatched ~= true then
+            dropQueuedItem(item, "invalidated")
+          else
+            remaining[#remaining + 1] = item
+          end
+        end
+        queue.items = remaining
+        if not queue.active and #remaining == 0 then
+          emptyScopes[#emptyScopes + 1] = scope
+        end
+      end
+    end
+    for _, scope in ipairs(emptyScopes) do secretQueues[scope] = nil end
   end
 
   local function storageBlocked(scope)
@@ -646,7 +688,10 @@ function M.new(adapters)
               end
             end
           end
-        end)
+        end, {
+          token = eraseToken,
+          keepStoreAfter = true,
+        })
       end
     else
       failedEraseScopes[scope] = true
@@ -1032,11 +1077,45 @@ function M.new(adapters)
               end
               if canUpdateUI then self:emit() end
             end
-            enqueueSecretOp("store", scope, password, function(storeResult, accepted, skipped)
-              if skipped then return end
+            enqueueSecretOp("store", scope, password, function(storeResult, accepted, skipped, reason)
+              if skipped then
+                if scope == self.base_url and self.storage_status == "pending"
+                  and scopeReplacementToken[scope] == tokenAtStore then
+                  if self.remember_password and self.auth_mode == "password" then
+                    self.remembered = false
+                    if reason == "coalesced" then
+                      self.storage_status = "failed"
+                      local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+                      self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true,
+                        true or saveGuard, self.storage_warning)
+                    else
+                      self.storage_status = "not_requested"
+                      self.remembered = false
+                      if failedEraseScopes[scope] == true then
+                        local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+                        self.storage_warning = guardedStorageWarning(true, saveGuard, self.storage_warning)
+                      else
+                        self.storage_warning = nil
+                      end
+                    end
+                  else
+                    self.storage_status = "not_requested"
+                    self.remembered = false
+                    if failedEraseScopes[scope] == true then
+                      local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+                      self.storage_warning = guardedStorageWarning(true, saveGuard, self.storage_warning)
+                    else
+                      self.storage_warning = nil
+                    end
+                  end
+                  self:emit()
+                end
+                return
+              end
               if accepted == false then storeResult = { ok = false } end
               onStored(storeResult)
             end, {
+              token = tokenAtStore,
               shouldSkip = function()
                 return scopeReplacementToken[scope] ~= tokenAtStore
               end,
@@ -1110,7 +1189,10 @@ function M.new(adapters)
       end
     end
     op.inFlight = true
-    local ok, accepted = pcall(login, self.base_url, password, onLoginResult)
+    local function isCurrentLogin()
+      return generation == self.generation and not op.finished
+    end
+    local ok, accepted = pcall(login, self.base_url, password, onLoginResult, isCurrentLogin)
     if (not ok or accepted == false) and not delivered then
       self:finishAuthOp(op)
       self:settleAuthOpPhysical(op)
@@ -1247,6 +1329,9 @@ function M.new(adapters)
     self.auth_mode = mode
     self.remember_password = self:getConfig("remember_password") ~= false
     self.remember_requested = self.remember_password
+    if not self.remember_password or self.auth_mode ~= "password" then
+      invalidateQueuedStores()
+    end
 
     local base, baseErr = normalizeBaseUrl(self:getConfig("base_url") or DEFAULT_BASE_URL)
     if base == nil then
@@ -1780,6 +1865,7 @@ function M.new(adapters)
     self.remembered = false
     self.storage_status = "not_requested"
     self.storage_warning = nil
+    invalidateQueuedStores(self.base_url)
     if supersededScopes[self.base_url] ~= true then
       failedSaveScopes[self.base_url] = nil
     end

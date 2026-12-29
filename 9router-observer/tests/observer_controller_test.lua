@@ -3605,4 +3605,128 @@ do
   assertEqual(#rateH.loginCalls, 3, "retry starts at longest recorded cooldown")
 end
 
+-- 37. Login validity callbacks, same-token fallback erase coalescing, and
+-- remember-off prevention of queued stores.
+do
+  local A = "http://a.example:20128"
+
+  -- Controller supplies an is-valid predicate to login adapters that becomes
+  -- false after logout/generation changes.
+  local capturedIsValid = nil
+  local validityHarness = newHarness({
+    config = config({ remember_password = false }),
+    now = 100,
+    login = function(_, _, _, isValid)
+      capturedIsValid = isValid
+      return true
+    end,
+  })
+  validityHarness.controller:start()
+  assertTrue(validityHarness.controller:login("validity-secret"), "validity login accepted")
+  assertTrue(type(capturedIsValid) == "function", "login adapter receives is-valid callback")
+  assertTrue(capturedIsValid(), "current login is valid while active")
+  validityHarness.controller:logout()
+  assertEqual(capturedIsValid(), false, "logout invalidates pending login generation")
+
+  -- A same-token fallback erase preserves a queued replacement store, runs it
+  -- after erase confirmation, and never leaves storage pending.
+  local files = {}
+  local stored = { [A] = "coalesce-guard-old-secret" }
+  local storeCalls = {}
+  local eraseCalls = {}
+  local failMarkers = false
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-same-token-coalesce-test",
+    writeFile = function(path, content)
+      if failMarkers and path:find(".superseded-", 1, true) then return false end
+      files[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+      stored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=coalesce-old-cookie" })
+  h.controller:logout()
+  assertEqual(#eraseCalls, 1, "logout erase pending")
+  assertTrue(h.controller:login("coalesce-replacement-secret"), "queued replacement accepted")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=coalesce-new-cookie" })
+  assertEqual(#storeCalls, 0, "replacement store queued behind active erase")
+  failMarkers = true
+  h.settings.refresh_seconds = 30
+  h.controller:onConfigChanged()
+  assertEqual(#eraseCalls, 1, "fallback erase waits behind active logout erase")
+  eraseCalls[1].callback({ ok = true })
+  assertEqual(#eraseCalls, 2, "fallback erase starts after logout erase")
+  assertEqual(#storeCalls, 0, "preserved replacement store waits for fallback erase")
+  eraseCalls[2].callback({ ok = false, error = "raw-coalesce-erase-fail" })
+  assertEqual(#storeCalls, 1, "preserved replacement store still runs after erase outcome")
+  assertEqual(storeCalls[1].secret, "coalesce-replacement-secret", "queued replacement store kept")
+  local finalCoalesce = h.controller:getState()
+  assertEqual(finalCoalesce.storage_status, "saved", "dropped/coalesced store does not leave pending status")
+  assertTrue(not contains(finalCoalesce.storage_warning or "", "raw-coalesce-erase-fail"),
+    "erase failure detail not exposed")
+
+  -- Disabling remember invalidates queued non-dispatched stores so they never
+  -- execute after the active erase completes.
+  local filesOff = {}
+  local storedOff = { [A] = "remember-off-queue-old-secret" }
+  local storeCallsOff = {}
+  local eraseCallsOff = {}
+  local off = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 200,
+    files = filesOff,
+    dataDir = "/data/observer-remember-off-queue-test",
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = storedOff[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      storeCallsOff[#storeCallsOff + 1] = { scope = scope, secret = secret, callback = callback }
+      callback({ ok = true })
+      return true
+    end,
+    eraseHandler = function(scope, callback)
+      eraseCallsOff[#eraseCallsOff + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  off.controller:start()
+  off.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=off-queue-old-cookie" })
+  off.controller:logout()
+  assertEqual(#eraseCallsOff, 1, "logout erase pending before queued store test")
+  off.controller:login("remember-off-queued-secret")
+  off.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=off-queue-new-cookie" })
+  assertEqual(#storeCallsOff, 0, "replacement store queued behind erase")
+  off.settings.remember_password = false
+  off.settings.refresh_seconds = 30
+  off.controller:onConfigChanged()
+  eraseCallsOff[1].callback({ ok = true })
+  assertEqual(#storeCallsOff, 0, "queued store invalidated after remember disabled")
+  local offState = off.controller:getState()
+  assertTrue(offState.storage_status ~= "pending", "remember-off invalidation clears pending storage state")
+  assertEqual(offState.remembered, false, "remember-off invalidation keeps remembered false")
+end
+
 print("observer controller setup and auth state tests passed")

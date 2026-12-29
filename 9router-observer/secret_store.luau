@@ -159,13 +159,49 @@ function M.new(adapters)
       delivered = true
       finish(result)
     end
+    local function confirmAbsentWithSearch()
+      local searchArgv = { "secret-tool", "search", "--all", "service", SERVICE_NAME, "server", scope }
+      local settled = false
+      local function settle(result)
+        if settled then return end
+        settled = true
+        deliver(result)
+      end
+      local searchOk, searchAccepted = pcall(run, searchArgv, function(searchResult)
+        if type(searchResult) ~= "table" or searchResult.timedOut == true then
+          settle({ ok = false, error = "unavailable" })
+          return
+        end
+        if tonumber(searchResult.exitCode) ~= 0 then
+          settle({ ok = false, error = "unavailable" })
+          return
+        end
+        local stdout = type(searchResult.stdout) == "string" and searchResult.stdout or ""
+        if stdout:match("^%s*$") then
+          settle({ ok = true })
+        else
+          settle({ ok = false, error = "unavailable" })
+        end
+      end, LOOKUP_TIMEOUT_MS)
+      if (not searchOk or searchAccepted == false) and not settled then
+        settle({ ok = false, error = "unavailable" })
+      end
+    end
+
     local ok, accepted = pcall(run, argv, function(result)
       if type(result) ~= "table" or result.timedOut == true then
         deliver({ ok = false, error = "unavailable" })
         return
       end
-      if tonumber(result.exitCode) == 0 then
+      local exitCode = tonumber(result.exitCode)
+      if exitCode == 0 then
         deliver({ ok = true })
+      elseif exitCode == 1 then
+        -- secret-tool clear exits 1 for both an already-absent item and
+        -- locked/unavailable Secret Service. Confirm true absence with a
+        -- read-only query; if that cannot reliably confirm empty output, stay
+        -- fail-safe and do not infer absence from clear alone.
+        confirmAbsentWithSearch()
       else
         deliver({ ok = false, error = "unavailable" })
       end

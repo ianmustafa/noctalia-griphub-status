@@ -589,4 +589,111 @@ do
   assertEqual(failedRuns, 0, "timed-out allocation launches no curl")
 end
 
+-- 10. Async allocation respects stale-generation validity, starts payload TTL
+-- at actual write/dispatch, and cleans placeholders when invalidated.
+do
+  local options = { now = 1000 }
+  local files, writes, runs = {}, {}, {}
+  local allocCallback = nil
+  local valid = true
+  local client = AuthClient.new({
+    allocateExclusive = function(path, callback)
+      files[path] = ""
+      allocCallback = { path = path, callback = callback }
+      return true
+    end,
+    run = function(argv, callback)
+      runs[#runs + 1] = { argv = argv, callback = callback }
+      return true
+    end,
+    writeFile = function(path, content)
+      writes[#writes + 1] = { path = path, content = content }
+      files[path] = content
+      return true
+    end,
+    removeFile = function(path) files[path] = nil; return true end,
+    fileExists = function(path) return files[path] ~= nil end,
+    dataDir = "/data/validity-observer",
+    clock = function() return options.now end,
+  })
+  local outcome = nil
+  client:login("http://127.0.0.1:20128", "stale-generation-secret", function(result)
+    outcome = result
+  end, function() return valid end)
+  assertTrue(allocCallback ~= nil, "allocation pending before invalidation")
+  valid = false
+  allocCallback.callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+  assertEqual(#writes, 0, "invalid allocation callback does not write secret")
+  assertEqual(#runs, 0, "invalid allocation callback does not launch curl")
+  assertEqual(files[allocCallback.path], nil, "invalid allocation releases placeholder")
+  assertEqual(outcome ~= nil and outcome.outcome, "connection_error", "invalidated login reports cancellation")
+
+  -- TTL starts at actual write time, not when async allocation began.
+  local ttlOptions = { now = 1000 }
+  local ttlFiles, ttlWrites, ttlRuns = {}, {}, {}
+  local ttlAllocCallback = nil
+  local ttlClient = AuthClient.new({
+    allocateExclusive = function(path, callback)
+      ttlFiles[path] = ""
+      ttlAllocCallback = { path = path, callback = callback }
+      return true
+    end,
+    run = function(argv, callback)
+      ttlRuns[#ttlRuns + 1] = { argv = argv, callback = callback }
+      return true
+    end,
+    writeFile = function(path, content)
+      ttlWrites[#ttlWrites + 1] = { path = path, content = content }
+      ttlFiles[path] = content
+      return true
+    end,
+    removeFile = function(path) ttlFiles[path] = nil; return true end,
+    fileExists = function(path) return ttlFiles[path] ~= nil end,
+    dataDir = "/data/ttl-observer",
+    clock = function() return ttlOptions.now end,
+  })
+  ttlClient:login("http://127.0.0.1:20128", "ttl-delayed-secret", function() end)
+  assertTrue(ttlAllocCallback ~= nil, "TTL allocation pending")
+  ttlOptions.now = 2000
+  ttlAllocCallback.callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+  assertEqual(#ttlWrites, 1, "delayed successful allocation writes secret")
+  assertEqual(#ttlRuns, 1, "delayed successful allocation launches curl")
+  local launchedPath = ttlAllocCallback.path
+  assertTrue(ttlFiles[launchedPath] ~= nil, "launched payload exists at write time")
+  ttlClient:cleanupExpired(2010)
+  assertEqual(ttlFiles[launchedPath], '{"password":"ttl-delayed-secret"}',
+    "age from pre-allocation time does not delete newly launched payload")
+  ttlClient:cleanupExpired(2021)
+  assertEqual(ttlFiles[launchedPath], nil, "payload expires after actual write TTL")
+
+  -- Validity is checked after writing before launching curl.
+  local validCalls = 0
+  local midFiles, midWrites, midRuns = {}, 0, 0
+  local midOutcome = nil
+  local midClient = AuthClient.new({
+    run = function() midRuns = midRuns + 1; return true end,
+    writeFile = function(path, content)
+      midWrites = midWrites + 1
+      midFiles[path] = content
+      return true
+    end,
+    removeFile = function(path) midFiles[path] = nil; return true end,
+    fileExists = function(path) return midFiles[path] ~= nil end,
+    dataDir = "/data/mid-validity-observer",
+    clock = function() return 3000 end,
+  })
+  midClient:login("http://127.0.0.1:20128", "mid-validity-secret", function(result)
+    midOutcome = result
+  end, function()
+    validCalls = validCalls + 1
+    return validCalls <= 3
+  end)
+  assertEqual(midWrites, 1, "validity checked before secret write")
+  assertEqual(midRuns, 0, "validity checked again before curl launch")
+  local midRemaining = 0
+  for _ in pairs(midFiles) do midRemaining = midRemaining + 1 end
+  assertEqual(midRemaining, 0, "written payload cleaned when launch invalidated")
+  assertEqual(midOutcome ~= nil and midOutcome.outcome, "connection_error", "mid-launch invalidation reports cancellation")
+end
+
 print("auth client tests passed")

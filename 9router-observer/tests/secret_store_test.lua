@@ -215,4 +215,65 @@ do
   assertEqual(captured4.ok, false, "unlaunched erase fails")
 end
 
+-- 6. Clear exit 1 is ambiguous, so absence is confirmed only by a reliable
+-- Search query; uncertain or present results stay fail-safe.
+do
+  local function eraseNumbered()
+    local store, runCalls = newHarness()
+    local captured = nil
+    store:erase("https://vps.example:20128", function(result) captured = result end)
+    runCalls[1].callback({ exitCode = 1, timedOut = false, stdout = "", stderr = "" })
+    return store, runCalls, function() return captured end
+  end
+
+  local confirmedStore, confirmedRuns, confirmedResult = eraseNumbered()
+  assertEqual(#confirmedRuns, 2, "ambiguous clear exit 1 issues confirmation query")
+  local searchArgv = confirmedRuns[2].argv
+  assertEqual(searchArgv[1], "secret-tool", "confirmation uses secret-tool")
+  assertEqual(searchArgv[2], "search", "confirmation uses search query")
+  assertEqual(searchArgv[3], "--all", "confirmation queries all matching items")
+  assertEqual(searchArgv[4], "service", "confirmation scoped by service")
+  assertEqual(searchArgv[5], "9router-observer", "confirmation uses Observer service")
+  assertEqual(searchArgv[6], "server", "confirmation scoped by server")
+  assertEqual(searchArgv[7], "https://vps.example:20128", "confirmation uses server scope")
+  confirmedRuns[2].callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+  assertEqual(confirmedResult().ok, true, "empty successful search confirms absence")
+
+  local presentStore, presentRuns, presentResult = eraseNumbered()
+  presentRuns[2].callback({
+    exitCode = 0, timedOut = false,
+    stdout = "label = pw\nattribute.service = 9router-observer\n", stderr = "",
+  })
+  assertEqual(presentResult().ok, false, "query reporting a matching item fails erase")
+
+  local failedStore, failedRuns, failedResult = eraseNumbered()
+  failedRuns[2].callback({
+    exitCode = 1, timedOut = false, stdout = "", stderr = "secret-tool: locked detail\n",
+  })
+  assertEqual(failedResult().ok, false, "failed confirmation query stays fail-safe")
+  assertTrue(not contains(failedResult().error or "", "locked detail"), "confirmation stderr not exposed")
+
+  local timeoutStore, timeoutRuns, timeoutResult = eraseNumbered()
+  timeoutRuns[2].callback({ exitCode = 0, timedOut = true, stdout = "", stderr = "" })
+  assertEqual(timeoutResult().ok, false, "timed-out confirmation query stays fail-safe")
+
+  local missingQueryRuns = {}
+  local missingQuery = SecretStore.new({
+    run = function(argv, callback)
+      missingQueryRuns[#missingQueryRuns + 1] = { argv = argv, callback = callback }
+      if #missingQueryRuns == 1 then
+        callback({ exitCode = 1, timedOut = false, stdout = "", stderr = "" })
+        return true
+      end
+      return false
+    end,
+    writeFile = function() return true end,
+    removeFile = function() return true end,
+    dataDir = "/data/observer",
+  })
+  local missingQueryResult = nil
+  missingQuery:erase("http://localhost:20128", function(result) missingQueryResult = result end)
+  assertEqual(missingQueryResult.ok, false, "unavailable confirmation query does not infer absence")
+end
+
 print("secret store tests passed")

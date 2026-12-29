@@ -313,8 +313,13 @@ function M.new(adapters)
     return removed
   end
 
-  function self:login(baseUrl, password, callback)
+  function self:login(baseUrl, password, callback, isValid)
     local delivered = false
+    local function stillValid()
+      if type(isValid) ~= "function" then return true end
+      local ok, value = pcall(isValid)
+      return ok and value == true
+    end
     local function finish(outcome)
       if delivered then return end
       delivered = true
@@ -330,14 +335,30 @@ function M.new(adapters)
       return true
     end
 
+    if not stillValid() then
+      finish({ outcome = "connection_error", reason = "Login cancelled" })
+      return true
+    end
     self:cleanupExpired()
 
     local payload = "{\"password\":" .. jsonString(password) .. "}"
     local allocationAttempts = 0
 
+    local function releasePlaceholder(path, temp)
+      local cleanupTemp = temp or { path = path, expiresAt = now(), removed = false }
+      cleanupTemp.expiresAt = now()
+      pendingTemps[path] = cleanupTemp
+      removeTempFile(cleanupTemp)
+    end
+
     local function launchCurl(path, temp)
       local function cleanup()
         removeTempFile(temp)
+      end
+      if not stillValid() then
+        cleanup()
+        finish({ outcome = "connection_error", reason = "Login cancelled" })
+        return false
       end
       local argv = {
         "curl", "--disable", "-s", "-i",
@@ -352,6 +373,10 @@ function M.new(adapters)
         if callbackDelivered then return end
         callbackDelivered = true
         cleanup()
+        if not stillValid() then
+          finish({ outcome = "connection_error", reason = "Login cancelled" })
+          return
+        end
         finish(classify(result, now()))
       end
       local ok, accepted = pcall(run, argv, onResult, LOGIN_TIMEOUT_MS)
@@ -367,6 +392,12 @@ function M.new(adapters)
     end
 
     local function writeAndLaunch(path, temp)
+      if not stillValid() then
+        releasePlaceholder(path, temp)
+        finish({ outcome = "connection_error", reason = "Login cancelled" })
+        return
+      end
+      temp.expiresAt = now() + LOGIN_TEMP_TTL_SECONDS
       pendingTemps[path] = temp
       local writeOk, written = pcall(writeFile, path, payload)
       if not writeOk or not written then
@@ -374,11 +405,20 @@ function M.new(adapters)
         finish({ outcome = "connection_error", reason = "Could not prepare login request" })
         return
       end
+      if not stillValid() then
+        removeTempFile(temp)
+        finish({ outcome = "connection_error", reason = "Login cancelled" })
+        return
+      end
       launchCurl(path, temp)
     end
 
     local tryAllocate
     tryAllocate = function()
+      if not stillValid() then
+        finish({ outcome = "connection_error", reason = "Login cancelled" })
+        return
+      end
       allocationAttempts = allocationAttempts + 1
       if allocationAttempts > 8 then
         finish({ outcome = "connection_error", reason = "Could not prepare login request" })
@@ -389,10 +429,9 @@ function M.new(adapters)
         finish({ outcome = "connection_error", reason = "Could not prepare login request" })
         return
       end
-      local startedAt = now()
       local temp = {
         path = path,
-        expiresAt = startedAt + LOGIN_TEMP_TTL_SECONDS,
+        expiresAt = nil,
         removed = false,
       }
       if type(allocateExclusive) == "function" then
@@ -401,14 +440,15 @@ function M.new(adapters)
           callbackFired = true
           local success = result == true
             or (type(result) == "table" and result.timedOut ~= true and tonumber(result.exitCode) == 0)
-          if success then
-            if delivered then
-              local cleanupTemp = { path = path, expiresAt = now(), removed = false }
-              pendingTemps[path] = cleanupTemp
-              removeTempFile(cleanupTemp)
-            else
-              writeAndLaunch(path, temp)
+          if not stillValid() or delivered then
+            if success then releasePlaceholder(path, temp) end
+            if not delivered then
+              finish({ outcome = "connection_error", reason = "Login cancelled" })
             end
+            return
+          end
+          if success then
+            writeAndLaunch(path, temp)
           elseif type(result) == "table" and result.timedOut == true then
             finish({ outcome = "connection_error", reason = "Could not prepare login request" })
           else

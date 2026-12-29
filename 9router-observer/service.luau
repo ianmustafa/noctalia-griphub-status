@@ -95,8 +95,8 @@ local controller = Controller.new({
   },
   clock = function() return os.time() end,
   http = function(request, callback) return noctalia.http(request, callback) end,
-  login = function(baseUrl, password, callback)
-    return authClient:login(baseUrl, password, callback)
+  login = function(baseUrl, password, callback, isValid)
+    return authClient:login(baseUrl, password, callback, isValid)
   end,
   secretStore = secretStore,
   data = data,
