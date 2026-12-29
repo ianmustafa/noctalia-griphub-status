@@ -10,9 +10,11 @@ local DEFAULT_BUSY_HOLD_SECONDS = 12
 local MIN_POLL_SECONDS = 6
 local HEARTBEAT_SECONDS = 25
 local STREAM_LINE_TIMEOUT_SECONDS = 50
--- Capped 20 s reconnect wait + this deadline + one 1 s tick + initial 2 s
--- retry stays under the one-minute target (20 + 35 + 1 + 2 = 58 s).
+-- Capped 20 s reconnect wait + the 35 s first-line or first-snapshot deadline
+-- + one 1 s tick + initial 2 s retry stays under the one-minute target
+-- (20 + 35 + 1 + 2 = 58 s).
 local STREAM_START_TIMEOUT_SECONDS = 35
+local STREAM_SNAPSHOT_TIMEOUT_SECONDS = 35
 local REQUEST_TIMEOUT_SECONDS = 35
 local RETRY_INITIAL_SECONDS = 2
 local RETRY_MAX_SECONDS = 20
@@ -489,6 +491,7 @@ function M.new(adapters)
   local seenPrimed = false
   local lastSeenKey = ""
   local streamHasSnapshot = false
+  local streamAwaitingSnapshot = false
   local streamEventName = nil
   local streamDataLines = {}
 
@@ -803,6 +806,7 @@ function M.new(adapters)
     streamActive = false
     streamStartedAt = nil
     streamLastLineAt = nil
+    streamAwaitingSnapshot = false
   end
 
   function self:snapshot()
@@ -910,14 +914,18 @@ function M.new(adapters)
 
   local function applyActivitySnapshot(data, fromStream)
     if type(data) ~= "table" then return false end
-    local applied = false
-    if type(data.activeRequests) == "table" then
+    local hasActive = type(data.activeRequests) == "table"
+    local hasRecent = type(data.recentRequests) == "table"
+    if not hasActive and not hasRecent then return false end
+    if hasActive then
       state.active_requests = normActive(data.activeRequests)
-      applied = true
+    else
+      -- A partial snapshot without activeRequests cannot confirm live
+      -- activity; clear stale active requests instead of retaining them.
+      state.active_requests = {}
     end
-    if type(data.recentRequests) == "table" then
+    if hasRecent then
       state.recent_requests = normRecent(data.recentRequests)
-      applied = true
       local top = state.recent_requests[1]
       if top ~= nil then
         if top.model ~= "" then state.last_model = top.model end
@@ -938,10 +946,11 @@ function M.new(adapters)
         seenPrimed = true
       end
     end
-    if applied then
+    if hasActive then
       markActivityFresh()
+      return true
     end
-    return applied
+    return false
   end
 
   local function quotaRequestFailureReason(response)
@@ -1309,6 +1318,7 @@ function M.new(adapters)
     streamActive = true
     streamStartedAt = now()
     streamLastLineAt = nil
+    streamAwaitingSnapshot = true
     streamEventName = nil
     streamDataLines = {}
     local ended = false
@@ -1345,6 +1355,7 @@ function M.new(adapters)
         if applyActivitySnapshot(decoded, true) then
           streamReconnecting = false
           streamRetryDelay = 0
+          streamAwaitingSnapshot = false
           streamHasSnapshot = true
           state.last_fetch_at = now()
           refreshReconnecting()
@@ -1387,6 +1398,7 @@ function M.new(adapters)
       streamActive = false
       streamStartedAt = nil
       streamLastLineAt = nil
+      streamAwaitingSnapshot = false
       local code = type(result) == "table" and tonumber(result.status) or nil
       if code == 401 or code == 403 then
         markActivityStale("Session expired")
@@ -1404,6 +1416,7 @@ function M.new(adapters)
       streamHandle = nil
       streamStartedAt = nil
       streamLastLineAt = nil
+      streamAwaitingSnapshot = false
       scheduleStreamReconnect("Unable to open activity stream")
       changed()
       return
@@ -1578,9 +1591,14 @@ function M.new(adapters)
       local silentStart = streamLastLineAt == nil
       local timeout = streamLastLineAt ~= nil and STREAM_LINE_TIMEOUT_SECONDS
         or STREAM_START_TIMEOUT_SECONDS
-      if anchor ~= nil and current - anchor > timeout then
+      local lineStalled = anchor ~= nil and current - anchor > timeout
+      local snapshotStalled = streamAwaitingSnapshot and streamStartedAt ~= nil
+        and current - streamStartedAt > STREAM_SNAPSHOT_TIMEOUT_SECONDS
+      if lineStalled or snapshotStalled then
         stopStreamHandle()
-        scheduleStreamReconnect("Activity stream stalled", silentStart)
+        local reason = lineStalled and "Activity stream stalled"
+          or "Activity stream snapshot stalled"
+        scheduleStreamReconnect(reason, silentStart)
         changed()
       end
     end
@@ -1634,6 +1652,7 @@ M.STREAM_RECONNECT_SECONDS = STREAM_RECONNECT_SECONDS
 M.HEARTBEAT_SECONDS = HEARTBEAT_SECONDS
 M.STREAM_LINE_TIMEOUT_SECONDS = STREAM_LINE_TIMEOUT_SECONDS
 M.STREAM_START_TIMEOUT_SECONDS = STREAM_START_TIMEOUT_SECONDS
+M.STREAM_SNAPSHOT_TIMEOUT_SECONDS = STREAM_SNAPSHOT_TIMEOUT_SECONDS
 M.REQUEST_TIMEOUT_SECONDS = REQUEST_TIMEOUT_SECONDS
 M.RETRY_INITIAL_SECONDS = RETRY_INITIAL_SECONDS
 M.RETRY_MAX_SECONDS = RETRY_MAX_SECONDS

@@ -135,19 +135,26 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   liveness clock. An idle stream that only receives heartbeats stays connected
   and is never treated as failed just because no request activity occurred.
 - **Silent streams are replaced.** A stream that receives no line for 50 s
-  after its last line (allowing one missed 25 s heartbeat plus slack) or 35 s
-  before its first line is stopped and replaced with bounded reconnect backoff
-  (2 s, doubling to 20 s, reset by a received line). A stream that never
+  after its last line (allowing one missed 25 s heartbeat plus slack), or does
+  not receive its first line within 35 s, or does not deliver a valid
+  `activeRequests`-bearing activity snapshot within 35 s of stream start, is
+  stopped and replaced with bounded reconnect backoff (2 s, doubling to 20 s,
+  reset by a received line). The snapshot deadline is independent of line
+  liveness: heartbeats or named provider frames keep a stream alive but do not
+  extend it, so a heartbeat-only replacement cannot remain indefinitely masked.
+  Once a valid activity snapshot has arrived, the snapshot deadline no longer
+  applies and idle heartbeats keep that stream healthy. A stream that never
   delivers its first line resets a previously escalated backoff before the
   reconnect delay. Even when a capped 20 s reconnect wait was scheduled just
-  before connectivity returned, the 35 s start deadline plus one 1 s update
-  tick plus the initial 2 s retry stays within one minute (20 + 35 + 1 + 2 =
-  58 s). The 35 s deadline still leaves 10 s beyond the 25 s heartbeat interval
-  for a first line. A slow server or lifecycle can still delay the first line,
-  but the combined deadline no longer exceeds the one-minute target. This is
-  also the conservative fallback when a server or proxy provides no usable
-  heartbeat evidence. If stream support is unavailable, Observer reports
-  reconnecting and keeps using periodic REST polls.
+  before connectivity returned, the 35 s first-line/snapshot deadline plus one
+  1 s update tick plus the initial 2 s retry stays within one minute
+  (20 + 35 + 1 + 2 = 58 s). The 35 s deadline still leaves 10 s beyond the 25 s
+  heartbeat interval for a first line. A slow server or lifecycle can still
+  delay the first line or snapshot, but the combined deadline no longer exceeds
+  the one-minute target. This is also the conservative fallback when a server
+  or proxy provides no usable heartbeat evidence. If stream support is
+  unavailable, Observer reports reconnecting and keeps using periodic REST
+  polls.
 - **Requests have watchdogs and real concurrency bounds.** Usage and quota HTTP
   requests are abandoned logically after 35 s without a callback and retried
   with the same 2–20 s paced backoff. Per-cycle work is sequential (five usage
@@ -215,15 +222,17 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
   from the last line, or at most 53 s including the 1 s update tick. Reconnect
   waits cap at 20 s after repeated failures, and 25 s heartbeats keep idle
   streams alive.
-- The stream-start deadline is 35 s, still above the 25 s heartbeat interval
-  with 10 s slack. It works with a capped 20 s reconnect wait, the 1 s update
-  tick and the initial 2 s retry to keep the worst-case combined budget at
-  20 + 35 + 1 + 2 = 58 s, inside the one-minute target. A slow server,
-  buffering reverse proxy or rate limiting can still prevent any line from
-  arriving on every attempt; configure `proxy_buffering off` and treat that as
-  an external limitation rather than weakening the deadlines or claiming a
-  guarantee for abnormal external conditions. Live VPS/Tailscale validation is
-  tracked separately and has not been performed in this offline environment.
+- The stream-start and initial-valid-snapshot deadlines are both 35 s, still
+  above the 25 s heartbeat interval with 10 s slack. Either deadline works with
+  a capped 20 s reconnect wait, the 1 s update tick and the initial 2 s retry
+  (heartbeats reset reconnect backoff without extending the snapshot deadline)
+  to keep the worst-case combined budget at 20 + 35 + 1 + 2 = 58 s, inside the
+  one-minute target. A slow server, buffering reverse proxy or rate limiting
+  can still prevent any line or snapshot from arriving on every attempt;
+  configure `proxy_buffering off` and treat that as an external limitation
+  rather than weakening the deadlines or claiming a guarantee for abnormal
+  external conditions. Live VPS/Tailscale validation is tracked separately and
+  has not been performed in this offline environment.
 - Automated controlled-clock checks assert fresh status within 60 s of
   reachability for delayed boot connectivity, sustained outage retry, silent
   stream replacement, a silent initial stream start and a silent stream after
@@ -303,8 +312,10 @@ UI or published state and no secrets are written to disk for this mode.
   parsed separately rather than overwriting stats. Stream lines including
   heartbeats and named activity provider frames maintain liveness and reset
   retry backoff, but after a stream failure activity masking clears only when
-  the replacement stream delivers a valid unnamed snapshot with active/recent
-  request fields; REST fallback alone cannot unmask it. During a stream outage
+  the replacement stream delivers a valid unnamed snapshot containing an
+  `activeRequests` list. A partial `recentRequests`-only snapshot cannot
+  confirm live activity; it clears stale active requests and keeps masking.
+  REST fallback alone cannot unmask a recovering stream. During a stream outage
   the bar shows its compact reconnecting or stale indicator and active requests
   are masked. Usage/quota retries with a healthy stream keep current activity
   visible while stale data is labelled, and the panel shows the global
