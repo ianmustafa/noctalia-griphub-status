@@ -1015,4 +1015,178 @@ do
   assertEqual(h.data:snapshot().busy, false, "REST completion busy state expires after the hold window")
 end
 
+-- 13. A REST callback dispatched before a stream outage may apply usage totals
+-- but must not restore stale activity or overwrite cleared stream state.
+do
+  local function statsBody(requests, activeModel, recentModel, timestamp)
+    local active = {}
+    if activeModel ~= nil then active[1] = { model = activeModel, provider = "openai", count = 1 } end
+    local recent = {}
+    if recentModel ~= nil then
+      recent[1] = { model = recentModel, provider = "openai", timestamp = timestamp }
+    end
+    return {
+      totalRequests = requests, totalCost = 0.5, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = active, recentRequests = recent, byModel = {},
+    }
+  end
+  local function pendingStats(h, period)
+    local list = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+    end)
+    for _, item in ipairs(list) do
+      if not item.call.done then return item.call end
+    end
+    return nil
+  end
+
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 2 } })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  for _, period in ipairs(ObserverData.PERIODS) do
+    local call = pendingStats(h, period)
+    assertTrue(call ~= nil, "initial stats request for " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = statsBody(1, nil, nil, nil) })
+  end
+  local providers = findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+  providers.done = true
+  providers.callback({ ok = true, status = 200, body = { connections = {} } })
+  local stream = h.streamCalls[1]
+  local streamKey = "live-pre-outage-snapshot"
+  h.decoded[streamKey] = {
+    activeRequests = { { model = "live-pre-outage", provider = "openai", count = 1 } },
+    recentRequests = { { model = "live-pre-outage", provider = "openai", timestamp = "2026-12-28T10:00:00Z" } },
+  }
+  stream.onLine("data: " .. streamKey)
+  stream.onLine("")
+  local baseline = h.data:snapshot()
+  assertEqual(baseline.activity_freshness, "fresh", "baseline stream activity fresh")
+  assertEqual(baseline.busy, true, "baseline active request busy")
+
+  h.setNow(1012)
+  stream.onLine(": ping")
+  stream.onLine("")
+  h.data:update()
+  local oldRest = pendingStats(h, "today")
+  assertTrue(oldRest ~= nil, "pre-outage REST dispatch started")
+  stream.onClose({ ok = true, status = 200 })
+  local stale = h.data:snapshot()
+  assertEqual(stale.activity_freshness, "stale", "stream close marks activity stale")
+  assertEqual(#stale.active_requests, 0, "stream close clears active activity")
+
+  oldRest.done = true
+  oldRest.callback({
+    ok = true,
+    status = 200,
+    body = statsBody(9, "stale-rest-model", "stale-rest-model", "2026-12-28T09:00:00Z"),
+  })
+  local afterOld = h.data:snapshot()
+  assertEqual(afterOld.period_totals.today.requests, 9, "older callback still applies usage totals")
+  assertEqual(#afterOld.active_requests, 0, "older callback cannot restore active requests after outage")
+  assertEqual(afterOld.busy, false, "older callback cannot restore busy state after outage")
+  assertEqual(afterOld.last_model, "live-pre-outage", "older callback cannot overwrite last model after outage")
+  assertEqual(afterOld.activity_freshness, "stale", "older callback keeps activity stale")
+  assertEqual(afterOld.activity_reconnecting, true, "older callback keeps stream reconnecting")
+end
+
+-- 14. A partially failed first usage cycle with a valid retained period is
+-- stale rather than unavailable, while aggregate success time remains distinct.
+do
+  local h = newHarness({ now = 1000 })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local function pendingStats(period)
+    local list = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+    end)
+    for _, item in ipairs(list) do
+      if not item.call.done then return item.call end
+    end
+    return nil
+  end
+  local today = pendingStats("today")
+  assertTrue(today ~= nil, "initial today request starts")
+  today.done = true
+  today.callback({ ok = true, status = 200, body = {
+    totalRequests = 7, totalCost = 0.7, totalPromptTokens = 70,
+    totalCompletionTokens = 35, totalCachedTokens = 0,
+    activeRequests = {}, recentRequests = {}, byModel = {},
+  } })
+  local day24 = pendingStats("24h")
+  assertTrue(day24 ~= nil, "second period request starts")
+  day24.done = true
+  day24.callback({ ok = true, status = 200, body = {} })
+  for _, period in ipairs({ "7d", "30d", "60d" }) do
+    local call = pendingStats(period)
+    assertTrue(call ~= nil, "remaining period request starts for " .. period)
+    call.done = true
+    call.callback({ ok = true, status = 200, body = {
+      totalRequests = 8, totalCost = 0.8, totalPromptTokens = 80,
+      totalCompletionTokens = 40, totalCachedTokens = 0,
+      activeRequests = {}, recentRequests = {}, byModel = {},
+    } })
+  end
+  local partial = h.data:snapshot()
+  assertEqual(partial.period_totals.today.requests, 7, "valid first period retained")
+  assertEqual(partial.period_freshness.today, "fresh", "valid first period remains fresh")
+  assertEqual(partial.usage_freshness, "stale", "partial first cycle is stale from retained period data")
+  assertEqual(partial.usage_updated_at, nil, "partial first cycle keeps aggregate success time unavailable")
+  assertEqual(partial.usage_reason ~= nil, true, "partial first cycle records failure reason")
+  assertEqual(partial.reconnecting, true, "partial first cycle reports reconnecting")
+end
+
+-- 15. Only known 9Router 0.6.5 unsupported quota messages are local and
+-- non-retrying; transient or unrecognized messages stay failures.
+do
+  local knownUnsupported = {
+    "Usage not available for this connection",
+    "Usage API not implemented for custom-provider.v2",
+    "OpenAI exposes no quota API for Sign in with ChatGPT. Check plan usage at https://chatgpt.com/settings/usage.",
+  }
+  local transientOrUnknown = {
+    "Codex connected. Usage API temporarily unavailable (503).",
+    "OpenRouter usage API error (429)",
+    "Usage API not implemented for ",
+    "Usage API not implemented for bad provider",
+    "Usage not available for this connection.",
+  }
+  local function quotaSnapshotFor(message)
+    local h = newHarness({ now = 1000 })
+    h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+    local providers = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/providers"
+    end)[1].call
+    providers.callback({ ok = true, status = 200, body = {
+      connections = { { id = "c1", provider = "chatgpt", name = "ChatGPT", isActive = true } },
+    } })
+    local quota = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/c1"
+    end)[1].call
+    quota.callback({ ok = true, status = 200, body = { message = message } })
+    return h
+  end
+  for _, message in ipairs(knownUnsupported) do
+    local h = quotaSnapshotFor(message)
+    local state = h.data:snapshot()
+    assertTrue(state.quotas_freshness == "fresh" or state.quotas_freshness == "stale",
+      "known unsupported message stays local: " .. message)
+    assertEqual(state.quotas[1].available, false, "known unsupported account unavailable: " .. message)
+    assertEqual(state.reconnecting, false, "known unsupported message does not reconnect: " .. message)
+    assertEqual(state.quotas_reason, nil, "known unsupported message records no failure: " .. message)
+    h.setNow(1002)
+    h.data:update()
+    assertEqual(#findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/providers"
+    end), 1, "known unsupported message does not retry: " .. message)
+  end
+  for _, message in ipairs(transientOrUnknown) do
+    local h = quotaSnapshotFor(message)
+    local state = h.data:snapshot()
+    assertEqual(state.quotas_freshness, "unavailable", "unknown or transient quota message fails: " .. message)
+    assertEqual(state.quotas[1].available, false, "failed unknown account unavailable: " .. message)
+    assertEqual(state.reconnecting, true, "unknown quota failure reports reconnecting: " .. message)
+    assertTrue(state.quotas_reason ~= nil, "unknown quota failure records reason: " .. message)
+  end
+end
+
 print("observer data tests passed")

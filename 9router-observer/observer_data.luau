@@ -9,7 +9,7 @@ local DEFAULT_REFRESH_SECONDS = 5
 local DEFAULT_BUSY_HOLD_SECONDS = 12
 local MIN_POLL_SECONDS = 6
 local HEARTBEAT_SECONDS = 25
-local STREAM_LINE_TIMEOUT_SECONDS = 50
+local STREAM_LINE_TIMEOUT_SECONDS = 35
 -- Capped 20 s reconnect wait + the 35 s first-line or first-snapshot deadline
 -- + one 1 s tick + initial 2 s retry stays under the one-minute target
 -- (20 + 35 + 1 + 2 = 58 s).
@@ -512,6 +512,7 @@ function M.new(adapters)
   local streamAwaitingSnapshot = false
   local streamSnapshotSince = nil
   local streamSnapshotSeq = 0
+  local activityEpoch = 0
   local streamOutageRefreshRequested = false
   local usageFollowUpPending = false
   local quotaFollowUpPending = false
@@ -732,6 +733,7 @@ function M.new(adapters)
   end
 
   local function markActivityStale(reason)
+    activityEpoch = activityEpoch + 1
     state.active_requests = {}
     state.active_providers = {}
     lastArrivalAt = nil
@@ -757,6 +759,13 @@ function M.new(adapters)
     return math.min(previous * 2, RETRY_MAX_SECONDS)
   end
 
+  local function hasUsagePeriodData()
+    for _, period in ipairs(PERIODS) do
+      if state.period_totals[period] ~= nil then return true end
+    end
+    return false
+  end
+
   local function markUsageStale(reason, allPeriods)
     if allPeriods then
       for _, period in ipairs(PERIODS) do
@@ -765,7 +774,7 @@ function M.new(adapters)
         end
       end
     end
-    if state.usage_updated_at ~= nil then
+    if hasUsagePeriodData() then
       state.usage_freshness = "stale"
     else
       state.usage_freshness = "unavailable"
@@ -1005,10 +1014,27 @@ function M.new(adapters)
     return sharedFailureReason(code) or "Invalid quota response"
   end
 
+  local KNOWN_UNSUPPORTED_QUOTA_MESSAGES = {
+    ["Usage not available for this connection"] = true,
+    ["OpenAI exposes no quota API for Sign in with ChatGPT. Check plan usage at https://chatgpt.com/settings/usage."] = true,
+  }
+  local UNSUPPORTED_PROVIDER_PREFIX = "Usage API not implemented for "
+
+  local function isKnownUnsupportedQuotaMessage(message)
+    if type(message) ~= "string" then return false end
+    if KNOWN_UNSUPPORTED_QUOTA_MESSAGES[message] == true then return true end
+    if message:sub(1, #UNSUPPORTED_PROVIDER_PREFIX) == UNSUPPORTED_PROVIDER_PREFIX then
+      local provider = message:sub(#UNSUPPORTED_PROVIDER_PREFIX + 1)
+      return provider ~= "" and provider:match("^[%w%-%._]+$") ~= nil
+    end
+    return false
+  end
+
   local function isUnsupportedQuotaResponse(quotaData)
     return type(quotaData) == "table"
       and type(quotaData.quotas) ~= "table"
-      and quotaData.message == "Usage not available for this connection"
+      and quotaData.error == nil
+      and isKnownUnsupportedQuotaMessage(quotaData.message)
   end
 
   local function fetchQuotas(gen)
@@ -1278,6 +1304,7 @@ function M.new(adapters)
       local period = PERIODS[index]
       index = index + 1
       local activitySeqAtDispatch = streamSnapshotSeq
+      local activityEpochAtDispatch = activityEpoch
       local request = {
         url = state.base_url .. "/api/usage/stats?period=" .. period,
         method = "GET",
@@ -1327,7 +1354,9 @@ function M.new(adapters)
         -- Reconcile activity from REST snapshots even after the stream has
         -- reported a snapshot, but never let a REST request dispatched before
         -- a newer stream snapshot overwrite that stream state.
-        if type(decoded) == "table" and activitySeqAtDispatch == streamSnapshotSeq then
+        if type(decoded) == "table"
+          and activitySeqAtDispatch == streamSnapshotSeq
+          and activityEpochAtDispatch == activityEpoch then
           applyActivitySnapshot(decoded, false)
         end
         changed()
@@ -1695,8 +1724,8 @@ function M.new(adapters)
         and current - streamSnapshotSince > STREAM_SNAPSHOT_TIMEOUT_SECONDS
       if lineStalled or snapshotStalled then
         stopStreamHandle()
-        local reason = lineStalled and "Activity stream stalled"
-          or "Activity stream snapshot stalled"
+        local reason = snapshotStalled and "Activity stream snapshot stalled"
+          or "Activity stream stalled"
         scheduleStreamReconnect(reason, silentStart)
         changed()
       end

@@ -300,7 +300,7 @@ do
       assertEqual(s.last_model, "claude-sonnet", "last model is preserved as stale last-known")
     end
   end
-  assertTrue(clearedAt ~= nil and clearedAt > 1050, "silent stream becomes stale after deadline")
+  assertTrue(clearedAt ~= nil and clearedAt > 1035, "silent stream becomes stale after deadline")
 end
 
 -- 1c. Usage/quota retries alone leave a healthy stream's live activity visible.
@@ -1473,6 +1473,140 @@ do
   assertEqual(unavailable.quota_fetched_at, nil, "never-successful quota refresh keeps no success time")
   assertEqual(unavailable.quotas_updated_at, nil, "never-successful displayed quota time stays nil")
   assertEqual(unavailable.quotas_freshness, "unavailable", "never-successful quota refresh stays unavailable")
+end
+
+-- 12. A silent stalled stream with healthy nonzero-latency sequential REST and
+-- real quota fixtures recovers activity, usage and quotas within one minute.
+do
+  local providersBody = {
+    connections = {
+      { id = "c1", provider = "openai", name = "OpenAI", isActive = true },
+      { id = "c2", provider = "antigravity", name = "Antigravity", isActive = true },
+    },
+  }
+  local h = newHarness({ now = 2000, config = { refresh_seconds = 120 } })
+  h.decoded["silent-stream"] = {
+    activeRequests = { { model = "silent-model", provider = "openai", count = 1 } },
+    recentRequests = {
+      { model = "silent-model", provider = "openai", timestamp = "2026-12-28T10:00:00Z" },
+    },
+  }
+  h.decoded["silent-stats"] = usagePayload(4)
+  h.decoded["silent-providers"] = providersBody
+  h.decoded["silent-c1"] = {
+    plan = "Pro",
+    quotas = { codex = { displayName = "Codex", used = 10, total = 100 } },
+  }
+  h.decoded["silent-c2"] = {
+    plan = "Free",
+    quotas = { gemini_session = { displayName = "Gemini", used = 5, total = 100 } },
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  local initialStream = h.streamCalls[1]
+  sendStreamFrame(initialStream, "silent-stream")
+  initialStream.snapshotSent = true
+  respondStatsCycle(h, "silent-stats")
+  local initialProviders = providerRequests(h)[1].call
+  initialProviders.done = true
+  initialProviders.callback({ ok = true, status = 200, body = "silent-providers" })
+  local initialC1 = pendingQuota(h, "c1")
+  initialC1.done = true
+  initialC1.callback({ ok = true, status = 200, body = "silent-c1" })
+  local initialC2 = pendingQuota(h, "c2")
+  initialC2.done = true
+  initialC2.callback({ ok = true, status = 200, body = "silent-c2" })
+  local baseline = h.data:snapshot()
+  assertEqual(baseline.activity_freshness, "fresh", "baseline activity fresh")
+  assertEqual(baseline.usage_freshness, "fresh", "baseline usage fresh")
+  assertEqual(baseline.quotas_freshness, "fresh", "baseline quotas fresh")
+
+  local latencySeconds = 2
+  local httpDue = {}
+  local streamDue = {}
+  local function schedulePending(at)
+    for _, call in ipairs(h.httpCalls) do
+      if not call.done and httpDue[call] == nil then httpDue[call] = at + latencySeconds end
+    end
+    local stream = h.streamCalls[#h.streamCalls]
+    if stream ~= nil and not stream.stopped and stream.snapshotSent ~= true
+      and streamDue[stream] == nil then
+      streamDue[stream] = at + latencySeconds
+    end
+  end
+  local function responseBodyFor(request)
+    local url = request.url
+    if url:find("/api/usage/stats?period=", 1, true) ~= nil then return "silent-stats" end
+    if url:find("/api/providers", 1, true) ~= nil then return "silent-providers" end
+    if url:find("/api/usage/c1", 1, true) ~= nil then return "silent-c1" end
+    if url:find("/api/usage/c2", 1, true) ~= nil then return "silent-c2" end
+    return nil
+  end
+  local function respondDue(at)
+    local progressed = true
+    while progressed do
+      progressed = false
+      for _, call in ipairs(h.httpCalls) do
+        if not call.done and httpDue[call] ~= nil and httpDue[call] <= at then
+          local bodyKey = responseBodyFor(call.request)
+          assertTrue(bodyKey ~= nil, "test knows response for " .. call.request.url)
+          call.done = true
+          call.callback({ ok = true, status = 200, body = bodyKey })
+          progressed = true
+        end
+      end
+      for stream, due in pairs(streamDue) do
+        if due <= at and not stream.stopped and stream.snapshotSent ~= true then
+          stream.snapshotSent = true
+          sendStreamFrame(stream, "silent-stream")
+          progressed = true
+        end
+      end
+      for _, call in ipairs(h.httpCalls) do
+        if not call.done and httpDue[call] == nil then httpDue[call] = at + latencySeconds end
+      end
+      local stream = h.streamCalls[#h.streamCalls]
+      if stream ~= nil and not stream.stopped and stream.snapshotSent ~= true
+        and streamDue[stream] == nil then
+        streamDue[stream] = at + latencySeconds
+      end
+    end
+  end
+
+  local freshAt = nil
+  for at = 2001, 2061 do
+    h.setNow(at)
+    h.data:update()
+    schedulePending(at)
+    respondDue(at)
+    local state = h.data:snapshot()
+    if state.activity_freshness == "fresh"
+      and state.usage_freshness == "fresh"
+      and state.quotas_freshness == "fresh"
+      and state.reconnecting == false
+      and (state.activity_updated_at or 0) > 2000
+      and (state.usage_updated_at or 0) > 2000
+      and (state.quota_fetched_at or 0) > 2000 then
+      freshAt = at
+      break
+    end
+  end
+  assertTrue(freshAt ~= nil, "silent stream and healthy REST recover all three fresh")
+  assertTrue(freshAt - 2000 <= 60,
+    "silent stream plus sequential nonzero-latency REST meets one-minute target, got "
+      .. tostring(freshAt and freshAt - 2000))
+  assertTrue(freshAt >= 2040, "recovery includes nonzero sequential request latency")
+  local recovered = h.data:snapshot()
+  assertEqual(#h.streamCalls, 2, "silent stream was replaced once")
+  assertEqual(recovered.reconnecting, false, "reconciliation clears reconnecting")
+  assertEqual(recovered.usage_freshness, "fresh", "usage fresh after nonzero-latency cycle")
+  assertEqual(recovered.quotas_freshness, "fresh", "quotas fresh after nonzero-latency cycle")
+  assertEqual(recovered.activity_freshness, "fresh", "activity fresh after replacement snapshot")
+  assertTrue(recovered.usage_updated_at ~= nil and recovered.usage_updated_at > 2000,
+    "usage success time advanced with nonzero latency")
+  assertTrue(recovered.quota_fetched_at ~= nil and recovered.quota_fetched_at > 2000,
+    "quota success time advanced with nonzero latency")
+  assertTrue(recovered.activity_updated_at ~= nil and recovered.activity_updated_at > 2000,
+    "activity success time advanced with nonzero latency")
 end
 
 print("observer recovery tests passed")

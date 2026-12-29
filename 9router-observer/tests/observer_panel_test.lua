@@ -758,4 +758,39 @@ local recoveredText = allText(rendered)
 assertTrue(recoveredText:find("Reconnecting…", 1, true) == nil, "fresh state clears reconnecting banner")
 assertTrue(recoveredText:find("Request in flight", 1, true) ~= nil, "fresh state shows live activity")
 
+-- A partial first usage refresh keeps valid period data visible and stale,
+-- not unavailable, with the failure reason detailed.
+resetOutputs()
+local partialFirstUsageState = {
+  status = "connected", base_url = "https://vps.example:20128",
+  auth_mode = "password", remember_password = false, show_model_label = true,
+  busy = false, display_model = "openai/gpt-5",
+  last_model = "openai/gpt-5", last_provider = "openai",
+  last_timestamp = recentIso, last_fetch_at = os.time(),
+  activity_available = true, activity_freshness = "fresh",
+  active_requests = {}, recent_requests = {},
+  period_totals = {
+    today = { requests = 427, cost = 0.25, prompt_tokens = 1200, completion_tokens = 300, cached_tokens = 10 },
+  },
+  models_usage = { today = {} },
+  period_freshness = { today = "fresh" },
+  usage_freshness = "stale",
+  usage_reason = "Invalid usage response",
+  usage_updated_at = nil,
+  quotas_available = false,
+  quotas_freshness = "unavailable",
+  quotas = {},
+  reconnecting = true,
+}
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(partialFirstUsageState)
+if findButton(rendered, "Activity") then click(findButton(rendered, "Activity")) end
+local partialFirstText = allText(rendered)
+assertTrue(partialFirstText:find("Usage is stale: Invalid usage response", 1, true) ~= nil,
+  "partial first usage shows stale detail reason")
+assertTrue(partialFirstText:find("427", 1, true) ~= nil,
+  "partial first usage keeps retained period value visible")
+assertTrue(partialFirstText:find("Usage data unavailable.", 1, true) == nil,
+  "partial first usage with retained period is not shown as unavailable")
+
 print("observer panel tests passed")
