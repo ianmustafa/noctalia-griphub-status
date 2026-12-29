@@ -2560,8 +2560,10 @@ do
   assertEqual(failed.reconnecting, true, "Antigravity forbidden enters retry state")
 end
 
--- 37. Unsaturated recent history rejects strictly older historical timestamps
--- while still accepting same-millisecond new completions.
+-- 37. Strictly older unseen rows are ambiguous (historical reordering/window
+-- shifting or late-published completions): display coverage is retained while
+-- busy stays conservatively quiet; same-millisecond new completions still mark
+-- busy, and strictly newer rows remain unambiguous.
 do
   local h = newHarness({ now = 1000, config = { refresh_seconds = 120, busy_hold_seconds = 12 } })
   h.decoded["unsat-prime"] = {
@@ -2593,8 +2595,20 @@ do
   send("unsat-prime")
   h.setNow(1005)
   send("unsat-old")
+  local ambiguous = h.data:snapshot()
+  assertEqual(ambiguous.busy, false,
+    "strictly older unseen row conservatively avoids false busy when ambiguous")
+  local displayedOlder = false
+  for _, row in ipairs(ambiguous.recent_requests) do
+    if row.model == "older-model" then displayedOlder = true end
+  end
+  assertTrue(displayedOlder,
+    "late-published older row still updates displayed recent coverage")
+  -- Repeating the same historical/older row must not later become busy.
+  h.setNow(1008)
+  send("unsat-old")
   assertEqual(h.data:snapshot().busy, false,
-    "strictly older unseen row in unsaturated history is rejected")
+    "repeated ambiguous older row stays conservatively quiet")
   h.setNow(1010)
   send("unsat-same-ms")
   assertEqual(h.data:snapshot().busy, true,
@@ -2627,6 +2641,164 @@ do
   assertEqual(#state.active_requests, 0, "old REST response cannot restore active rows after named activity")
   assertEqual(state.busy, false, "old REST response cannot restore busy after named activity")
   assertEqual(#state.recent_requests, 0, "old REST response cannot restore recent rows after named activity")
+end
+
+-- 39. Expired queued quota work aborts inside a synchronous submission pump
+-- while the newest account handle is not yet assigned; the aborted cycle must
+-- not dispatch that account and must settle/finalize so retry proceeds.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 120 } })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.data:refresh()
+  h.data:refresh()
+  local providersUrl = "http://localhost:20128/api/providers"
+  local providerCalls = findHttp(h, function(request) return request.url == providersUrl end)
+  local currentProvider = providerCalls[#providerCalls].call
+  assertEqual(#h.httpCalls, 6, "six physical slots occupied before quota work")
+  local connections = {}
+  for index = 1, 5 do
+    connections[index] = {
+      id = "pump-" .. tostring(index), provider = "openai",
+      name = "Pump " .. tostring(index), isActive = true,
+    }
+  end
+  currentProvider.done = true
+  currentProvider.callback({ ok = true, status = 200, body = { connections = connections } })
+  local function quotaUrl(index)
+    return "http://localhost:20128/api/usage/pump-" .. tostring(index)
+  end
+  local function quotaCall(index)
+    local calls = findHttp(h, function(request) return request.url == quotaUrl(index) end)
+    for _, item in ipairs(calls) do
+      if not item.call.done then return item.call end
+    end
+    return nil
+  end
+  local firstQuota = quotaCall(1)
+  assertTrue(firstQuota ~= nil, "first quota account dispatches into the one free slot")
+  assertEqual(quotaCall(2), nil, "remaining quota accounts wait in the shared queue")
+
+  h.setNow(1036)
+  firstQuota.done = true
+  firstQuota.callback({ ok = true, status = 200, body = {
+    plan = "Pro",
+    quotas = { codex = { displayName = "Codex", used = 10, total = 100 } },
+  } })
+  assertEqual(#findHttp(h, function(request) return request.url == quotaUrl(5) end), 0,
+    "aborted cycle never dispatches the account submitted during expiry pump")
+  assertEqual(#h.httpCalls, 7, "no new physical HTTP call launched after queue-expiry abort")
+  local final = h.data:snapshot()
+  assertEqual(#final.quotas, 5, "all five quota accounts are finalized by the aborted cycle")
+  for index = 1, 5 do
+    assertEqual(final.quotas[index].available, false,
+      "account " .. tostring(index) .. " unavailable in aborted cycle")
+  end
+  assertEqual(final.quotas_freshness, "unavailable", "aborted cycle publishes no fresh quota snapshot")
+  assertEqual(final.quota_fetched_at, nil, "aborted cycle records no quota success time")
+  assertEqual(final.reconnecting, true, "aborted cycle reports reconnecting")
+
+  h.setNow(1038)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return request.url == providersUrl end),
+    #providerCalls + 1, "aborted cycle settles and schedules its bounded retry")
+end
+
+-- 40. Named provider events have separate ordering from full snapshots so
+-- older REST active details for still-active providers are applied without
+-- resurrecting inactive providers, and an in-flight ambiguity schedules a new
+-- REST reconciliation cycle.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 2, busy_hold_seconds = 12 } })
+  local oldAg = { model = "old-antigravity", provider = "antigravity", count = 1 }
+  local oldOpen = { model = "old-openai", provider = "openai", count = 1 }
+  local remainingAg = { model = "remaining-antigravity", provider = "antigravity", count = 1 }
+  local staleOpen = { model = "stale-openai", provider = "openai", count = 1 }
+  h.decoded["provider-order-full"] = {
+    activeRequests = { oldAg, oldOpen },
+    recentRequests = {},
+  }
+  h.decoded["provider-order-activity"] = { "antigravity" }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept = " .. accept } end)
+  local stream = h.streamCalls[1]
+  local function sendStream(key, eventName)
+    if eventName ~= nil then stream.onLine("event: " .. eventName) end
+    stream.onLine("data: " .. key)
+    stream.onLine("")
+  end
+  local function body(requests, active, recent)
+    return {
+      totalRequests = requests, totalCost = 0.1, totalPromptTokens = 10,
+      totalCompletionTokens = 5, totalCachedTokens = 0,
+      activeRequests = active or {}, recentRequests = recent or {}, byModel = {},
+    }
+  end
+  local function pendingStats(period)
+    local url = "http://localhost:20128/api/usage/stats?period=" .. period
+    local calls = findHttp(h, function(request) return request.url == url end)
+    for index = #calls, 1, -1 do
+      if not calls[index].call.done then return calls[index].call end
+    end
+    return nil
+  end
+  local function respond(call, responseBody)
+    assertTrue(call ~= nil, "expected pending stats call")
+    call.done = true
+    call.callback({ ok = true, status = 200, body = responseBody })
+  end
+
+  -- Full stream snapshot establishes detailed rows before the REST cycle.
+  sendStream("provider-order-full")
+  for _, period in ipairs(ObserverData.PERIODS) do
+    respond(pendingStats(period), body(1, { oldAg, oldOpen }, {}))
+  end
+  local baseline = h.data:snapshot()
+  assertEqual(baseline.period_totals.today.requests, 1, "baseline usage totals recorded")
+  assertEqual(#baseline.active_requests, 2, "baseline active rows retained")
+
+  -- The next poll dispatches REST, then a provider-only activity event arrives
+  -- before that REST response. The event narrows providers to antigravity.
+  h.setNow(1012)
+  h.data:update()
+  local todayCall = pendingStats("today")
+  assertTrue(todayCall ~= nil, "next REST stats request is in flight")
+  assertEqual(#findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end), 2, "second today REST request dispatched before named event")
+  sendStream("provider-order-activity", "activity")
+  local afterEvent = h.data:snapshot()
+  assertEqual(#afterEvent.active_providers, 1, "named event records active provider")
+  assertEqual(afterEvent.active_providers[1], "antigravity", "active provider is antigravity")
+
+  respond(todayCall, body(7, { remainingAg, staleOpen }, {
+    { model = "stale-recent", provider = "openai", timestamp = "2026-12-28T12:00:00Z" },
+  }))
+  local afterRest = h.data:snapshot()
+  assertEqual(afterRest.period_totals.today.requests, 7, "REST totals still update after provider event")
+  assertEqual(#afterRest.active_requests, 1, "filtered REST removes inactive provider stale row")
+  assertEqual(afterRest.active_requests[1].model, "remaining-antigravity",
+    "valid REST detail for still-active provider is retained")
+  assertEqual(afterRest.busy, true, "remaining active detail keeps busy state")
+  assertEqual(#afterRest.recent_requests, 0,
+    "ambiguous older REST recent view is conservatively discarded")
+
+  -- Finish the current stats cycle; the ambiguity schedules an immediate
+  -- follow-up reconciliation cycle.
+  for _, period in ipairs({ "24h", "7d", "30d", "60d" }) do
+    respond(pendingStats(period), body(8, { remainingAg }, {}))
+  end
+  local completed = h.data:snapshot()
+  assertEqual(completed.period_totals.today.requests, 7, "today total remains from first response")
+  assertEqual(completed.period_totals["60d"].requests, 8, "remaining periods complete the cycle")
+  local todayBeforeReconcile = #findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end)
+  h.setNow(1013)
+  h.data:update()
+  local todayAfterReconcile = #findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/stats?period=today"
+  end)
+  assertEqual(todayAfterReconcile, todayBeforeReconcile + 1,
+    "ambiguous provider/REST ordering schedules a fresh REST reconciliation")
 end
 
 print("observer data tests passed")

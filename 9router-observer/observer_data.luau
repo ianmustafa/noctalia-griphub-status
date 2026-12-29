@@ -556,6 +556,7 @@ function M.new(adapters)
   local streamAwaitingSnapshot = false
   local streamSnapshotSince = nil
   local streamSnapshotSeq = 0
+  local providerEventSeq = 0
   local activityEpoch = 0
   local streamOutageRefreshRequested = false
   local usageFollowUpPending = false
@@ -912,6 +913,16 @@ function M.new(adapters)
     refreshReconnecting()
   end
 
+  local function requestUsageReconciliation()
+    if session == nil then return end
+    if usageCycleActive then
+      usageFollowUpPending = true
+    else
+      local current = now()
+      if nextUsageAt == nil or nextUsageAt > current then nextUsageAt = current end
+    end
+  end
+
   local function markQuotasStale(reason)
     if hasQuotaValues() then
       state.quotas_freshness = "stale"
@@ -1064,6 +1075,42 @@ function M.new(adapters)
     end
   end
 
+  -- A named provider event carries only provider names, not model details.
+  -- When it arrives after a REST request was dispatched, REST active rows for
+  -- providers still listed remain useful details, while rows for known
+  -- providers the event removed must not be resurrected. Unknown/blank
+  -- providers stay conservative because 9Router omits falsy providers from
+  -- its activity event.
+  local function filteredActivitySnapshot(data, providers)
+    if type(data) ~= "table" then return nil end
+    local filtered = {}
+    if data.activeRequests ~= nil then
+      local items = data.activeRequests
+      if type(items) ~= "table" or not isSnapshotList(items, MAX_ACTIVE) then
+        filtered.activeRequests = items
+      else
+        local activeSet = {}
+        for _, provider in ipairs(providers or {}) do
+          if type(provider) == "string" and provider ~= "" then
+            activeSet[provider:lower()] = true
+          end
+        end
+        local rows = {}
+        local limit = math.min(#items, MAX_ACTIVE)
+        for index = 1, limit do
+          local row = items[index]
+          local provider = tostring(row.provider or "")
+          local normalized = provider:lower()
+          if provider == "" or normalized == "unknown" or activeSet[normalized] then
+            rows[#rows + 1] = row
+          end
+        end
+        filtered.activeRequests = rows
+      end
+    end
+    return filtered
+  end
+
   local function applyActivitySnapshot(data, fromStream)
     if type(data) ~= "table" then return false, false end
     local activeField = data.activeRequests ~= nil
@@ -1112,8 +1159,10 @@ function M.new(adapters)
               local timestamp = incomingTimestamps[signature] or ""
               if timestamp ~= "" and seenRecentMaxTimestamp ~= ""
                 and timestamp < seenRecentMaxTimestamp then
-                -- An unseen strictly older row is historical reordering, not a
-                -- new completion, even in an unsaturated feed.
+                -- A strictly older unseen row is ambiguous: it can be
+                -- historical reordering/window shifting or a genuine
+                -- completion published late. Conservatively avoid false busy;
+                -- the row still updates displayed recent coverage/counts.
               elseif not historyWindowed then
                 hasNewCompletion = true
                 break
@@ -1253,6 +1302,9 @@ function M.new(adapters)
       quotaCycleActive = false
       quotaActiveHandle = nil
       clearQuotaHandles()
+      -- The 35 s watchdog already paced this attempt; retry with the initial
+      -- short delay instead of stacking a capped backoff on top of it.
+      quotaRetryDelay = 0
       scheduleQuotasFailure("Timed out waiting for quota data", now())
       changed()
     end
@@ -1268,6 +1320,7 @@ function M.new(adapters)
         and now() - providerStartedAt > REQUEST_TIMEOUT_SECONDS then
         quotaCycleActive = false
         clearQuotaHandles()
+        quotaRetryDelay = 0
         scheduleQuotasFailure("Timed out waiting for quota data", now())
         changed()
         return
@@ -1460,6 +1513,7 @@ function M.new(adapters)
           inFlight = inFlight - 1
           if record.startedAt ~= nil
             and now() - record.startedAt > REQUEST_TIMEOUT_SECONDS then
+            quotaRetryDelay = 0
             failItem(item, "Timed out waiting for quota data")
             if not aborted then launchMore() end
             maybeFinish()
@@ -1511,6 +1565,7 @@ function M.new(adapters)
           releaseQuotaHandle(record.handle)
           if gen ~= generation or qgen ~= quotaGeneration or cycleDone then return end
           inFlight = inFlight - 1
+          quotaRetryDelay = 0
           local reason = "Timed out waiting for quota data"
           failItem(item, reason)
           if not record.started then
@@ -1527,7 +1582,8 @@ function M.new(adapters)
         record.queuedAt = now()
         local handle = submitHttp("quota-account:" .. id, quotaRequest, quotaComplete,
           function()
-            return gen == generation and qgen == quotaGeneration and not cycleDone
+            return gen == generation and qgen == quotaGeneration
+              and not cycleDone and not aborted
           end,
           function(startedAt, startedHandle)
             record.started = true
@@ -1540,7 +1596,16 @@ function M.new(adapters)
             onQueueExpired = expireRequest,
           })
         if record.handle == nil then record.handle = handle end
-        if not record.started and record.handle ~= nil then
+        -- submitHttp may pump synchronously. An older queued account can
+        -- expire during that pump and abort this cycle before this record has
+        -- its handle assigned, so abortRemaining cannot settle it. Cancel any
+        -- still-queued item and settle this record now so the cycle finalizes.
+        if not record.delivered and not record.started
+          and (aborted or cycleDone or gen ~= generation or qgen ~= quotaGeneration) then
+          if record.handle ~= nil then record.handle.abandon() end
+          expireRequest()
+        end
+        if not record.delivered and not record.started and record.handle ~= nil then
           trackQueuedQuotaHandle(record.handle, record.queuedAt, expireRequest)
         end
       end
@@ -1616,6 +1681,7 @@ function M.new(adapters)
       local period = PERIODS[index]
       index = index + 1
       local activitySeqAtDispatch = nil
+      local providerSeqAtDispatch = nil
       local activityEpochAtDispatch = nil
       local request = {
         url = state.base_url .. "/api/usage/stats?period=" .. period,
@@ -1670,7 +1736,17 @@ function M.new(adapters)
           and activitySeqAtDispatch ~= nil
           and activitySeqAtDispatch == streamSnapshotSeq
           and activityEpochAtDispatch == activityEpoch then
-          applyActivitySnapshot(decoded, false)
+          if providerSeqAtDispatch ~= providerEventSeq then
+            -- A provider-only event is newer than this REST request's
+            -- dispatch but lacks model details. Apply provider-filtered REST
+            -- active rows for the remaining providers, discard its older
+            -- recent-feed view conservatively, and schedule a fresh REST
+            -- reconciliation so the detail ordering becomes unambiguous.
+            applyActivitySnapshot(filteredActivitySnapshot(decoded, state.active_providers), false)
+            requestUsageReconciliation()
+          else
+            applyActivitySnapshot(decoded, false)
+          end
         end
         changed()
         requestNext()
@@ -1684,6 +1760,7 @@ function M.new(adapters)
           usageRequestStartedAt = startedAt
           usageActiveHandle = handle
           activitySeqAtDispatch = streamSnapshotSeq
+          providerSeqAtDispatch = providerEventSeq
           activityEpochAtDispatch = activityEpoch
         end)
     end
@@ -1778,7 +1855,7 @@ function M.new(adapters)
         end
         state.active_requests = kept
         state.active_providers = providers
-        streamSnapshotSeq = streamSnapshotSeq + 1
+        providerEventSeq = providerEventSeq + 1
         changed()
         return
       end
@@ -2074,6 +2151,9 @@ function M.new(adapters)
       usageRequestStartedAt = nil
       if usageActiveHandle ~= nil then usageActiveHandle.abandon() end
       usageActiveHandle = nil
+      -- The request watchdog already waited 35 s; retry with the initial
+      -- short delay so timeout recovery does not add a capped backoff on top.
+      usageRetryDelay = 0
       scheduleUsageFailure("Timed out waiting for usage data", true, current)
       changed()
     end

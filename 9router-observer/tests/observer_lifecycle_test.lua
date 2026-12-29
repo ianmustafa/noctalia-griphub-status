@@ -983,6 +983,131 @@ do
     "activity success time reflects delayed replacement snapshot")
 end
 
+-- 4h. Request-watchdog recovery with nonzero 2 s HTTP/snapshot latency and all
+-- kinds updated after reachability: capped backoff, 35 s watchdog + 1 s tick,
+-- bounded post-timeout retry, then five sequential 2 s stats periods must fit
+-- the one-minute fresh-status target.
+do
+  local h = newHarness({ now = 12000, config = { refresh_seconds = 120 } })
+  h.controller:start()
+  h.processOnline()
+  assertTrue(h.isFresh(), "baseline fresh before nonzero-latency watchdog scenario")
+  assertTrue(h.data:refresh(), "isolated request cycle starts for watchdog latency test")
+  local stream = h.latestStream()
+  assertTrue(stream ~= nil, "refreshed stream active for latency scenario")
+  local function heartbeat()
+    stream.onLine(": ping")
+    stream.onLine("")
+  end
+  h.decoded["watchdog-latency-base"] = { activeRequests = {}, recentRequests = {} }
+  stream.onLine("data: watchdog-latency-base")
+  stream.onLine("")
+  local initialProviders = h.pendingProviders()
+  assertTrue(initialProviders ~= nil, "initial quota provider request active")
+  initialProviders.respond({ ok = true, status = 200, body = { connections = {} } })
+
+  local function failUsageAt(at)
+    h.setNow(at)
+    heartbeat()
+    h.controller:update()
+    local providers = h.pendingProviders()
+    if providers ~= nil then
+      providers.respond({ ok = true, status = 200, body = { connections = {} } })
+    end
+    local call = h.pendingStats("today")
+    assertTrue(call ~= nil, "pending usage request at " .. tostring(at))
+    call.respond({ ok = false, status = 0, body = "" })
+  end
+  for _, at in ipairs({ 12000, 12002, 12006, 12014, 12030 }) do
+    failUsageAt(at)
+  end
+
+  local reachableAt = 12050
+  h.setNow(reachableAt)
+  heartbeat()
+  h.controller:update()
+  assertTrue(h.data:refreshQuotas(), "quota refresh starts at reachability")
+  local stalledRequest = h.pendingStats("today")
+  assertTrue(stalledRequest ~= nil, "capped-delay usage retry starts stalled at reachability")
+  local stalledProvider = h.pendingProviders()
+  assertTrue(stalledProvider ~= nil, "quota provider request starts at reachability")
+
+  local due = {}
+  due[stalledRequest] = math.huge
+  local latency = 2
+  local stalledResponded = false
+  local function schedulePending(at)
+    for _, call in ipairs(h.httpCalls) do
+      if not call.done and due[call] == nil then due[call] = at + latency end
+    end
+  end
+  local function respondPair(call, at)
+    local url = call.request.url
+    if url:find("/api/usage/stats?period=", 1, true) ~= nil then
+      call.respond({ ok = true, status = 200, body = usagePayload(4) })
+    elseif url:find("/api/providers", 1, true) ~= nil then
+      call.respond({ ok = true, status = 200, body = { connections = {} } })
+    else
+      call.respond({ ok = false, status = 0, body = "" })
+    end
+  end
+  local function respondDue(at)
+    local progressed = true
+    while progressed do
+      progressed = false
+      for _, call in ipairs(h.httpCalls) do
+        if not call.done and due[call] ~= nil and due[call] <= at then
+          respondPair(call, at)
+          progressed = true
+        end
+      end
+      schedulePending(at)
+    end
+  end
+
+  local freshAt = nil
+  for at = reachableAt, reachableAt + 60 do
+    h.setNow(at)
+    heartbeat()
+    h.controller:update()
+    if at == reachableAt + latency then
+      h.decoded["watchdog-latency-late"] = { activeRequests = {}, recentRequests = {} }
+      stream.onLine("data: watchdog-latency-late")
+      stream.onLine("")
+    end
+    if at >= reachableAt + 36 and not stalledResponded then
+      stalledResponded = true
+      stalledRequest.done = true
+      stalledRequest.callback({ ok = false, status = 0, body = "" })
+    end
+    schedulePending(at)
+    respondDue(at)
+    local state = h.controller:getState()
+    if h.isFresh()
+      and (state.activity_updated_at or 0) >= reachableAt
+      and (state.usage_updated_at or 0) >= reachableAt
+      and (state.quota_fetched_at or 0) >= reachableAt then
+      freshAt = at
+      break
+    end
+  end
+  assertTrue(stalledResponded, "stalled request was aborted by watchdog at reachability + 36 s")
+  assertTrue(freshAt ~= nil, "nonzero-latency all-kind watchdog recovery reaches fresh")
+  assertTrue(freshAt - reachableAt <= 60,
+    "watchdog + tick + bounded timeout retry + 5x2 s stats latency fits one minute, got "
+      .. tostring(freshAt and freshAt - reachableAt))
+  local final = h.controller:getState()
+  assertEqual(final.activity_freshness, "fresh", "latency watchdog activity fresh")
+  assertEqual(final.usage_freshness, "fresh", "latency watchdog usage fresh")
+  assertEqual(final.quotas_freshness, "fresh", "latency watchdog quotas fresh")
+  assertTrue((final.activity_updated_at or 0) >= reachableAt + latency,
+    "delayed snapshot activity freshness counted")
+  assertTrue((final.quota_fetched_at or 0) >= reachableAt + latency,
+    "delayed provider response quota freshness counted")
+  assertTrue((final.usage_updated_at or 0) >= reachableAt + 44,
+    "five sequential 2 s stats responses after timeout are counted")
+end
+
 -- 5. Repeated manual refreshes bound real authentication operations, not just
 -- ignored callbacks; late completions release slots for the pending restart.
 do
