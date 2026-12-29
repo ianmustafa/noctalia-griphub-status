@@ -373,6 +373,7 @@ function M.new(adapters)
     last_update_at = nil,
     retry_at = nil,
     retry_delay = 0,
+    lookupRetry = false,
     cliToken = nil,
     status = "unconfigured",
     reason = nil,
@@ -621,6 +622,7 @@ function M.new(adapters)
   function self:clearRetry()
     self.retry_at = nil
     self.retry_delay = 0
+    self.lookupRetry = false
   end
 
   function self:scheduleRetry()
@@ -867,7 +869,8 @@ function M.new(adapters)
     end
   end
 
-  function self:initialize()
+  function self:initialize(options)
+    local preserveRetryDelay = type(options) == "table" and options.preserveRetryDelay == true
     local previousBaseUrl = self.base_url
     local previousMode = self.auth_mode
     local previousPassword = self.currentPassword
@@ -886,7 +889,12 @@ function M.new(adapters)
     self.credentialStored = false
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
-    self:clearRetry()
+    if preserveRetryDelay then
+      self.retry_at = nil
+      self.lookupRetry = false
+    else
+      self:clearRetry()
+    end
     self.cliToken = nil
     self.remembered = false
     self.storage_status = "not_requested"
@@ -905,6 +913,7 @@ function M.new(adapters)
     if base == nil then
       self.base_url = ""
       if previousBaseUrl ~= "" or previousMode ~= self.auth_mode then self:resetData() end
+      self:clearRetry()
       self:setUnconfigured(baseErr or "Server URL is invalid")
       return
     end
@@ -914,6 +923,7 @@ function M.new(adapters)
     end
 
     if mode == "cli_token" then
+      self:clearRetry()
       local cliPathSetting = trim(self:getConfig("cli_token_path"))
       if cliPathSetting == "" then cliPathSetting = DEFAULT_CLI_TOKEN_PATH end
       local token = computeCliToken(host, cliPathSetting)
@@ -942,6 +952,7 @@ function M.new(adapters)
     local serverChanged = previousBaseUrl ~= "" and base ~= previousBaseUrl
     if serverChanged and previousRemember and self.remember_password
       and type(previousPassword) == "string" and previousPassword ~= "" then
+      self:clearRetry()
       self.currentPassword = previousPassword
       self.storage_status = "not_requested"
       self:startLogin(previousPassword, generation)
@@ -950,6 +961,7 @@ function M.new(adapters)
 
     if self.remember_password then
       if scopeGuard then
+        self:clearRetry()
         self.storage_status = "failed"
         self.storage_warning = withEraseWarning(self.storage_warning, true, failedSaveScopes[self.base_url] == true)
         self:setUnconfigured("Enter a password to connect")
@@ -964,6 +976,14 @@ function M.new(adapters)
           return
         end
         self.pendingSecretOp = op
+        local function failLookup()
+          self.remembered = false
+          self.storage_status = "failed"
+          self.storage_warning = READ_FAILURE_WARNING
+          self.lookupRetry = true
+          self:scheduleRetry()
+          self:setUnconfigured("Enter a password to connect")
+        end
         local function onLoaded(result)
           self:finishAuthOp(op)
           if generation ~= self.generation then
@@ -971,6 +991,7 @@ function M.new(adapters)
             return
           end
           if type(result) == "table" and result.ok then
+            self:clearRetry()
             if type(result.secret) == "string" and result.secret ~= "" then
               self.remembered = true
               self.credentialStored = true
@@ -983,10 +1004,7 @@ function M.new(adapters)
             self:setUnconfigured("Enter a password to connect")
             return
           end
-          self.remembered = false
-          self.storage_status = "failed"
-          self.storage_warning = READ_FAILURE_WARNING
-          self:setUnconfigured("Enter a password to connect")
+          failLookup()
         end
         local loadGeneration = generation
         enqueueSecretOp("load", self.base_url, nil, function(result, accepted, skipped)
@@ -1009,10 +1027,7 @@ function M.new(adapters)
           if accepted == false then
             self:finishAuthOp(op)
             if loadGeneration == self.generation then
-              self.remembered = false
-              self.storage_status = "failed"
-              self.storage_warning = READ_FAILURE_WARNING
-              self:setUnconfigured("Enter a password to connect")
+              failLookup()
             end
             self:maybeRunPendingAuthOp()
             return
@@ -1031,9 +1046,11 @@ function M.new(adapters)
           end,
         })
       else
+        self:clearRetry()
         self:setUnconfigured("Enter a password to connect")
       end
     else
+      self:clearRetry()
       self:setUnconfigured("Enter a password to connect")
     end
   end
@@ -1164,7 +1181,9 @@ function M.new(adapters)
     if self.auth_mode ~= "password" then return false end
     if type(self.currentPassword) ~= "string" or self.currentPassword == "" then
       if self.remember_password then
-        self:initialize()
+        local preserveRetryDelay = self.lookupRetry == true
+        self.lookupRetry = false
+        self:initialize({ preserveRetryDelay = preserveRetryDelay })
         return true
       end
       return false

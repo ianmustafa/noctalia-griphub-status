@@ -2282,4 +2282,89 @@ do
   assertEqual(manual.controller:getState().status, "connected", "manual refreshed login connects")
 end
 
+-- 26. Failed remembered-password lookups retry with paced backoff and recover
+-- when the secret store becomes available after cold boot.
+do
+  local A = "http://a.example:20128"
+  local loadCalls = {}
+  local attempt = 0
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      attempt = attempt + 1
+      loadCalls[#loadCalls + 1] = { scope = scope }
+      if attempt < 7 then
+        callback({ ok = false, error = "raw-cold-boot-keyring-detail" })
+      else
+        callback({ ok = true, secret = "cold-boot-remembered-secret" })
+      end
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "cold boot attempts remembered lookup once")
+  local initial = h.controller:getState()
+  assertEqual(initial.status, "unconfigured", "failed lookup initially asks for setup")
+  assertEqual(initial.storage_status, "failed", "failed lookup is classified")
+  assertTrue(contains(initial.storage_warning, "read the remembered password"), "read warning is visible")
+  assertEqual(#h.loginCalls, 0, "failed lookup does not submit credentials")
+
+  local retryTimes = { 102, 106, 114, 130, 150, 170 }
+  local lastAttempt = 100
+  for index, retryAt in ipairs(retryTimes) do
+    h.setNow(retryAt - 1)
+    h.controller:tick()
+    assertEqual(#loadCalls, index, "lookup retry waits for backoff before " .. tostring(retryAt))
+    h.setNow(retryAt)
+    h.controller:tick()
+    assertEqual(#loadCalls, index + 1, "lookup retries at paced deadline " .. tostring(retryAt))
+    assertEqual(loadCalls[index + 1].scope, A, "lookup retry stays scoped to configured server")
+    if index < #retryTimes then
+      local failed = h.controller:getState()
+      assertEqual(failed.status, "unconfigured", "failed retry remains unconfigured")
+      assertTrue(contains(failed.storage_warning, "read the remembered password"), "warning persists after failed retry")
+      assertEqual(failed.storage_status, "failed", "failed retry remains classified")
+    else
+      lastAttempt = h.controller:getState().updated_at
+    end
+  end
+  assertEqual(#h.loginCalls, 1, "recovered remembered credential starts login")
+  assertEqual(h.loginCalls[1].password, "cold-boot-remembered-secret", "recovered password used")
+  assertEqual(h.controller:getState().status, "connecting", "recovered login reports connecting")
+  assertEqual(h.controller:getState().storage_warning, nil, "recovered lookup clears read warning")
+  h.setNow(lastAttempt + 1)
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=cold-boot-cookie" })
+  local connected = h.controller:getState()
+  assertEqual(connected.status, "connected", "recovered remembered login connects")
+  assertEqual(connected.remembered, true, "recovered credential is remembered")
+  assertEqual(connected.storage_status, "saved", "recovered credential remains saved")
+  assertEqual(connected.storage_warning, nil, "recovered connection has no warning")
+  h.setNow(lastAttempt + 30)
+  h.controller:tick()
+  assertEqual(#loadCalls, 7, "connected session stops lookup retries")
+  assertSecretsAbsent(h.emits, {
+    "cold-boot-remembered-secret", "auth_token=cold-boot-cookie", "raw-cold-boot-keyring-detail",
+  }, "cold boot lookup retry emits")
+end
+
+-- 27. A manual login cancels a pending failed-lookup retry.
+do
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadResult = { ok = false, error = "unavailable" },
+  })
+  h.controller:start()
+  assertTrue(contains(h.controller:getState().storage_warning, "read the remembered password"), "lookup failure warns")
+  assertTrue(h.controller:login("manual-cancel-secret"), "manual login starts after lookup failure")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=manual-cancel-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "manual login connects")
+  h.setNow(200)
+  h.controller:tick()
+  assertEqual(#h.secretStoreCalls.load, 1, "manual login cancels pending lookup retry")
+  assertEqual(h.controller:getState().status, "connected", "cancelled lookup retry does not disturb session")
+  assertSecretsAbsent(h.emits, { "manual-cancel-secret", "auth_token=manual-cancel-cookie" }, "manual cancel emits")
+end
+
 print("observer controller setup and auth state tests passed")

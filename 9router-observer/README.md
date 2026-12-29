@@ -72,6 +72,16 @@ still continues for the current run. A password save failure never turns a
 valid session into a failed login. Secret-store errors and process output are
 not shown with credential material.
 
+A failed remembered-password lookup is retried automatically while Remember
+password is enabled and Observer remains unconfigured, with the same bounded
+2–20 s paced backoff. This lets a cold boot recover when the plugin service
+starts before the desktop secret service is ready: each failed attempt shows
+the read warning, and a later successful lookup clears it and signs in with
+the stored password. A missing keyring entry (secret-tool exit 1) is
+not a failure and is not retried. Manual login, configuration changes, logout,
+explicit credential rejection, or a pending erase guard supersedes the lookup
+retry; Observer does not bypass the guard to reload an old credential.
+
 Fresh setup keeps credentials scoped to the configured server URL. An explicit
 server-address change authorizes trying the current remembered password against
 the newly configured address; login redirects and discovered addresses are
@@ -463,10 +473,12 @@ python3 tests/plugin_metadata_test.py
 Tests use injected HTTP, subprocess, stream, clock and secret-store adapters
 and checked-in fixtures. Recovery and lifecycle tests cover idle heartbeats,
 silent stream stalls, request watchdogs, late/superseded responses, partial
-usage and quota failures, paced retry backoff, supported stream frames,
-delayed boot connectivity, onResume-driven checks, wall-clock no-resume wake
-fallback, wakes, network interruptions and capped-backoff recovery across
-reachability against the one-minute fresh-status target including update-tick
-granularity, and repeated refreshes with bounded real HTTP/auth concurrency.
+usage and quota failures, paced retry backoff, failed remembered-password
+lookup recovery when secret storage becomes available after cold boot,
+supported stream frames, delayed boot connectivity, onResume-driven checks,
+wall-clock no-resume wake fallback, wakes, network interruptions and
+capped-backoff recovery across reachability against the one-minute
+fresh-status target including update-tick granularity, and repeated refreshes
+with bounded real HTTP/auth concurrency.
 External commands declared in `plugin.toml` are `curl`, `secret-tool` and
 `xdg-open`; `secret-tool` is optional at runtime.
