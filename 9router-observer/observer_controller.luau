@@ -1393,6 +1393,14 @@ function M.new(adapters)
           and forwardedTrial.scope == loginScope
           and forwardedTrial.password == password then
           restoreCommittedIdentity()
+          local eraseGuard = failedEraseScopes[self.base_url] == true
+          local saveGuard = failedSaveScopes[self.base_url] == true
+            or guardWriteFailedScopes[self.base_url] == true
+            or supersededScopes[self.base_url] == true
+          if eraseGuard or saveGuard then
+            self.storage_status = "failed"
+            self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+          end
         end
         self:clearRetry()
         self:setState("authentication_required",
@@ -1435,6 +1443,7 @@ function M.new(adapters)
           local eraseGuard = failedEraseScopes[self.base_url] == true
           local saveGuard = failedSaveScopes[self.base_url] == true
             or guardWriteFailedScopes[self.base_url] == true
+            or supersededScopes[self.base_url] == true
           if eraseGuard or saveGuard then
             self.storage_status = "failed"
             self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
@@ -1674,13 +1683,21 @@ function M.new(adapters)
 
     if rejectedTrialReasons[self.base_url] ~= nil then
       self:clearRetry()
+      if tombstoneState(self.base_url) ~= "absent" then
+        failedEraseScopes[self.base_url] = true
+      end
+      if supersededState(self.base_url) ~= "absent" then
+        supersededScopes[self.base_url] = true
+      end
       local eraseGuard = failedEraseScopes[self.base_url] == true
       local saveGuard = failedSaveScopes[self.base_url] == true
         or guardWriteFailedScopes[self.base_url] == true
+        or supersededScopes[self.base_url] == true
       local storedToken = scopeStoredTokens[self.base_url]
       local committedToken = scopeReplacementToken[self.base_url]
-      if self.remember_password and storedToken ~= nil
-        and committedToken ~= nil and storedToken == committedToken then
+      if not eraseGuard and not saveGuard and self.remember_password
+        and storedToken ~= nil and committedToken ~= nil
+        and storedToken == committedToken then
         self.credentialStored = true
         self.remembered = true
         self.storage_status = "saved"

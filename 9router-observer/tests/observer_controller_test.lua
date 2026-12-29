@@ -5649,4 +5649,148 @@ do
   end
 end
 
+-- 48. Retained forwarded trial policy denial restores prior-save guard warning
+-- without keyring access; durable superseded markers override cached saved
+-- state on refresh while keeping correction-required and no load/submit.
+do
+  local P = "http://p-policy-guard.example:20128"
+  local D = "http://d-policy-guard.example:20128"
+  local B = "http://b-policy-guard.example:20128"
+  local sha256 = require("./sha256.luau")
+
+  -- Policy denial after retained trial with prior save-failure guard.
+  do
+    local files = {}
+    local stored = { [P] = "p-policy-secret", [D] = "d-policy-secret" }
+    local storeCalls = {}
+    local loadScopes = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = P, refresh_seconds = 5 }),
+      now = 100,
+      files = files,
+      dataDir = "/data/observer-trial-policy-warning-test",
+      writeFile = function(path, content) files[path] = content; return true end,
+      readFile = function(path)
+        if files[path] == nil then return nil, "not found" end
+        return files[path]
+      end,
+      fileExists = function(path) return files[path] ~= nil end,
+      removeFile = function(path) files[path] = nil; return true end,
+      loadHandler = function(scope, callback)
+        loadScopes[#loadScopes + 1] = scope
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        stored[scope] = secret
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=p-policy-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=b-p-policy-cookie" })
+    assertEqual(#storeCalls, 1, "older P->B save pending")
+    h.settings.base_url = D
+    h.controller:onConfigChanged()
+    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=d-policy-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 4, "D->B trial starts")
+    h.loginCalls[4].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+    storeCalls[1].callback({ ok = false, error = "raw-policy-prior-save-failure" })
+    h.settings.refresh_seconds = 30
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 5, "reload retains trial with active guard")
+    local loadsBeforeDenial = #loadScopes
+    h.loginCalls[5].callback({
+      outcome = "policy_denied",
+      reason = "Dashboard access through the tunnel is disabled on 9Router",
+    })
+    local blocked = h.controller:getState()
+    assertEqual(blocked.status, "authentication_required", "policy denial requires correction")
+    assertEqual(blocked.remembered, false, "failed prior save is not reported remembered")
+    assertEqual(blocked.storage_status, "failed", "active guard restores failed storage status")
+    assertTrue(contains(blocked.storage_warning or "", "save password"),
+      "active B guard restores save-failure warning on policy denial")
+    assertEqual(#loadScopes, loadsBeforeDenial, "policy denial warning restoration reads no keyring")
+    assertEqual(#storeCalls, 1, "policy denial does not resubmit prior save")
+    assertEqual(#h.secretStoreCalls.store, 1, "only original store reached secret store")
+    assertEqual(#h.secretStoreCalls.erase, 0, "policy denial erases no preserved keyring")
+    assertEqual(#h.secretStoreCalls.load, loadsBeforeDenial, "suite secret load count unchanged")
+  end
+
+  -- Durable superseded marker appears before refresh after forwarded rejection;
+  -- early correction gate must not restore cached saved state.
+  do
+    local files = {}
+    local dataDir = "/data/observer-reject-durable-marker-refresh-test"
+    local stored = { [P] = "p-marker-secret", [D] = "d-marker-secret" }
+    local storeCalls = {}
+    local loadScopes = {}
+    local h = newHarness({
+      config = config({ remember_password = true, base_url = P, refresh_seconds = 5 }),
+      now = 200,
+      files = files,
+      dataDir = dataDir,
+      writeFile = function(path, content) files[path] = content; return true end,
+      readFile = function(path)
+        if files[path] == nil then return nil, "not found" end
+        return files[path]
+      end,
+      fileExists = function(path) return files[path] ~= nil end,
+      removeFile = function(path) files[path] = nil; return true end,
+      loadHandler = function(scope, callback)
+        loadScopes[#loadScopes + 1] = scope
+        callback({ ok = true, secret = stored[scope] })
+        return true
+      end,
+      storeHandler = function(scope, secret, callback)
+        stored[scope] = secret
+        storeCalls[#storeCalls + 1] = { scope = scope, secret = secret, callback = callback }
+        return true
+      end,
+    })
+    h.controller:start()
+    h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=p-marker-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=b-p-marker-cookie" })
+    assertEqual(#storeCalls, 1, "prior B save pending")
+    h.settings.base_url = D
+    h.controller:onConfigChanged()
+    h.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=d-marker-cookie" })
+    h.settings.base_url = B
+    h.controller:onConfigChanged()
+    assertEqual(#h.loginCalls, 4, "D->B trial starts")
+    storeCalls[1].callback({ ok = true })
+    h.loginCalls[4].callback({ outcome = "rejected", reason = "Password rejected" })
+    assertEqual(h.controller:getState().remembered, true, "cached prior save restored before marker")
+    assertEqual(h.controller:getState().storage_status, "saved", "cached prior save marked saved")
+
+    -- Durable superseded guard appears before refresh.
+    local markerPath = dataDir .. "/.superseded-" .. sha256.hex(B)
+    files[markerPath] = "1"
+    local loginsBefore = #h.loginCalls
+    local loadsBefore = #loadScopes
+    local storesBefore = #storeCalls
+    assertTrue(h.controller:refresh(), "refresh accepted with durable guard present")
+    local refreshed = h.controller:getState()
+    assertEqual(refreshed.status, "authentication_required", "durable guard keeps correction-required")
+    assertEqual(refreshed.remembered, false, "durable guard blocks cached remembered restore")
+    assertEqual(refreshed.storage_status, "failed", "durable guard reports failed storage status")
+    assertTrue(contains(refreshed.storage_warning or "", "save password"),
+      "durable guard restores truthful save warning")
+    assertEqual(#h.loginCalls, loginsBefore, "durable guard refresh does not submit login")
+    assertEqual(#loadScopes, loadsBefore, "durable guard refresh does not load keyring")
+    assertEqual(#storeCalls, storesBefore, "durable guard refresh does not resubmit store")
+    assertEqual(#h.secretStoreCalls.store, 1, "no extra secret store access")
+    assertEqual(#h.secretStoreCalls.erase, 0, "no erase access")
+    assertEqual(files[markerPath], "1", "durable marker remains fail-closed")
+    assertEqual(stored[B], "p-marker-secret", "preserved B keyring entry remains")
+  end
+end
+
 print("observer controller setup and auth state tests passed")
