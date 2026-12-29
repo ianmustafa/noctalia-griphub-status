@@ -16,6 +16,7 @@ package.preload["./observer_data.luau"] = function() return dofile("observer_dat
 package.preload["./auth_client.luau"] = function() return dofile("auth_client.luau") end
 package.preload["./secret_store.luau"] = function() return dofile("secret_store.luau") end
 package.preload["./sha256.luau"] = function() return dofile("sha256.luau") end
+package.preload["./login_handoff.luau"] = function() return dofile("login_handoff.luau") end
 
 local storedPassword = "stored-wiring-secret-password"
 local realOsTime = os.time
@@ -36,6 +37,13 @@ local watches = {}
 local files = {}
 local runCalls = {}
 local curlCount = 0
+
+local function encodeLookupFrame(secret, rc)
+  local bytes = (secret or "") .. string.format("__RC__%03d", rc or 0)
+  return (bytes:gsub(".", function(char)
+    return string.format("%02x", string.byte(char))
+  end))
+end
 
 noctalia = {
   getConfig = function(key) return settings[key] end,
@@ -68,8 +76,12 @@ noctalia = {
     if argv[1] == "/bin/sh" and argv[2] == "-c" then
       if type(argv[5]) == "string" then files[argv[5]] = "" end
       callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
-    elseif argv[1] == "secret-tool" and argv[2] == "lookup" then
-      callback({ exitCode = 0, timedOut = false, stdout = storedPassword .. "\n", stderr = "" })
+    elseif argv[1] == "sh" and argv[2] == "-c"
+      and contains(argv[3] or "", "secret-tool lookup") then
+      callback({
+        exitCode = 0, timedOut = false,
+        stdout = encodeLookupFrame(storedPassword .. "\n", 0), stderr = "",
+      })
     elseif argv[1] == "curl" then
       curlCount = curlCount + 1
       if curlCount == 1 then
@@ -109,7 +121,8 @@ assertEqual(connected.storage_status, "saved", "stored password remains saved")
 assertEqual(connected.remembered, true, "remembered remains set")
 assertEqual(#runCalls, 5, "lookup plus allocation and curl for two login attempts")
 for _, call in ipairs(runCalls) do
-  assertTrue(not (call.argv[1] == "secret-tool" and call.argv[2] == "store"), "remembered password is not saved again")
+  assertTrue(not contains(table.concat(call.argv, " "), "secret-tool store"),
+    "remembered password is not saved again")
   assertTrue(not contains(table.concat(call.argv, " "), storedPassword), "stored password never in argv")
 end
 

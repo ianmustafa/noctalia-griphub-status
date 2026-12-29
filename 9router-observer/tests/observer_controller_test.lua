@@ -3051,7 +3051,14 @@ do
   local configH = newHarness({
     config = settings,
     now = 100,
-    loadResult = { ok = true, secret = "config-old-secret" },
+    loadHandler = function(scope, callback)
+      if scope == A then
+        callback({ ok = true, secret = "config-old-secret" })
+      else
+        callback({ ok = true, secret = nil })
+      end
+      return true
+    end,
   })
   configH.controller:start()
   configH.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=config-old-cookie" })
@@ -3071,21 +3078,23 @@ do
   settings.base_url = B
   configH.setNow(120)
   configH.controller:onConfigChanged()
-  assertEqual(#configH.loginCalls, 3, "different server is not blocked by old server deadline")
-  assertEqual(configH.loginCalls[3].base_url, B, "manual replacement targets new server")
-  assertEqual(configH.loginCalls[3].password, "config-manual-during-429", "manual replacement preserved on server change")
-  configH.loginCalls[3].callback({ outcome = "success", cookie = "auth_token=config-b-cookie" })
+  assertEqual(#configH.secretStoreCalls.load, 2, "switching server loads new scope only")
+  assertEqual(#configH.loginCalls, 2, "unconfirmed manual password not forwarded to new server")
+  assertEqual(configH.controller:getState().status, "unconfigured",
+    "new server asks for its own stored password")
 
   settings.base_url = A
   configH.setNow(130)
   configH.controller:onConfigChanged()
-  assertEqual(#configH.loginCalls, 3, "switching back enforces original server deadline")
-  assertEqual(configH.controller:getState().status, "connection_error", "switch-back keeps rate-limit state")
+  assertEqual(#configH.secretStoreCalls.load, 2, "switch back blocked by unconfirmed replacement guard")
+  assertEqual(#configH.loginCalls, 2, "switch-back does not submit unconfirmed manual credential")
+  local guardedSwitch = configH.controller:getState()
+  assertEqual(guardedSwitch.status, "unconfigured", "switch-back asks for explicit replacement")
+  assertTrue(contains(guardedSwitch.storage_warning or "", "save password"),
+    "switch-back surfaces superseded guard warning")
   configH.setNow(220)
   configH.controller:tick()
-  assertEqual(#configH.loginCalls, 4, "switch-back retries at original server deadline")
-  assertEqual(configH.loginCalls[4].base_url, A, "deadline retry returns to original server")
-  assertEqual(configH.loginCalls[4].password, "config-manual-during-429", "manual replacement survives deadline wait")
+  assertEqual(#configH.loginCalls, 2, "guarded switch-back still does not auto-submit old credential")
 end
 
 -- 35. Guard persistence failures confirm old entries gone or warn visibly,
@@ -4150,6 +4159,186 @@ do
     "auth_token=cleanup-old-cookie", "auth_token=cleanup-new-cookie",
     "auth_token=cleanup-renew1-cookie", "auth_token=cleanup-renew2-cookie",
   }, "cleanup retry emits")
+end
+
+-- 40. Server-change forwarding gate, policy-denial credential preservation,
+-- and guard-cleanup reload continuation.
+do
+  local A = "http://a.example:20128"
+  local B = "http://b.example:20128"
+
+  -- Server change must not forward a session-only password whose save failed.
+  local files = {}
+  local dataDir = "/data/observer-server-gate-test"
+  local loadCalls = {}
+  local gate = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 100,
+    files = files,
+    dataDir = dataDir,
+    writeFile = function(path, content) files[path] = content; return true end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = scope
+      if scope == A then
+        callback({ ok = true, secret = "server-gate-stored-secret" })
+      else
+        callback({ ok = true, secret = nil })
+      end
+      return true
+    end,
+    storeHandler = function(_, _, callback)
+      callback({ ok = false, error = "raw-server-gate-save-failure" })
+      return true
+    end,
+  })
+  gate.controller:start()
+  gate.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=server-gate-old-cookie" })
+  assertTrue(gate.controller:login("session-only-failed-secret"), "failed-save password accepted")
+  gate.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=server-gate-new-cookie" })
+  assertEqual(#gate.secretStoreCalls.store, 1, "failed-save credential attempted once")
+  assertEqual(gate.controller:getState().storage_status, "failed", "failed-save credential not remembered")
+  gate.settings.base_url = B
+  gate.controller:onConfigChanged()
+  assertEqual(#loadCalls, 2, "new server loads its own remembered scope")
+  assertEqual(loadCalls[2], B, "new server lookup targets B scope")
+  assertEqual(#gate.loginCalls, 2, "failed-save password not forwarded to new server")
+  assertEqual(gate.controller:getState().status, "unconfigured", "new server waits for setup/own credential")
+  for _, call in ipairs(gate.loginCalls) do
+    assertTrue(call.password ~= "session-only-failed-secret" or call.base_url == A,
+      "session-only failed password never sent to B")
+  end
+  assertSecretsAbsent(gate.emits, { "session-only-failed-secret", "raw-server-gate-save-failure" },
+    "server gate emits")
+
+  -- Policy denial keeps the saved credential intact for automatic and manual logins.
+  local policyHarness = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 200,
+    loadResult = { ok = true, secret = "policy-old-stored-secret" },
+  })
+  policyHarness.controller:start()
+  policyHarness.loginCalls[1].callback({
+    outcome = "policy_denied",
+    reason = "Dashboard access through the tunnel is disabled on 9Router",
+  })
+  local blocked = policyHarness.controller:getState()
+  assertEqual(blocked.status, "authentication_required", "policy denial requires attention")
+  assertTrue(contains(blocked.reason or "", "tunnel"), "policy reason kept")
+  assertEqual(blocked.remembered, true, "policy denial preserves remembered flag")
+  assertEqual(blocked.storage_status, "saved", "policy denial preserves saved status")
+  assertEqual(#policyHarness.secretStoreCalls.erase, 0, "policy denial erases no stored credential")
+  assertEqual(#policyHarness.secretStoreCalls.store, 0, "policy denial stores nothing")
+
+  local manualFiles = {}
+  local manualPolicy = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 300,
+    files = manualFiles,
+    dataDir = "/data/observer-policy-manual-test",
+    writeFile = function(path, content) manualFiles[path] = content; return true end,
+    readFile = function(path)
+      if manualFiles[path] == nil then return nil, "not found" end
+      return manualFiles[path]
+    end,
+    fileExists = function(path) return manualFiles[path] ~= nil end,
+    removeFile = function(path) manualFiles[path] = nil; return true end,
+    loadResult = { ok = true, secret = "manual-policy-old-secret" },
+  })
+  manualPolicy.controller:start()
+  manualPolicy.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=manual-policy-old-cookie" })
+  assertTrue(manualPolicy.controller:login("manual-policy-blocked-secret"), "manual replacement starts")
+  manualPolicy.loginCalls[2].callback({
+    outcome = "policy_denied",
+    reason = "Change the default password on the 9Router host first",
+  })
+  local manualBlocked = manualPolicy.controller:getState()
+  assertEqual(manualBlocked.status, "authentication_required", "manual policy denial requires attention")
+  assertTrue(contains(manualBlocked.reason or "", "default password"), "manual policy reason kept")
+  assertEqual(manualBlocked.remembered, true, "manual policy denial preserves old remembered state")
+  assertEqual(manualBlocked.storage_status, "saved", "manual policy denial preserves old saved state")
+  assertEqual(#manualPolicy.secretStoreCalls.erase, 0, "manual policy denial erases no saved credential")
+  for path in pairs(manualFiles) do
+    assertTrue(not path:find(".superseded-", 1, true) and not path:find(".erase-pending-", 1, true),
+      "manual policy denial clears replacement guard markers")
+  end
+  assertSecretsAbsent(manualPolicy.emits, {
+    "manual-policy-old-secret", "manual-policy-blocked-secret", "manual-policy-old-cookie",
+  }, "manual policy emits")
+
+  -- Same-server reload during guard cleanup preserves pending cleanup and retries
+  -- marker removal without rewriting the password.
+  local cleanupFiles = {}
+  local cleanupDir = "/data/observer-cleanup-reload-test"
+  local cleanupStored = { [A] = "cleanup-reload-old-secret" }
+  local cleanupStoreCalls = {}
+  local failMarkerRemove = true
+  local cleanupReload = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 400,
+    files = cleanupFiles,
+    dataDir = cleanupDir,
+    writeFile = function(path, content) cleanupFiles[path] = content; return true end,
+    readFile = function(path)
+      if cleanupFiles[path] == nil then return nil, "not found" end
+      return cleanupFiles[path]
+    end,
+    fileExists = function(path) return cleanupFiles[path] ~= nil end,
+    removeFile = function(path)
+      if failMarkerRemove and path:find(".superseded-", 1, true) then return false end
+      cleanupFiles[path] = nil
+      return true
+    end,
+    loadHandler = function(scope, callback)
+      callback({ ok = true, secret = cleanupStored[scope] })
+      return true
+    end,
+    storeHandler = function(scope, secret, callback)
+      cleanupStoreCalls[#cleanupStoreCalls + 1] = { scope = scope, secret = secret }
+      cleanupStored[scope] = secret
+      callback({ ok = true })
+      return true
+    end,
+  })
+  cleanupReload.controller:start()
+  cleanupReload.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=cleanup-reload-old-cookie" })
+  assertTrue(cleanupReload.controller:login("cleanup-reload-replacement-secret"),
+    "cleanup reload replacement starts")
+  cleanupReload.loginCalls[2].callback({
+    outcome = "success", cookie = "auth_token=cleanup-reload-new-cookie",
+  })
+  assertEqual(#cleanupStoreCalls, 1, "cleanup reload initial store write succeeded")
+  local beforeReload = cleanupReload.controller:getState()
+  assertEqual(beforeReload.storage_status, "failed", "failed marker cleanup waits for reload")
+  assertTrue(contains(beforeReload.storage_warning or "", "save password"),
+    "failed marker cleanup warns before reload")
+  failMarkerRemove = false
+  cleanupReload.settings.refresh_seconds = 30
+  cleanupReload.controller:onConfigChanged()
+  assertEqual(#cleanupReload.loginCalls, 3, "same-server reload resumes replacement login")
+  cleanupReload.loginCalls[3].callback({
+    outcome = "success", cookie = "auth_token=cleanup-reload-reinit-cookie",
+  })
+  assertEqual(#cleanupStoreCalls, 1, "reload cleanup retries marker removal without password rewrite")
+  local afterReload = cleanupReload.controller:getState()
+  assertEqual(afterReload.storage_status, "saved", "reload cleanup confirms saved state")
+  assertEqual(afterReload.storage_warning, nil, "reload cleanup clears warning")
+  assertEqual(afterReload.remembered, true, "reload cleanup confirms remembered")
+  local cleanupMarkers = 0
+  for path in pairs(cleanupFiles) do
+    if path:find(".superseded-", 1, true) then cleanupMarkers = cleanupMarkers + 1 end
+  end
+  assertEqual(cleanupMarkers, 0, "reload cleanup removes superseded marker")
+  assertSecretsAbsent(cleanupReload.emits, {
+    "cleanup-reload-old-secret", "cleanup-reload-replacement-secret",
+    "auth_token=cleanup-reload-old-cookie", "auth_token=cleanup-reload-new-cookie",
+    "auth_token=cleanup-reload-reinit-cookie",
+  }, "cleanup reload emits")
 end
 
 print("observer controller setup and auth state tests passed")

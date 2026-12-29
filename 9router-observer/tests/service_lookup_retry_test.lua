@@ -30,6 +30,7 @@ package.preload["./observer_data.luau"] = function() return dofile("observer_dat
 package.preload["./auth_client.luau"] = function() return dofile("auth_client.luau") end
 package.preload["./secret_store.luau"] = function() return dofile("secret_store.luau") end
 package.preload["./sha256.luau"] = function() return dofile("sha256.luau") end
+package.preload["./login_handoff.luau"] = function() return dofile("login_handoff.luau") end
 
 local realOsTime = os.time
 local fakeNow = 2000
@@ -83,10 +84,22 @@ local function runScenario(options)
     },
     runAsync = function(argv, callback, timeoutMs)
       runCalls[#runCalls + 1] = { argv = argv, timeout = timeoutMs }
-      if argv[1] == "secret-tool" and argv[2] == "lookup" then
+      if argv[1] == "sh" and argv[2] == "-c"
+        and contains(argv[3] or "", "secret-tool lookup") then
         lookupIndex = lookupIndex + 1
         local outcome = options.lookups[lookupIndex] or options.lookups[#options.lookups]
-        callback(outcome)
+        local rawStdout = type(outcome.stdout) == "string" and outcome.stdout or ""
+        local rc = tonumber(outcome.exitCode) or 0
+        local bytes = rawStdout .. string.format("__RC__%03d", rc)
+        local framed = bytes:gsub(".", function(char)
+          return string.format("%02x", string.byte(char))
+        end)
+        callback({
+          exitCode = 0,
+          timedOut = outcome.timedOut == true,
+          stdout = framed,
+          stderr = type(outcome.stderr) == "string" and outcome.stderr or "",
+        })
       elseif argv[1] == "curl" then
         curlCount = curlCount + 1
         callback({
@@ -104,7 +117,7 @@ local function runScenario(options)
   }
   for _, name in ipairs({
     "./observer_controller.luau", "./observer_data.luau", "./auth_client.luau",
-    "./secret_store.luau", "./sha256.luau",
+    "./secret_store.luau", "./sha256.luau", "./login_handoff.luau",
   }) do
     package.loaded[name] = nil
   end

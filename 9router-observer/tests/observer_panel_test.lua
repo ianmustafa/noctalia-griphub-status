@@ -7,6 +7,7 @@ local function assertTrue(value, message) assertEqual(value, true, message) end
 
 package.path = "./?.lua;./?.luau;" .. package.path
 package.preload["./observer_format.luau"] = function() return dofile("observer_format.luau") end
+package.preload["./login_handoff.luau"] = function() return dofile("login_handoff.luau") end
 
 local translations = {
   ["status.unconfigured"] = "Setup needed",
@@ -33,6 +34,7 @@ local translations = {
   ["panel.sign_in"] = "Sign in",
   ["panel.signing_in"] = "Signing in…",
   ["panel.password_required"] = "Enter a password to sign in.",
+  ["panel.login_handoff_failed"] = "Could not prepare sign-in securely.",
   ["panel.update_password"] = "Update sign-in password",
   ["panel.update_password_title"] = "Update sign-in password",
   ["panel.update_password_hint"] = "Signs in again with the new server password without signing out. Monitor settings are not changed.",
@@ -105,6 +107,8 @@ local stateValues = {}
 local commandSets = {}
 local activeTabSets = {}
 local runCalls = {}
+local files = {}
+local panelDataDir = "/tmp/opencode/observer-panel-test-data"
 local closed = false
 local openedSettings = false
 local rendered = nil
@@ -151,6 +155,30 @@ noctalia = {
     end,
   },
   openSettings = function() openedSettings = true end,
+  pluginDataDir = function() return panelDataDir end,
+  writeFile = function(path, content)
+    files[path] = content
+    return true
+  end,
+  readFile = function(path) return files[path] end,
+  removeFile = function(path)
+    files[path] = nil
+    return true
+  end,
+  fileExists = function(path) return files[path] ~= nil end,
+  listDir = function()
+    local names = {}
+    for path in pairs(files) do
+      if path:sub(1, #panelDataDir + 1) == panelDataDir .. "/" then
+        names[#names + 1] = path:sub(#panelDataDir + 2)
+      end
+    end
+    return names
+  end,
+  fileInfo = function(path)
+    if files[path] == nil then return nil, "missing" end
+    return { size = #files[path], mtime = os.time(), isDir = false }
+  end,
   runAsync = function(argv) runCalls[#runCalls + 1] = argv end,
 }
 
@@ -235,7 +263,12 @@ onOpen({})
 onPasswordChange("panel-password-secret")
 onLogin()
 assertEqual(commandSets[#commandSets].action, "login", "login command sent")
-assertEqual(commandSets[#commandSets].password, "panel-password-secret", "password passed in command")
+assertEqual(commandSets[#commandSets].password, nil, "password absent from shared command state")
+assertTrue(type(commandSets[#commandSets].handoff) == "string", "handoff filename passed in command")
+assertTrue(commandSets[#commandSets].expires_at > commandSets[#commandSets].issued_at,
+  "handoff command carries bounded expiry")
+assertEqual(files[panelDataDir .. "/" .. commandSets[#commandSets].handoff], "panel-password-secret",
+  "password stored in one-shot handoff file")
 assertTrue(not allText(rendered):find("panel-password-secret", 1, true), "password not rendered")
 
 resetOutputs()
@@ -421,7 +454,9 @@ local replacementSecret = "rotated-panel-password-secret"
 onPasswordChange(replacementSecret)
 click(findButton(rendered, "Update password"))
 assertEqual(commandSets[#commandSets].action, "login", "update uses existing login command")
-assertEqual(commandSets[#commandSets].password, replacementSecret, "update passes replacement password")
+assertEqual(commandSets[#commandSets].password, nil, "update keeps password out of shared state")
+assertEqual(files[panelDataDir .. "/" .. commandSets[#commandSets].handoff], replacementSecret,
+  "update writes replacement password to handoff file")
 assertEqual(#commandSets, 1, "update never sends logout")
 assertTrue(not allText(rendered):find(replacementSecret, 1, true), "replacement password not rendered")
 assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) == nil,

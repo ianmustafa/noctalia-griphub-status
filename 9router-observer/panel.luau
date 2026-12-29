@@ -3,6 +3,7 @@
 -- Activity, Model usage and Provider quota views.
 
 local Format = require("./observer_format.luau")
+local LoginHandoff = require("./login_handoff.luau")
 
 local STATUS_KEY = "9router-observer.status"
 local COMMAND_KEY = "9router-observer.command"
@@ -1116,6 +1117,46 @@ function onPasswordChange(value)
   end
 end
 
+local function handoffAdapter()
+  local adapters = {
+    writeFile = function(path, content)
+      if type(noctalia.writeFile) ~= "function" then return false end
+      local ok, result = pcall(noctalia.writeFile, path, content)
+      return ok and result == true
+    end,
+    removeFile = function(path)
+      if type(noctalia.removeFile) ~= "function" then return false end
+      local ok, result = pcall(noctalia.removeFile, path)
+      return ok and result == true
+    end,
+    fileExists = function(path)
+      if type(noctalia.fileExists) ~= "function" then return false end
+      local ok, result = pcall(noctalia.fileExists, path)
+      return ok and result == true
+    end,
+    listDir = function(path)
+      if type(noctalia.listDir) ~= "function" then return nil, "unavailable" end
+      return noctalia.listDir(path)
+    end,
+    fileInfo = function(path)
+      if type(noctalia.fileInfo) ~= "function" then return nil, "unavailable" end
+      return noctalia.fileInfo(path)
+    end,
+  }
+  if type(noctalia.pluginDataDir) == "function" then
+    local ok, dir = pcall(noctalia.pluginDataDir)
+    if ok and type(dir) == "string" and dir ~= "" then adapters.dataDir = dir end
+  end
+  return adapters
+end
+
+local function cleanupHandoffs()
+  local adapters = handoffAdapter()
+  if adapters.dataDir ~= nil then
+    LoginHandoff.cleanup(adapters, os.time())
+  end
+end
+
 function onLogin()
   if status.status == "connecting" then return end
   if password == "" then
@@ -1128,7 +1169,18 @@ function onLogin()
   passwordKey = passwordKey + 1
   formError = ""
   updatePasswordOpen = false
-  noctalia.state.set(COMMAND_KEY, { action = "login", password = submitted })
+  local adapters = handoffAdapter()
+  if adapters.dataDir ~= nil then
+    LoginHandoff.cleanup(adapters, os.time())
+  end
+  local command = LoginHandoff.publish(adapters, submitted)
+  submitted = nil
+  if command == nil then
+    formError = tr("panel.login_handoff_failed")
+    render()
+    return
+  end
+  noctalia.state.set(COMMAND_KEY, command)
   render()
 end
 
@@ -1167,6 +1219,7 @@ function onClosePanel()
 end
 
 function onOpen(_context)
+  cleanupHandoffs()
   local current = noctalia.state.get(STATUS_KEY)
   if type(current) == "table" then status = current end
   local savedTab = noctalia.state.get(ACTIVE_TAB_KEY)

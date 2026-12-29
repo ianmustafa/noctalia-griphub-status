@@ -16,6 +16,7 @@ package.preload["./observer_data.luau"] = function() return dofile("observer_dat
 package.preload["./auth_client.luau"] = function() return dofile("auth_client.luau") end
 package.preload["./secret_store.luau"] = function() return dofile("secret_store.luau") end
 package.preload["./sha256.luau"] = function() return dofile("sha256.luau") end
+package.preload["./login_handoff.luau"] = function() return dofile("login_handoff.luau") end
 
 local settings = {
   auth_mode = "password",
@@ -72,6 +73,9 @@ noctalia = {
     if argv[1] == "/bin/sh" and argv[2] == "-c" then
       if type(argv[5]) == "string" then files[argv[5]] = "" end
       callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
+    elseif argv[1] == "sh" and argv[2] == "-c"
+      and contains(argv[3] or "", "secret-tool lookup") then
+      callback({ exitCode = 0, timedOut = false, stdout = "", stderr = "" })
     elseif argv[1] == "curl" then
       callback({
         exitCode = 0,
@@ -95,7 +99,22 @@ assertTrue(type(initial) == "table", "service publishes initial status")
 assertEqual(initial.status, "unconfigured", "service starts unconfigured")
 assertEqual(initial.reason, "Enter a password to connect", "initial reason")
 
+-- Legacy shared-state plaintext password commands are ignored.
 noctalia.state.set("9router-observer.command", { action = "login", password = "wiring-secret-password" })
+assertEqual(state["9router-observer.status"].status, "unconfigured",
+  "plaintext password command is not accepted")
+assertEqual(#runCalls, 0, "plaintext password command starts no process")
+
+local wiringDir = "/tmp/opencode/observer-fake-data"
+local wiringHandoff = ".login-handoff-service-wiring-1-100"
+local wiringNow = os.time()
+files[wiringDir .. "/" .. wiringHandoff] = "wiring-secret-password"
+noctalia.state.set("9router-observer.command", {
+  action = "login",
+  handoff = wiringHandoff,
+  issued_at = wiringNow,
+  expires_at = wiringNow + 15,
+})
 local final = state["9router-observer.status"]
 assertEqual(final.status, "connected", "service handles panel login command")
 assertEqual(#runCalls, 2, "service runs exclusive allocation then one login process")
@@ -108,6 +127,8 @@ for _, call in ipairs(runCalls) do
   assertTrue(not contains(table.concat(call.argv, " "), "wired-cookie"), "cookie absent from argv")
 end
 assertEqual(state["9router-observer.command"].action, "idle", "login command is consumed")
+assertEqual(files[wiringDir .. "/" .. wiringHandoff], nil, "login handoff file is consumed one-shot")
+assertEqual(state["9router-observer.command"].password, nil, "shared command state never holds password")
 local published = table.concat({
   final.status or "",
   final.reason or "",

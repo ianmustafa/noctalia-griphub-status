@@ -8,6 +8,56 @@ local LOGIN_TIMEOUT_MS = 20000
 local LOGIN_TEMP_TTL_SECONDS = (LOGIN_TIMEOUT_MS / 1000) + 1
 local ORPHAN_AGE_SECONDS = 60
 local CURL_MAX_TIME_SECONDS = "15"
+
+local function validAuthority(authority)
+  if type(authority) ~= "string" or authority == "" then return false end
+  if authority:find("[%s%c]") or authority:find("@", 1, true)
+    or authority:find(",", 1, true) or authority:find("\\", 1, true) then
+    return false
+  end
+  if authority:sub(1, 1) == "[" then
+    local closeAt = authority:find("]", 2, true)
+    if closeAt == nil then return false end
+    local host = authority:sub(2, closeAt - 1)
+    if host == "" or host:find(":", 1, true) == nil
+      or host:find("[^%x:%.]") then
+      return false
+    end
+    local rest = authority:sub(closeAt + 1)
+    if rest ~= "" then
+      local port = rest:match("^:(%d+)$")
+      if port == nil then return false end
+      local number = tonumber(port)
+      if number == nil or number <= 0 or number > 65535 then return false end
+    end
+    return true
+  end
+  if authority:find("[%[%]{}]") then return false end
+  local host, port = authority:match("^([^:]+):(%d+)$")
+  if host == nil then
+    if authority:find(":", 1, true) then return false end
+    host = authority
+  else
+    local number = tonumber(port)
+    if number == nil or number <= 0 or number > 65535 then return false end
+  end
+  return host ~= "" and host:find("[^%w%.%-_]") == nil
+end
+
+local function validLoginBaseUrl(baseUrl)
+  if type(baseUrl) ~= "string" or baseUrl == "" then return false end
+  if baseUrl:find("[%s%c]") or baseUrl:find("\\", 1, true)
+    or baseUrl:find("?", 1, true) or baseUrl:find("#", 1, true) then
+    return false
+  end
+  local scheme, rest = baseUrl:match("^(%a[%w+%-%.]*)://(.*)$")
+  if scheme == nil or rest == nil or rest == "" then return false end
+  scheme = scheme:lower()
+  if scheme ~= "http" and scheme ~= "https" then return false end
+  local authority = rest:match("^([^/]+)")
+  if authority == nil then return false end
+  return validAuthority(authority)
+end
 local MONTHS = {
   Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6,
   Jul = 7, Aug = 8, Sep = 9, Oct = 10, Nov = 11, Dec = 12,
@@ -149,12 +199,12 @@ local function classify(result, currentTime)
   if status == 403 then
     local lowerBody = body:lower()
     if body:find('"mustChangePassword"%s*:%s*true') or body:find('"mustchangepassword"%s*:%s*true') then
-      return { outcome = "rejected", reason = "Change the default password on the 9Router host first" }
+      return { outcome = "policy_denied", reason = "Change the default password on the 9Router host first" }
     end
     if lowerBody:find("tunnel", 1, true) and lowerBody:find("disabled", 1, true) then
-      return { outcome = "rejected", reason = "Dashboard access through the tunnel is disabled on 9Router" }
+      return { outcome = "policy_denied", reason = "Dashboard access through the tunnel is disabled on 9Router" }
     end
-    return { outcome = "rejected", reason = "Login blocked by 9Router" }
+    return { outcome = "policy_denied", reason = "Login blocked by 9Router policy" }
   end
   if status == 429 then
     local retryAfter = parseRetryAfterValue(retryAfterHeader, currentTime)
@@ -347,7 +397,7 @@ function M.new(adapters)
         deferred = true,
       })
     end
-    if type(baseUrl) ~= "string" or baseUrl == "" or type(password) ~= "string" then
+    if not validLoginBaseUrl(baseUrl) or type(password) ~= "string" then
       finish({ outcome = "connection_error", reason = "Login could not be started" })
       return true
     end
@@ -389,7 +439,7 @@ function M.new(adapters)
         return false
       end
       local argv = {
-        "curl", "--disable", "-s", "-i",
+        "curl", "--disable", "--globoff", "-s", "-i",
         "--max-time", CURL_MAX_TIME_SECONDS,
         "-X", "POST",
         baseUrl .. "/api/auth/login",

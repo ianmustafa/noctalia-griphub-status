@@ -9,6 +9,24 @@ local LOOKUP_TIMEOUT_MS = 5000
 local STORE_TIMEOUT_MS = 10000
 local ERASE_TIMEOUT_MS = 5000
 
+-- Noctalia strips trailing CR/LF from captured stdout (and secret-tool adds a
+-- newline of its own), so lookup frames the raw bytes as lowercase hex with a
+-- fixed-width exit-code footer. The secret travels only through the subprocess
+-- pipe; the scope is passed as a positional argv value.
+local LOOKUP_FOOTER_LEN = 9
+local LOOKUP_SCRIPT = '{ secret-tool lookup service "' .. SERVICE_NAME
+  .. '" server "$1"; rc=$?; printf "__RC__%03d" "$rc"; } | od -An -v -tx1'
+
+local function decodeHex(hex)
+  if type(hex) ~= "string" or hex == "" or #hex % 2 ~= 0
+    or hex:find("[^0-9a-fA-F]") ~= nil then
+    return nil
+  end
+  return (hex:gsub("%x%x", function(pair)
+    return string.char(tonumber(pair, 16))
+  end))
+end
+
 local function trimTrailingNewline(value)
   local result = value:gsub("\n$", "")
   result = result:gsub("\r$", "")
@@ -51,7 +69,7 @@ function M.new(adapters)
       finish({ ok = false, error = "unavailable" })
       return false
     end
-    local argv = { "secret-tool", "lookup", "service", SERVICE_NAME, "server", scope }
+    local argv = { "sh", "-c", LOOKUP_SCRIPT, "sh", scope }
     local delivered = false
     local function deliver(result)
       if delivered then return end
@@ -63,28 +81,41 @@ function M.new(adapters)
         deliver({ ok = false, error = "unavailable" })
         return
       end
-      local exitCode = tonumber(result.exitCode)
-      if exitCode == 1 then
-        -- secret-tool uses exit 1 both for a missing item and for errors.
-        -- Verified libsecret 0.21.8.2 behavior: a clean missing entry writes
-        -- nothing to stdout or stderr; D-Bus/service failures print an error
-        -- to stderr and return 1. Keep stderr private and fail closed on any
-        -- output so execution errors retry instead of looking like absence.
-        local cleanStdout = result.stdout == nil or result.stdout == ""
-        local cleanStderr = result.stderr == nil or result.stderr == ""
-        if cleanStdout and cleanStderr then
+      if tonumber(result.exitCode) ~= 0 then
+        deliver({ ok = false, error = "unavailable" })
+        return
+      end
+      local stdout = type(result.stdout) == "string" and result.stdout or ""
+      local decoded = decodeHex(stdout:gsub("%s+", ""))
+      if decoded == nil or #decoded < LOOKUP_FOOTER_LEN then
+        deliver({ ok = false, error = "unavailable" })
+        return
+      end
+      local footer = decoded:sub(-LOOKUP_FOOTER_LEN)
+      local rcText = footer:match("^__RC__(%d%d%d)$")
+      local rc = rcText ~= nil and tonumber(rcText) or nil
+      if rc == nil then
+        deliver({ ok = false, error = "unavailable" })
+        return
+      end
+      local rawSecret = decoded:sub(1, -LOOKUP_FOOTER_LEN - 1)
+      local stderrText = type(result.stderr) == "string" and result.stderr or ""
+      if rc == 1 then
+        if rawSecret == "" and stderrText == "" then
           deliver({ ok = true, secret = nil })
         else
           deliver({ ok = false, error = "unavailable" })
         end
         return
       end
-      if exitCode ~= 0 then
+      if rc ~= 0 then
         deliver({ ok = false, error = "unavailable" })
         return
       end
-      local stdout = type(result.stdout) == "string" and result.stdout or ""
-      local secret = trimTrailingNewline(stdout)
+      local secret = rawSecret
+      -- Strip only the single newline secret-tool itself appends; any trailing
+      -- newlines/CR that belong to the stored password remain intact.
+      if secret:sub(-1) == "\n" then secret = secret:sub(1, -2) end
       if secret == "" then
         deliver({ ok = true, secret = nil })
         return

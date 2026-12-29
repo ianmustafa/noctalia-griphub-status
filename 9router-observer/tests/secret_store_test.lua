@@ -14,6 +14,23 @@ local function argvContains(argv, needle)
   return false
 end
 
+local function encodeLookupFrame(rawStdout, rc)
+  local bytes = (rawStdout or "") .. string.format("__RC__%03d", rc or 0)
+  local hex = bytes:gsub(".", function(char)
+    return string.format("%02x", string.byte(char))
+  end)
+  return (hex:gsub("(..)", "%1 "):gsub("%s+$", ""))
+end
+
+local function lookupResult(rawStdout, rc, stderr, outerExitCode, timedOut)
+  return {
+    exitCode = outerExitCode or 0,
+    timedOut = timedOut == true,
+    stdout = encodeLookupFrame(rawStdout, rc),
+    stderr = stderr or "",
+  }
+end
+
 package.path = "./?.lua;./?.luau;" .. package.path
 package.preload["./secret_store.luau"] = function() return dofile("secret_store.luau") end
 local SecretStore = require("secret_store")
@@ -45,23 +62,51 @@ local function newHarness(options)
   return store, runCalls, writeCalls, removeCalls, files
 end
 
--- 1. Lookup uses a dedicated Observer keyring entry, scoped by server, and reads the secret safely.
+-- 1. Lookup uses a dedicated Observer keyring entry through a lossless
+-- framed/encoded shell pipeline, scoped by server, without secrets in argv.
 do
   local store, runCalls = newHarness()
   local captured = {}
-  store:load("https://vps.example:20128", function(result) captured[#captured + 1] = result end)
-  assertEqual(#runCalls, 1, "lookup runs once")
+  local scope = "https://vps.example:20128"
+  store:load(scope, function(result) captured[#captured + 1] = result end)
+  assertEqual(#runCalls, 1, "lookup wrapper runs once")
   local argv = runCalls[1].argv
-  assertEqual(argv[1], "secret-tool", "uses secret-tool")
-  assertEqual(argv[2], "lookup", "uses lookup")
-  assertEqual(argv[3], "service", "scopes by service")
-  assertEqual(argv[4], "9router-observer", "uses Observer-specific keyring service")
-  assertEqual(argv[5], "server", "scopes by server attribute")
-  assertEqual(argv[6], "https://vps.example:20128", "server scope passed as argument")
-  runCalls[1].callback({ exitCode = 0, stdout = "stored password \n", stderr = "", timedOut = false })
+  assertEqual(argv[1], "sh", "lookup wrapper uses sh")
+  assertEqual(argv[2], "-c", "lookup wrapper uses -c")
+  assertTrue(contains(argv[3], "secret-tool lookup service \"9router-observer\""),
+    "lookup uses Observer keyring service")
+  assertTrue(contains(argv[3], "server \"$1\""), "lookup scope passed as positional argv")
+  assertTrue(contains(argv[3], "od -An -v -tx1"), "lookup output framed/encoded as hex")
+  assertEqual(argv[4], "sh", "sh positional zero")
+  assertEqual(argv[5], scope, "server scope is separate positional argv")
+  assertTrue(not contains(table.concat(argv, " "), "stored password"),
+    "lookup payload never appears in argv")
+  assertTrue(not contains(argv[3], scope), "scope not interpolated into shell script")
+  runCalls[1].callback(lookupResult("stored password \n", 0))
   assertEqual(#captured, 1, "lookup callback delivered")
   assertEqual(captured[1].ok, true, "lookup success")
-  assertEqual(captured[1].secret, "stored password ", "lookup preserves spaces and strips newline")
+  assertEqual(captured[1].secret, "stored password ", "lookup preserves spaces and strips CLI newline")
+end
+
+-- 1b. Lossless framed lookup preserves multiline and trailing CR/LF secrets
+-- even when the host strips trailing CR/LF from captured stdout.
+do
+  for _, secret in ipairs({
+    "line1\nline2\n",
+    "line1\r\nline2\r\n\n",
+    "line1\rline2\r",
+    "single trailing newline\n",
+  }) do
+    local store, runCalls = newHarness()
+    local captured = nil
+    store:load("http://localhost:20128", function(result) captured = result end)
+    local rawOutput = secret .. "\n"
+    local framed = lookupResult(rawOutput, 0)
+    framed.stdout = framed.stdout .. "\r\n\r\n"
+    runCalls[1].callback(framed)
+    assertEqual(captured.ok, true, "framed lookup success for multiline secret")
+    assertEqual(captured.secret, secret, "framed lookup preserves trailing CR/LF losslessly")
+  end
 end
 
 -- 2. Missing entry is an ordinary not-found; service and execution failures are distinct.
@@ -69,19 +114,15 @@ do
   local store, runCalls = newHarness()
   local captured
   store:load("http://localhost:20128", function(result) captured = result end)
-  runCalls[1].callback({ exitCode = 1, stdout = "", stderr = "", timedOut = false })
+  runCalls[1].callback(lookupResult("", 1))
   assertEqual(captured.ok, true, "clean exit 1 is an ordinary missing entry")
   assertEqual(captured.secret, nil, "missing entry has no secret")
 
   local storeError, runCallsError = newHarness()
   local capturedError
   storeError:load("http://localhost:20128", function(result) capturedError = result end)
-  runCallsError[1].callback({
-    exitCode = 1,
-    stdout = "",
-    stderr = "secret-tool: The name org.freedesktop.secrets was not provided by any .service files\n",
-    timedOut = false,
-  })
+  runCallsError[1].callback(lookupResult("", 1,
+    "secret-tool: The name org.freedesktop.secrets was not provided by any .service files\n"))
   assertEqual(capturedError.ok, false, "exit 1 with D-Bus service stderr is a storage failure")
   assertEqual(capturedError.error, "unavailable", "service error is classified unavailable")
   assertTrue(not contains(capturedError.error, "org.freedesktop.secrets"), "raw service stderr is not exposed")
@@ -89,38 +130,42 @@ do
   local storeConnect, runCallsConnect = newHarness()
   local capturedConnect
   storeConnect:load("http://localhost:20128", function(result) capturedConnect = result end)
-  runCallsConnect[1].callback({
-    exitCode = 1,
-    stdout = "",
-    stderr = "secret-tool: Could not connect: No such file or directory\n",
-    timedOut = false,
-  })
+  runCallsConnect[1].callback(lookupResult("", 1,
+    "secret-tool: Could not connect: No such file or directory\n"))
   assertEqual(capturedConnect.ok, false, "exit 1 with bus connection stderr is a storage failure")
   assertTrue(not contains(capturedConnect.error, "Could not connect"), "raw connection stderr is not exposed")
 
   local storeOutput, runCallsOutput = newHarness()
   local capturedOutput
   storeOutput:load("http://localhost:20128", function(result) capturedOutput = result end)
-  runCallsOutput[1].callback({ exitCode = 1, stdout = "unexpected diagnostics\n", stderr = "", timedOut = false })
+  runCallsOutput[1].callback(lookupResult("unexpected diagnostics\n", 1))
   assertEqual(capturedOutput.ok, false, "exit 1 with stdout is not treated as a clean missing entry")
 
   local store2, runCalls2 = newHarness()
   local captured2
   store2:load("http://localhost:20128", function(result) captured2 = result end)
-  runCalls2[1].callback({ exitCode = 127, stdout = "", stderr = "secret-tool: not found", timedOut = false })
+  runCalls2[1].callback(lookupResult("", 127, "secret-tool: not found"))
   assertEqual(captured2.ok, false, "missing secret-tool is a failure")
   assertTrue(not contains(captured2.error, "not found"), "adapter error is not raw stderr")
 
   local store3, runCalls3 = newHarness()
   local captured3
   store3:load("http://localhost:20128", function(result) captured3 = result end)
-  runCalls3[1].callback({ exitCode = 0, stdout = "", stderr = "", timedOut = true })
+  local timeoutResult = lookupResult("", 0)
+  timeoutResult.timedOut = true
+  runCalls3[1].callback(timeoutResult)
   assertEqual(captured3.ok, false, "timed-out lookup is a failure")
 
   local store4 = newHarness({ runReturns = false })
   local captured4
   store4:load("http://localhost:20128", function(result) captured4 = result end)
   assertEqual(captured4.ok, false, "unlaunched lookup is a failure")
+
+  local malformed, malformedRuns = newHarness()
+  local malformedResult
+  malformed:load("http://localhost:20128", function(result) malformedResult = result end)
+  malformedRuns[1].callback({ exitCode = 0, timedOut = false, stdout = "not-hex?!", stderr = "" })
+  assertEqual(malformedResult.ok, false, "malformed framed output fails closed")
 end
 
 -- 3. Store passes the password via a private temp file, never argv, and cleans up.

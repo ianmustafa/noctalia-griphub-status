@@ -58,6 +58,7 @@
   "panel.sign_in": "Sign in",
   "panel.signing_in": "Signing in…",
   "panel.password_required": "Enter a password to sign in.",
+  "panel.login_handoff_failed": "Could not prepare sign-in securely.",
   "panel.update_password": "Update sign-in password",
   "panel.update_password_title": "Update sign-in password",
   "panel.update_password_hint": "Signs in again with the new server password without signing out. Monitor settings are not changed.",

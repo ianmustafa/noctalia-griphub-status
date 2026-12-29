@@ -6,6 +6,7 @@ local Controller = require("./observer_controller.luau")
 local ObserverData = require("./observer_data.luau")
 local AuthClient = require("./auth_client.luau")
 local SecretStore = require("./secret_store.luau")
+local LoginHandoff = require("./login_handoff.luau")
 
 local STATUS_KEY = "9router-observer.status"
 local COMMAND_KEY = "9router-observer.command"
@@ -128,6 +129,29 @@ local function cycleTab(step)
   noctalia.state.set(ACTIVE_TAB_KEY, TABS[index])
 end
 
+local function handoffAdapter()
+  return {
+    dataDir = dataDir,
+    readFile = function(path)
+      if type(noctalia.readFile) ~= "function" then return nil end
+      return noctalia.readFile(path)
+    end,
+    removeFile = function(path)
+      if type(noctalia.removeFile) ~= "function" then return false end
+      local ok, result = pcall(noctalia.removeFile, path)
+      return ok and result == true
+    end,
+    listDir = function(path)
+      if type(noctalia.listDir) ~= "function" then return nil, "unavailable" end
+      return noctalia.listDir(path)
+    end,
+    fileInfo = function(path)
+      if type(noctalia.fileInfo) ~= "function" then return nil, "unavailable" end
+      return noctalia.fileInfo(path)
+    end,
+  }
+end
+
 local function openDashboard()
   local current = controller:getState()
   local base = current.base_url
@@ -138,8 +162,8 @@ end
 local function handleAction(action, payload)
   if type(action) ~= "string" then return false end
   if action == "login" then
-    local password = type(payload) == "table" and payload.password or payload
-    if type(password) == "string" then controller:login(password) end
+    local password = LoginHandoff.consume(handoffAdapter(), payload, os.time())
+    if type(password) == "string" and password ~= "" then controller:login(password) end
   elseif action == "retry" or action == "reconnect" then
     controller:retry()
   elseif action == "refresh" then
@@ -184,6 +208,7 @@ end
 function update()
   authClient:cleanupExpired()
   controller:update()
+  LoginHandoff.cleanup(handoffAdapter(), os.time())
 end
 
 function onConfigChanged()
@@ -203,6 +228,7 @@ end
 
 function onExit()
   authClient:cleanupAll()
+  LoginHandoff.cleanup(handoffAdapter(), os.time(), 0)
   controller:stop()
 end
 

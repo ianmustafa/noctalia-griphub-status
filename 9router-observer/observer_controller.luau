@@ -23,6 +23,41 @@ local function trim(value)
   return tostring(value or ""):match("^%s*(.-)%s*$")
 end
 
+local function validAuthority(authority)
+  if type(authority) ~= "string" or authority == "" then return false end
+  if authority:find("[%s%c]") or authority:find("@", 1, true)
+    or authority:find(",", 1, true) or authority:find("\\", 1, true) then
+    return false
+  end
+  if authority:sub(1, 1) == "[" then
+    local closeAt = authority:find("]", 2, true)
+    if closeAt == nil then return false end
+    local host = authority:sub(2, closeAt - 1)
+    if host == "" or host:find(":", 1, true) == nil
+      or host:find("[^%x:%.]") then
+      return false
+    end
+    local rest = authority:sub(closeAt + 1)
+    if rest ~= "" then
+      local port = rest:match("^:(%d+)$")
+      if port == nil then return false end
+      local number = tonumber(port)
+      if number == nil or number <= 0 or number > 65535 then return false end
+    end
+    return true
+  end
+  if authority:find("[%[%]{}]") then return false end
+  local host, port = authority:match("^([^:]+):(%d+)$")
+  if host == nil then
+    if authority:find(":", 1, true) then return false end
+    host = authority
+  else
+    local number = tonumber(port)
+    if number == nil or number <= 0 or number > 65535 then return false end
+  end
+  return host ~= "" and host:find("[^%w%.%-_]") == nil
+end
+
 local function normalizeBaseUrl(raw)
   if type(raw) ~= "string" then
     return nil, "Server URL is not configured"
@@ -50,7 +85,7 @@ local function normalizeBaseUrl(raw)
   if authority:find("@", 1, true) then
     return nil, "Server URL must not include credentials"
   end
-  if authority:find("\\", 1, true) then
+  if not validAuthority(authority) then
     return nil, "Server URL is invalid"
   end
   authority = authority:lower()
@@ -498,6 +533,7 @@ function M.new(adapters)
     currentPasswordManual = false,
     credentialStored = false,
     saveCleanupPending = false,
+    preLoginCredential = nil,
     eraseOnReject = false,
     credential_epoch = 0,
     pendingAuthAt = nil,
@@ -990,6 +1026,8 @@ function M.new(adapters)
     local delivered = false
     local function onLoginResult(result)
       delivered = true
+      local policyFallback = self.preLoginCredential
+      self.preLoginCredential = nil
       local retryAfter = type(result) == "table" and tonumber(result.retry_after) or nil
       local rateLimited = type(result) == "table" and (result.rate_limited == true or retryAfter ~= nil)
       local function recordStaleRateLimit()
@@ -1208,6 +1246,21 @@ function M.new(adapters)
         end
         self:setConnected(nil)
         self:startData()
+      elseif outcome == "policy_denied" or outcome == "blocked" then
+        self.sessionCookie = nil
+        if type(policyFallback) == "table" then
+          self:clearFailedErase(self.base_url, true, true, true)
+          self.currentPassword = policyFallback.currentPassword
+          self.currentPasswordManual = policyFallback.currentPasswordManual == true
+          self.credentialStored = policyFallback.credentialStored == true
+          self.remembered = policyFallback.remembered == true
+          self.storage_status = policyFallback.storage_status
+          self.storage_warning = policyFallback.storage_warning
+          self.eraseOnReject = policyFallback.eraseOnReject == true
+        end
+        self:clearRetry()
+        self:setState("authentication_required",
+          (type(result) == "table" and result.reason) or "Login blocked by 9Router policy")
       elseif outcome == "rejected" then
         self.sessionCookie = nil
         self.currentPassword = nil
@@ -1390,6 +1443,7 @@ function M.new(adapters)
     self.currentPasswordManual = false
     self.credentialStored = false
     self.saveCleanupPending = false
+    self.preLoginCredential = nil
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
     if preserveRetryDelay then
@@ -1470,7 +1524,9 @@ function M.new(adapters)
     -- remembered password against the new address only. Stored entries remain
     -- scoped to their own server and a successful login saves separately.
     local serverChanged = previousBaseUrl ~= "" and base ~= previousBaseUrl
-    if serverChanged and previousRemember and self.remember_password
+    local previousConfirmedRemembered = previousRemember and previousCredentialStored == true
+      and previousStorageStatus == "saved" and not previousSaveCleanupPending
+    if serverChanged and previousConfirmedRemembered and self.remember_password
       and type(previousPassword) == "string" and previousPassword ~= "" then
       self:clearRetry()
       self.currentPassword = previousPassword
@@ -1521,7 +1577,6 @@ function M.new(adapters)
         end
       elseif self.remember_password and hadFailedSave and sameTokenSaveAttempt then
         failedSaveScopes[self.base_url] = true
-        self.saveCleanupPending = false
         self.storage_status = "failed"
         self.remembered = false
         self.credentialStored = false
@@ -1716,6 +1771,20 @@ function M.new(adapters)
     if self.base_url == "" then
       self:setUnconfigured("Server URL is not configured")
       return false
+    end
+    if self.credentialStored == true and self.remembered == true
+      and self.storage_status == "saved" and not self.saveCleanupPending then
+      self.preLoginCredential = {
+        currentPassword = self.currentPassword,
+        currentPasswordManual = self.currentPasswordManual,
+        credentialStored = self.credentialStored,
+        remembered = self.remembered,
+        storage_status = self.storage_status,
+        storage_warning = self.storage_warning,
+        eraseOnReject = self.eraseOnReject,
+      }
+    else
+      self.preLoginCredential = nil
     end
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
@@ -1958,6 +2027,7 @@ function M.new(adapters)
     self.currentPasswordManual = false
     self.credentialStored = false
     self.saveCleanupPending = false
+    self.preLoginCredential = nil
     clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
     self.credential_epoch = self.credential_epoch + 1
@@ -2075,6 +2145,7 @@ function M.new(adapters)
     self.currentPasswordManual = false
     self.credentialStored = false
     self.saveCleanupPending = false
+    self.preLoginCredential = nil
     clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
     self:stopDataSession()

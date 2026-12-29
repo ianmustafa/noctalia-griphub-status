@@ -84,6 +84,7 @@ do
   local argv = runCalls[1].argv
   assertEqual(argv[1], "curl", "uses curl")
   assertEqual(argv[2], "--disable", "curl --disable is the first option so default curl config is ignored")
+  assertTrue(argvContains(argv, "--globoff"), "curl URL globbing is disabled")
   assertTrue(argvContains(argv, "POST"), "uses POST")
   assertTrue(argvContains(argv, "https://vps.example:20128/sub/api/auth/login"), "login URL preserves base path")
   assertTrue(argvContains(argv, "Content-Type: application/json"), "JSON content type header")
@@ -135,7 +136,7 @@ do
     exitCode = 0,
     stdout = "HTTP/1.1 403 Forbidden\r\n\r\n{\"success\":false,\"mustChangePassword\":true,\"error\":\"Default password must be changed before remote access. Change it from the local machine (or set INITIAL_PASSWORD).\"}",
   })
-  assertEqual(mustChange.outcome, "rejected", "403 is rejected")
+  assertEqual(mustChange.outcome, "policy_denied", "403 policy is distinct from password rejection")
   assertTrue(contains(mustChange.reason, "default password"), "403 must-change reason is helpful")
   assertTrue(not contains(mustChange.reason, "INITIAL_PASSWORD"), "403 reason does not leak server details")
 
@@ -143,11 +144,11 @@ do
     exitCode = 0,
     stdout = "HTTP/1.1 403 Forbidden\r\n\r\n{\"error\":\"Dashboard access via tunnel is disabled\"}",
   })
-  assertEqual(tunnel.outcome, "rejected", "403 tunnel is rejected")
+  assertEqual(tunnel.outcome, "policy_denied", "403 tunnel is a policy denial")
   assertTrue(contains(tunnel.reason, "tunnel"), "403 tunnel reason is helpful")
 
   local forbidden = loginResponse({ exitCode = 0, stdout = "HTTP/1.1 403 Forbidden\r\n\r\n{}" })
-  assertEqual(forbidden.outcome, "rejected", "generic 403 is rejected")
+  assertEqual(forbidden.outcome, "policy_denied", "generic 403 policy denial is distinct")
   assertTrue(forbidden.reason ~= nil and forbidden.reason ~= "", "403 reason exists")
 
   local limited = loginResponse({
@@ -848,6 +849,54 @@ do
   assertEqual(writes3, 1, "expired deadline still writes payload")
   assertEqual(runs3, 1, "expired deadline allows curl dispatch")
   assertEqual(outcome3, nil, "dispatched login waits for curl result")
+end
+
+-- 13. Curl URL globbing is disabled and only a single HTTP(S) authority is
+-- accepted, including bracketed IPv6 and subpaths.
+do
+  for _, baseUrl in ipairs({
+    "ftp://127.0.0.1:20128",
+    "http://127.0.0.1:20128,http://evil.example:20128",
+    "http://127.0.0.1:20128:20129",
+    "http://[::1:20128",
+    "http://[::1]extra:20128",
+    "http://user:pass@127.0.0.1:20128",
+    "http://127.0.0.1:20128?x=1",
+    "http://127.0.0.1:20128#frag",
+    "http://127.0.0.1:20128\\evil",
+  }) do
+    local client, runCalls, writeCalls = newHarness()
+    local outcome = nil
+    client:login(baseUrl, "invalid-url-secret", function(result) outcome = result end)
+    assertTrue(outcome ~= nil, "invalid base URL reports failure: " .. baseUrl)
+    assertEqual(outcome.outcome, "connection_error", "invalid URL is connection error: " .. baseUrl)
+    assertEqual(outcome.reason, "Login could not be started", "invalid URL safe reason: " .. baseUrl)
+    assertEqual(#runCalls, 0, "invalid URL launches no process: " .. baseUrl)
+    assertEqual(#writeCalls, 0, "invalid URL writes no secret: " .. baseUrl)
+  end
+
+  local client, runCalls, writeCalls = newHarness()
+  local outcome = nil
+  client:login("http://[::1]:20128/sub", "ipv6-secret", function(result) outcome = result end)
+  assertEqual(#writeCalls, 1, "IPv6 URL writes payload once")
+  assertEqual(#runCalls, 1, "IPv6 URL launches curl once")
+  assertEqual(runCalls[1].argv[1], "curl", "IPv6 login uses curl")
+  assertTrue(argvContains(runCalls[1].argv, "--globoff"), "IPv6 login disables globbing")
+  assertTrue(argvContains(runCalls[1].argv, "http://[::1]:20128/sub/api/auth/login"),
+    "IPv6 authority and subpath preserved")
+  assertEqual(outcome, nil, "IPv6 login waits for curl result")
+
+  local globClient, globRuns = newHarness()
+  globClient:login("http://127.0.0.1:20128/{one,two}", "glob-path-secret", function() end)
+  assertEqual(#globRuns, 1, "glob-looking path launches one curl")
+  assertTrue(argvContains(globRuns[1].argv, "--globoff"), "glob-looking path is protected by --globoff")
+  local urlArgs = 0
+  for _, argument in ipairs(globRuns[1].argv) do
+    if contains(argument, "http://") then urlArgs = urlArgs + 1 end
+  end
+  assertEqual(urlArgs, 1, "only one login URL argument is passed")
+  assertTrue(not argvContains(globRuns[1].argv, "glob-path-secret"),
+    "password remains absent from argv")
 end
 
 print("auth client tests passed")
