@@ -207,6 +207,7 @@ local function freshState()
     activity_freshness = "unavailable",
     activity_updated_at = nil,
     activity_reason = nil,
+    activity_reconnecting = false,
     period_totals = {},
     models_usage = {},
     period_freshness = {},
@@ -700,6 +701,7 @@ function M.new(adapters)
   end
 
   local function refreshReconnecting()
+    state.activity_reconnecting = streamReconnecting
     state.reconnecting = streamReconnecting or usageRetrying or quotasRetrying
   end
 
@@ -819,6 +821,7 @@ function M.new(adapters)
       activity_freshness = state.activity_freshness,
       activity_updated_at = state.activity_updated_at,
       activity_reason = state.activity_reason,
+      activity_reconnecting = state.activity_reconnecting == true,
       period_totals = copyPeriodTotals(state.period_totals),
       models_usage = copyModelsUsage(state.models_usage),
       period_freshness = copyScalarMap(state.period_freshness),

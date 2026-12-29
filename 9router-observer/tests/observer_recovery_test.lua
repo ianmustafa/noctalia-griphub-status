@@ -269,8 +269,11 @@ do
   h.setNow(1030)
   h.data:update()
   assertTrue(failPending() > 0, "due offline checks started")
-  assertEqual(h.data:snapshot().reconnecting, true, "failed checks report reconnecting immediately")
-  assertEqual(h.data:snapshot().activity_freshness, "fresh", "activity awaits its liveness deadline")
+  local firstFailure = h.data:snapshot()
+  assertEqual(firstFailure.reconnecting, true, "failed checks report reconnecting immediately")
+  assertEqual(firstFailure.activity_reconnecting, false,
+    "failed usage/quota checks alone do not mark activity reconnecting")
+  assertEqual(firstFailure.activity_freshness, "fresh", "activity awaits its liveness deadline")
 
   local clearedAt = nil
   for t = 1031, 1120 do
@@ -281,12 +284,57 @@ do
     assertEqual(s.reconnecting, true, "outage stays reconnecting at second " .. tostring(t))
     if s.activity_freshness == "stale" and clearedAt == nil then
       clearedAt = t
+      assertEqual(s.activity_reconnecting, true, "stalled stream reports activity reconnecting")
       assertEqual(s.busy, false, "stale activity is not shown as busy")
       assertEqual(#s.active_requests, 0, "stale active requests are cleared")
       assertEqual(s.last_model, "claude-sonnet", "last model is preserved as stale last-known")
     end
   end
   assertTrue(clearedAt ~= nil and clearedAt > 1050, "silent stream becomes stale after deadline")
+end
+
+-- 1c. Usage/quota retries alone leave a healthy stream's live activity visible.
+do
+  local h = newHarness({ now = 1000, config = { refresh_seconds = 5 } })
+  h.decoded["stream-active"] = {
+    activeRequests = { { model = "claude-sonnet", provider = "antigravity", count = 1 } },
+    recentRequests = {
+      { model = "claude-sonnet", provider = "antigravity", timestamp = "2026-12-28T10:00:00Z" },
+    },
+  }
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  respondStatsCycle(h, usagePayload(1))
+  respondEmptyQuotas(h)
+  local stream = h.streamCalls[1]
+  sendStreamFrame(stream, "stream-active")
+
+  h.setNow(1030)
+  h.data:update()
+  local stats = pendingStats(h, "today")
+  assertTrue(stats ~= nil, "next usage cycle started")
+  stats.done = true
+  stats.callback({ ok = false, status = 0, body = "" })
+  local providers = providerRequests(h)
+  local providerCall = providers[#providers] and providers[#providers].call
+  if providerCall ~= nil and not providerCall.done then
+    providerCall.done = true
+    providerCall.callback({ ok = true, status = 200, body = { connections = {} } })
+  end
+
+  local retrying = h.data:snapshot()
+  assertEqual(retrying.reconnecting, true, "usage failure reports global retrying")
+  assertEqual(retrying.activity_reconnecting, false, "usage failure does not mark activity reconnecting")
+  assertEqual(retrying.activity_freshness, "fresh", "healthy stream stays fresh")
+  assertEqual(retrying.busy, true, "healthy stream keeps live activity busy")
+  assertEqual(#retrying.active_requests, 1, "healthy stream keeps active request")
+
+  stream.onLine(": ping")
+  stream.onLine("")
+  local afterPing = h.data:snapshot()
+  assertEqual(afterPing.reconnecting, true, "usage retry still reported globally")
+  assertEqual(afterPing.activity_reconnecting, false, "stream heartbeat stays healthy")
+  assertEqual(afterPing.activity_freshness, "fresh", "stream heartbeat keeps activity fresh")
+  assertEqual(afterPing.busy, true, "live activity remains busy after heartbeat")
 end
 
 -- 2. Usage freshness is independent, missing callbacks are replaced after the

@@ -272,6 +272,7 @@ local reconnectingFresh = apply({
   recent_requests = {},
   activity_available = true,
   activity_freshness = "fresh",
+  activity_reconnecting = true,
   show_model_label = true,
   period_totals = {},
   quotas_available = false,
@@ -286,6 +287,56 @@ assertTrue(contains(reconnectingFreshTip, "Status: Reconnecting…"), "reconnect
 assertTrue(contains(reconnectingFreshTip, "Last model: openai/gpt-5"), "reconnecting tooltip keeps last model")
 assertTrue(not contains(reconnectingFreshTip, "Request in flight"),
   "reconnecting tooltip does not present busy activity as live")
+
+-- 8b. Quota/usage retries on a healthy stream keep live activity visible.
+local quotaOnlyRetry = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = true,
+  display_model = "openai/gpt-5",
+  last_model = "openai/gpt-5",
+  last_provider = "openai",
+  active_requests = { { model = "openai/gpt-5", provider = "openai", count = 1 } },
+  recent_requests = {},
+  activity_available = true,
+  activity_freshness = "fresh",
+  activity_reconnecting = false,
+  usage_freshness = "stale",
+  usage_reason = "Unable to reach 9Router",
+  quotas_available = true,
+  quotas_freshness = "stale",
+  quotas_reason = "Unable to reach 9Router",
+  quotas = { { id = "a" } },
+  reconnecting = true,
+  show_model_label = true,
+  period_totals = {},
+})
+assertEqual(quotaOnlyRetry.glyph, "bolt", "healthy stream active keeps live glyph")
+assertEqual(quotaOnlyRetry.glyphColor, "primary", "healthy stream active keeps accent")
+assertEqual(quotaOnlyRetry.text, "gpt-5", "healthy stream active shows active model")
+assertEqual(quotaOnlyRetry.color, "primary", "healthy stream active keeps primary color")
+local quotaOnlyTip = tooltipText()
+assertTrue(contains(quotaOnlyTip, "Request in flight"), "healthy stream keeps live activity tooltip")
+assertTrue(contains(quotaOnlyTip, "Status: Reconnecting…"), "global retry status remains in tooltip")
+assertTrue(contains(quotaOnlyTip, "1 active (stale)"), "stale quota detail remains in tooltip")
+
+-- 8c. Idle healthy stream still uses the compact global outage label on retry.
+local quotaOnlyIdle = apply({
+  status = "connected",
+  base_url = "https://vps.example:20128",
+  busy = false,
+  last_model = "openai/gpt-5",
+  activity_available = true,
+  activity_freshness = "fresh",
+  activity_reconnecting = false,
+  reconnecting = true,
+  show_model_label = true,
+  period_totals = {},
+  quotas_available = false,
+})
+assertEqual(quotaOnlyIdle.glyph, "cloud-off", "global retry keeps compact offline glyph")
+assertEqual(quotaOnlyIdle.text, "Reconnecting…", "global retry keeps compact outage label when idle")
+assertEqual(quotaOnlyIdle.color, "on_surface_variant", "global retry label stays muted")
 
 local staleNoReconnect = apply({
   status = "connected",

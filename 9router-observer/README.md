@@ -182,12 +182,15 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   `activity_freshness`, `usage_freshness` and `quotas_freshness` (`fresh`,
   `stale`, or `unavailable`), per-kind reasons and last-success times
   (`activity_updated_at`, `usage_updated_at`, `quota_fetched_at` /
-  `quotas_updated_at`), per-period `period_freshness`/`period_updated_at`, and a
-  `reconnecting` flag. Failed refreshes preserve last-known values marked stale;
-  never-fetched values stay unavailable rather than becoming zero. Stale
-  active requests are cleared so the bar never appears busy on stale activity.
-  The panel and tooltips show stale/reconnecting details and reasons; stale
-  quota accounts keep their last-known values marked stale.
+  `quotas_updated_at`), per-period `period_freshness`/`period_updated_at`, a
+  global `reconnecting` flag and an `activity_reconnecting` stream flag.
+  Failed refreshes preserve last-known values marked stale; never-fetched
+  values stay unavailable rather than becoming zero. Stream failure or
+  reconnection masks live activity and stale active requests are cleared so the
+  bar never appears busy on stale activity. Usage/quota retries alone keep a
+  healthy stream's live activity visible while still reporting stale usage and
+  quota data. The panel and tooltips show stale/reconnecting details and
+  reasons; stale quota accounts keep their last-known values marked stale.
 - **Unsupported quota accounts stay local to the account.** 9Router 0.6.5
   answers `/api/usage/<connectionId>` with HTTP 200
   `{ message: "Usage not available for this connection" }` for active
@@ -266,12 +269,15 @@ UI or published state and no secrets are written to disk for this mode.
 ## Bar and panel
 
 - **Bar pill**: shows live activity with an accent while a request is in flight
-  and the last/active model (shortened after the provider prefix) while data is
-  fresh. During an interruption the bar replaces the model text with a compact
-  **Reconnecting…** or **Stale** indicator; the last model remains in the
-  tooltip and panel. Right-click opens the 9Router dashboard, middle-click
-  requests a refresh, and left-click toggles the panel. Turning off **Show model
-  name in bar** keeps the glyph-only pill with the full tooltip.
+  and the last/active model (shortened after the provider prefix) while stream
+  activity is fresh. A usage or quota retry alone does not hide a live stream's
+  active model. During a stream reconnect, stale activity or an unavailable
+  activity state the bar replaces the model text with a compact
+  **Reconnecting…**, **Stale** or **Unavailable** indicator; an idle pill also
+  shows the compact global outage label. The last model remains in the tooltip
+  and panel. Right-click opens the 9Router dashboard, middle-click requests a
+  refresh, and left-click toggles the panel. Turning off **Show model name in
+  bar** keeps the glyph-only pill with the full tooltip.
 - **Panel tabs**: **Activity** has the live hero status, Overview totals with a
   `today`, `24h`, `7d`, `30d`, `60d` period selector, active in-flight requests,
   recent requests and Open dashboard / Refresh / Log out controls. **Models**
@@ -294,10 +300,11 @@ UI or published state and no secrets are written to disk for this mode.
   active/recent requests and the last model, while period usage and quotas come
   from periodic REST snapshots. Heartbeats (`: ping`) keep the stream alive
   without being mistaken for activity, and named `event: activity` frames are
-  parsed separately rather than overwriting stats. During a stream or request
-  outage, the bar shows its compact reconnecting or stale indicator, previously
-  fetched values in the tooltip and panel remain visible but are labelled
-  stale, and the panel shows reconnecting details and failure reasons.
+  parsed separately rather than overwriting stats. During a stream outage the
+  bar shows its compact reconnecting or stale indicator and active requests are
+  masked. Usage/quota retries with a healthy stream keep current activity
+  visible while stale data is labelled, and the panel shows the global
+  reconnecting details and failure reasons.
 
 ## States and privacy
 

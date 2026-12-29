@@ -31,6 +31,7 @@ local status = {
   activity_available = false,
   activity_freshness = "unavailable",
   activity_reason = nil,
+  activity_reconnecting = false,
   period_totals = {},
   models_usage = {},
   period_freshness = {},
@@ -367,8 +368,9 @@ end
 local function renderActivityView()
   local items = {}
   local activityState = freshnessOf(status.activity_available, status.activity_freshness)
-  local reconnecting = status.reconnecting == true or activityState == "reconnecting"
-  local liveActivity = activityState == "fresh" and not reconnecting
+  local activityReconnecting = status.activity_reconnecting == true
+    or activityState == "reconnecting"
+  local liveActivity = activityState == "fresh" and not activityReconnecting
   local busy = status.busy == true and liveActivity
   local activeList = (liveActivity and type(status.active_requests) == "table")
     and status.active_requests or {}
@@ -384,7 +386,7 @@ local function renderActivityView()
 
   local metaText = busy and tr("status.request_in_flight") or tr("status.idle")
   local metaColor = busy and "primary" or "secondary"
-  if reconnecting then
+  if activityReconnecting then
     metaText = tr("panel.reconnecting")
     metaColor = "on_surface_variant"
   elseif activityState == "stale" then
@@ -408,7 +410,7 @@ local function renderActivityView()
   local heroChildren = {
     ui.row({ align = "center", gap = 6 }, {
       ui.glyph({
-        name = reconnecting and "cloud-off" or (busy and "bolt" or "activity"),
+        name = activityReconnecting and "cloud-off" or (busy and "bolt" or "activity"),
         size = 13,
         color = metaColor,
       }),

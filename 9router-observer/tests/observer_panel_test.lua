@@ -529,6 +529,7 @@ local reconnectingFreshState = {
   last_model = "antigravity/claude-sonnet", last_provider = "antigravity",
   last_timestamp = recentIso, last_fetch_at = os.time(),
   activity_available = true, activity_freshness = "fresh",
+  activity_reconnecting = true,
   active_requests = {
     { model = "claude-sonnet", provider = "antigravity", account = "work", count = 2 },
   },
@@ -548,6 +549,39 @@ assertTrue(reconnectingFreshText:find("Request in flight", 1, true) == nil,
   "reconnecting panel does not show busy activity")
 assertTrue(reconnectingFreshText:find("ACTIVE NOW", 1, true) == nil,
   "reconnecting panel hides active request list")
+
+-- Usage/quota retries with a healthy stream keep live activity in the panel.
+resetOutputs()
+local quotaOnlyRetryState = {
+  status = "connected", base_url = "https://vps.example:20128",
+  auth_mode = "password", remember_password = false, show_model_label = true,
+  busy = true, display_model = "antigravity/claude-sonnet",
+  last_model = "antigravity/claude-sonnet", last_provider = "antigravity",
+  last_timestamp = recentIso, last_fetch_at = os.time(),
+  activity_available = true, activity_freshness = "fresh",
+  activity_reconnecting = false,
+  active_requests = {
+    { model = "claude-sonnet", provider = "antigravity", account = "work", count = 2 },
+  },
+  recent_requests = {},
+  period_totals = {}, models_usage = {},
+  usage_freshness = "stale", usage_reason = "Unable to reach 9Router",
+  quotas_available = true, quotas_freshness = "stale",
+  quotas_reason = "Unable to reach 9Router",
+  quotas = { { id = "a1", provider = "antigravity", name = "Antigravity Work",
+    available = true, freshness = "stale", stale = true, quotas = {} } },
+  reconnecting = true,
+}
+stateValues["9router-observer.active_tab"] = "activity"
+renderStatus(quotaOnlyRetryState)
+if findButton(rendered, "Activity") then click(findButton(rendered, "Activity")) end
+local quotaOnlyRetryText = allText(rendered)
+assertTrue(quotaOnlyRetryText:find("Reconnecting…", 1, true) ~= nil,
+  "global retry state still shows reconnecting banner")
+assertTrue(quotaOnlyRetryText:find("Request in flight", 1, true) ~= nil,
+  "healthy stream keeps live activity in panel")
+assertTrue(quotaOnlyRetryText:find("ACTIVE NOW", 1, true) ~= nil,
+  "healthy stream keeps active request list in panel")
 
 click(findButton(rendered, "Activity"))
 local recoveredStatus = {

@@ -17,6 +17,7 @@ local currentStatus = {
   auth_mode = "password",
   storage_warning = nil,
   show_model_label = true,
+  activity_reconnecting = false,
 }
 
 local function tr(key, params)
@@ -78,8 +79,9 @@ local function apply(status)
   local usageFreshness = currentStatus.usage_freshness
   local quotasFreshness = currentStatus.quotas_freshness
   local reconnecting = currentStatus.reconnecting == true
-  local activityReconnecting = activityFreshness == "reconnecting"
-  local notLive = reconnecting or activityReconnecting
+  local activityReconnecting = currentStatus.activity_reconnecting == true
+    or activityFreshness == "reconnecting"
+  local notLive = activityReconnecting
     or activityFreshness == "stale"
     or activityFreshness == "unavailable"
 
