@@ -128,10 +128,19 @@ Turning remember off during a trial also gates same-server reload reuse so the
 revoked trial password is never re-sent. If a forwarded credential receives a
 403 policy denial, the trial is discarded so the next retry consults the new
 server's preserved own keyring entry instead of retrying the old server's
-password. Login redirects and discovered addresses are never followed or given
-credentials. Stored credentials remain separately scoped: success saves the
-password under the new server's own keyring entry when remembering is enabled,
-and the old server's entry is left untouched. Without a current remembered
+password. An explicit rejection of the forwarded trial stays
+correction-required across same-server settings reloads and refreshes: the new
+server's keyring entry is preserved even when it has the same value as the
+rejected trial, is not auto-resubmitted, and only an explicit manual correction
+clears the correction-required state. Each forwarded successful trial receives
+a unique persistence token so a delayed earlier A->B store callback cannot mark
+a newer C->B trial saved or suppress the newer store. A manual validated
+replacement supersedes an in-flight automatic login attempt, and delayed
+callbacks from the superseded automatic attempt are ignored. Login redirects
+and discovered addresses are never followed or given credentials. Stored
+credentials remain separately scoped: success saves the password under the new
+server's own keyring entry when remembering is enabled, and the old server's
+entry is left untouched. Without a current remembered
 password, only the new server's own stored entry is loaded. Login uses `curl` with `--disable` and
 `--globoff` as its first options so the user's default curl configuration
 cannot inject redirects/options and URL globbing cannot expand one login URL
@@ -292,8 +301,14 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   heartbeats is still covered by conservative stream replacement.
 - **Idle heartbeats are healthy.** Every received stream line, including the
   9Router `: ping` comment and blank SSE frame separators, resets the line
-  liveness clock. An idle stream that only receives heartbeats stays connected
-  and is never treated as failed just because no request activity occurred.
+  liveness clock before a stream callback is dispatched. Stream `onLine` and
+  `onClose` enforce the same line/snapshot deadlines before processing their
+  payload: a callback arriving after 35 s but before the update tick cannot
+  revive a stalled stream with a late snapshot or notify stale 401 session
+  loss; it is handled as a deadline failure and retried. Healthy heartbeats
+  within the deadline keep a confirmed idle stream alive. An idle stream that
+  only receives heartbeats stays connected and is never treated as failed just
+  because no request activity occurred.
 - **Silent streams are replaced.** A stream that receives no line for 35 s
   after its last line (still above the 25 s heartbeat with 10 s slack; healthy
   heartbeats at 25 s keep an idle stream alive), or does not receive its first
@@ -350,10 +365,12 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   older queued account expires during a synchronous submission pump, the
   dispatch predicate rejects work after the cycle aborts and the just-submitted
   account is safely settled so the cycle finalizes and retries instead of
-  leaking in-flight state. A
-  completion callback that arrives after its own 35 s deadline but before the
-  next update tick is rejected as timed out and its physical slot is released
-  by the callback path. A usage stats callback that arrives after its own 35 s deadline but before
+  leaking in-flight state. A queued usage stats request has the same bounded 35 s queue wait as quota
+  work: expiry on update or before dispatch when a physical slot opens rejects
+  the stale usage request without touching occupied physical slots and
+  schedules a timeout retry. A completion callback that arrives after its own
+  35 s deadline but before the next update tick is rejected as timed out and
+  its physical slot is released by the callback path. A usage stats callback that arrives after its own 35 s deadline but before
   the update watchdog tick is likewise rejected as a timeout before processing
   its status: a late success cannot commit fresh totals and a late 401/403
   cannot trigger stale session loss, and the timed-out cycle retries with the
@@ -401,17 +418,18 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   individual REST request dispatch prevent an older REST response from
   overwriting a newer stream full snapshot, while named provider events use a
   separate provider ordering sequence. When a named provider event arrives
-  after a REST request was dispatched, REST active details for providers still
-  listed are applied (retaining valid remaining-model details), rows for known
-  providers no longer listed are not resurrected, and a provider removed since
-  the REST request dispatched is excluded even if it was later re-added so a
-  finished old model cannot come back from the ambiguous response. The
-  ambiguous older recent-feed view is conservatively discarded and a fresh
-  REST reconciliation refresh is scheduled, paced to at most one reconciliation
-  per polling interval so a named-event storm cannot launch a five-period stats
-  cycle every update tick; a stream outage advances an activity epoch so a
-  pre-outage REST callback can still apply usage totals but cannot restore stale
-  activity.
+  after a REST request was dispatched, REST active details are applied only for
+  providers still listed that also appeared in every named snapshot since
+  dispatch (retaining valid remaining-model details); known providers no longer
+  listed are not resurrected, and a provider removed and re-added since dispatch
+  is excluded even if it was previously unknown to observer state so a finished
+  old model cannot come back from the ambiguous response. The ambiguous older
+  recent-feed view is conservatively discarded and a fresh REST reconciliation
+  refresh is scheduled, coalesced into at most one pending reconciliation whose
+  polling-interval cooldown starts at actual forced-cycle dispatch so a
+  named-event storm cannot launch back-to-back five-period stats cycles; a
+  stream outage advances an activity epoch so a pre-outage REST callback can
+  still apply usage totals but cannot restore stale activity.
   The first confirmed replacement stream snapshot after an outage re-primes the
   recent-request baseline so a historical completion does not create a false
   busy hold, while a non-empty active request list still marks the bar busy.
@@ -703,13 +721,17 @@ included in rendered UI, published plugin state, logs, tests or diagnostics.
 Observer does not persist the login cookie; a remembered password is optional
 and lives only in the system secret store outside Monitor's keyring entries.
 The panel clears and rekeys the visible password/update draft on any configured
-`base_url` change, including disconnected setup states, and on every draft
-reset. Because Noctalia API 43 dispatches queued callbacks by node path against
-the latest render, the input, submit button and form container node keys are
-all rekeyed together and old closures carry a form token; a delayed A-form
-input/submit event therefore cannot resolve to the latest render, populate a B
-draft, or submit one server's draft to another. A draft also records the
-server it belongs to, preventing an A password from being bound to B. The password entered in the
+`base_url` change, including disconnected setup states, on auth-mode changes,
+and on every draft reset. Because Noctalia API 43 dispatches queued callbacks
+by node path against the latest render, the input, submit button and form
+container node keys are all rekeyed together and old closures carry a form
+token; a delayed A-form input/submit event therefore cannot resolve to the
+latest render, populate a B draft, or submit one server's draft to another. A
+draft also records the server it belongs to, preventing an A password from
+being bound to B. Input `onSubmit` uses the actual API 43 snapshot payload
+after validating the form token and server binding, rather than relying only on
+the cached `onChange` value, so pressing Enter submits the current input value
+and stale queued payloads are rejected before changing the draft. The password entered in the
 panel is not placed in `noctalia.state`: entries
 exchange only plain JSON state, so the panel instead writes it to a unique
 owner-only handoff file (`.login-handoff-*`) in Noctalia's mode-0700
@@ -888,9 +910,12 @@ including 20-to-19-to-20 short windows, ambiguous strictly older recent-feed
 timestamps (displayed late-published coverage with conservative quiet busy),
 OpenRouter transient 200 classification, exact Antigravity 403 quota messages,
 named-activity stale-row clearing, separate provider/full REST ordering with
-remaining-model preservation, removed-then-readded provider exclusion from
-stale REST detail, paced reconciliation under a repeated event storm, late
-usage-callback deadline rejection for both fresh success and stale 401, and
+remaining-model preservation, removed-then-readded and unknown-provider
+exclusion from stale REST detail unless present in every named snapshot since
+dispatch, dispatch-perspective paced reconciliation under a repeated event
+storm, late stream line/close deadline rejection while healthy heartbeats stay
+alive, late usage-callback deadline rejection for both fresh success and stale
+401, bounded queued usage expiry before dispatch and on update, and
 removed-account display timestamp isolation from never-fetched quota
 availability), nonzero 2 s-latency all-kind recovery at the one-minute boundary
 and after request-watchdog timeout, paced retry
@@ -911,12 +936,17 @@ conditions hold and not after remember-off, per-attempt fallback across
 transient retries and stale callbacks, trial-first remembered A->B login before
 new-server keyring preference with B entry preservation on failure,
 remember-off same-server trial reuse gating, trial backoff retention,
-authenticated trial discard on switch/manual/logout/403, guarded pending-save
-return auto-resume even from a remembered A server, forwarded 403 trial discard
-followed by B keyring retry, guard-cleanup reload continuation, panel password
-draft clearing and input/submit/container node rekeying on any base URL or
-draft reset with real node-path stale-event rejection, lossless piped
-secret-tool lookup frames, URL authority validation with `--globoff`, and
-server-bound one-shot password handoffs that discard stale-server races. External commands
+authenticated trial discard on switch/manual/logout/403, rejection remains
+correction-required across reload/refresh while preserving same-valued B
+keyring, unique forwarded-trial persistence tokens against delayed older saves,
+manual validated replacement superseding automatic login with stale callbacks
+ignored, guarded pending-save return auto-resume even from a remembered A
+server, forwarded 403 trial discard followed by B keyring retry, guard-cleanup
+reload continuation, panel password draft clearing and input/submit/container
+node rekeying on any base URL, auth-mode change, or draft reset with real
+node-path stale-event rejection and onSubmit snapshot payload handling,
+lossless piped secret-tool lookup frames, URL authority validation with
+`--globoff`, and server-bound one-shot password handoffs that discard
+stale-server races. External commands
 declared in `plugin.toml` are `curl`, `secret-tool`, `gdbus` and `xdg-open`;
 `secret-tool` is optional at runtime.

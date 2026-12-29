@@ -18,8 +18,8 @@ tags = ["bar", "indicator"]
 [[plugin]]
 id = "ianmustafa/9router-observer"
 name = "9Router Observer"
-version = "0.2.10"
-updated_at = 1798560767
+version = "0.2.11"
+updated_at = 1798561736
 added_at = 1798463522
 author = "ianmustafa"
 license = "MIT"
