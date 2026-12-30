@@ -1162,6 +1162,7 @@ do
   local knownUnsupported = {
     "Usage not available for this connection",
     "Usage API not implemented for custom-provider.v2",
+    "Codex connected. Usage API temporarily unavailable (401).",
     "OpenAI exposes no quota API for Sign in with ChatGPT. Check plan usage at https://chatgpt.com/settings/usage.",
   }
   local transientOrUnknown = {
@@ -1208,6 +1209,55 @@ do
     assertEqual(state.reconnecting, true, "unknown quota failure reports reconnecting: " .. message)
     assertTrue(state.quotas_reason ~= nil, "unknown quota failure records reason: " .. message)
   end
+end
+
+-- 15b. 9Router 0.6.5 Codex 401 message stays per-account unavailable without
+-- poisoning a healthy quota snapshot or leaving idle Observer reconnecting.
+do
+  local supportedJson = "codex-supported-quota"
+  local h = newHarness({
+    now = 1000,
+    decodeTable = {
+      [supportedJson] = {
+        plan = "Pro",
+        quotas = {
+          session = { displayName = "Session", used = 10, total = 100, remainingPercentage = 90 },
+        },
+      },
+      ["codex-b-quota"] = {
+        message = "Codex connected. Usage API temporarily unavailable (401).",
+      },
+    },
+  })
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
+    .callback({ ok = true, status = 200, body = { connections = {
+      { id = "codex-a", provider = "codex", name = "Codex A", isActive = true },
+      { id = "codex-b", provider = "codex", name = "Codex B", isActive = true },
+    } } })
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/codex-a" end)[1].call
+    .callback({ ok = true, status = 200, body = supportedJson })
+  findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/codex-b" end)[1].call
+    .callback({ ok = true, status = 200, body = "codex-b-quota" })
+
+  local state = h.data:snapshot()
+  assertEqual(state.quotas_available, true, "healthy Codex account keeps quota snapshot available")
+  assertEqual(state.quotas_freshness, "fresh", "Codex 401 account does not stale quota snapshot")
+  assertEqual(state.quotas_reason, nil, "Codex 401 account records no aggregate failure reason")
+  assertEqual(state.reconnecting, false, "Codex 401 account does not leave Observer reconnecting")
+  assertEqual(state.quota_fetched_at, 1000, "Codex 401 account still records quota success time")
+  assertEqual(#state.quotas, 2, "both Codex connections remain listed")
+  assertEqual(state.quotas[1].available, true, "healthy Codex account stays available")
+  assertEqual(state.quotas[1].freshness, "fresh", "healthy Codex account stays fresh")
+  assertEqual(state.quotas[2].available, false, "Codex 401 account is unavailable")
+  assertEqual(state.quotas[2].freshness, "unavailable", "Codex 401 account freshness is unavailable")
+  assertEqual(#state.quotas[2].quotas, 0, "Codex 401 account fabricates no quota rows")
+
+  h.setNow(1002)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/providers"
+  end), 1, "Codex 401 account does not trigger failure backoff retry")
 end
 
 -- 16. MiniMax Code broker lease unavailability reuses the generic "not

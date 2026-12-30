@@ -606,6 +606,66 @@ do
   assertSecretsAbsent(h.emits, { "unsupported-quota-password", "unsupported-quota-cookie" }, "unsupported quota emits")
 end
 
+-- 7b. A connected live Observer stays connected and not reconnecting when one
+-- Codex account reports the 9Router 0.6.5 upstream 401 quota message.
+do
+  local h = newHarness({
+    decodeTable = {
+      stats = {
+        totalRequests = 4, totalCost = 0.5, totalPromptTokens = 12,
+        totalCompletionTokens = 6, totalCachedTokens = 2,
+        activeRequests = {}, recentRequests = {}, byModel = {},
+      },
+      codexGood = {
+        plan = "Pro",
+        quotas = {
+          session = { displayName = "Session", used = 10, total = 100, remainingPercentage = 90 },
+        },
+      },
+      providers = {
+        connections = {
+          { id = "codex-good", provider = "codex", name = "Codex A", isActive = true },
+          { id = "codex-auth", provider = "codex", name = "Codex B", isActive = true },
+        },
+      },
+      codexAuthDown = { message = "Codex connected. Usage API temporarily unavailable (401)." },
+    },
+  })
+  h.controller:start()
+  h.controller:login("codex-401-password")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=codex-401-cookie" })
+  h.streamCalls[1].onLine(": ping")
+  h.streamCalls[1].onLine("")
+  for _, period in ipairs({ "today", "24h", "7d", "30d", "60d" }) do
+    local call = findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
+    end)
+    call.callback({ ok = true, status = 200, body = "stats" })
+  end
+  local providers = findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/providers"
+  end)
+  providers.callback({ ok = true, status = 200, body = "providers" })
+  local goodQuota = findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/codex-good"
+  end)
+  goodQuota.callback({ ok = true, status = 200, body = "codexGood" })
+  local authQuota = findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/codex-auth"
+  end)
+  authQuota.callback({ ok = true, status = 200, body = "codexAuthDown" })
+
+  local state = h.controller:getState()
+  assertEqual(state.status, "connected", "Codex 401 quota account does not disturb auth status")
+  assertEqual(state.activity_freshness, "fresh", "healthy idle stream stays fresh")
+  assertEqual(state.usage_freshness, "fresh", "usage stays fresh")
+  assertEqual(state.quotas_freshness, "fresh", "other quota accounts keep snapshot fresh")
+  assertEqual(state.quotas[1].available, true, "healthy Codex account available")
+  assertEqual(state.quotas[2].available, false, "Codex 401 account unavailable")
+  assertEqual(state.reconnecting, false, "published state is not stuck reconnecting")
+  assertSecretsAbsent(h.emits, { "codex-401-password", "codex-401-cookie" }, "codex quota emits")
+end
+
 -- 7. Each emit builds one data snapshot instead of snapshotting twice.
 do
   local h = newHarness()

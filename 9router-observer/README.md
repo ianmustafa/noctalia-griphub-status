@@ -597,7 +597,13 @@ conditions rather than requiring a Noctalia restart or manual refresh:
   message (`Antigravity quota API access forbidden. Chat may still work.`) is
   likewise classified as a transient failure preserving stale rows and retrying;
   genuinely empty success responses without an error message can still be
-  fresh. Unsupported
+  fresh. 9Router 0.6.5 also reports a Codex upstream 401 as HTTP 200
+  `{ message: "Codex connected. Usage API temporarily unavailable (401)." }`
+  after its one forced OAuth refresh attempt; Observer keeps that account
+  unavailable locally as well, so one account needing reauthorization on the
+  server does not hold the quota snapshot stale or reconnecting while supported
+  accounts stay fresh. Other status codes in that message (for example 503)
+  remain retriable transient failures. Unsupported
   connections stay listed as unavailable without marking the quota snapshot
   stale, recording a failure reason or entering reconnecting backoff;
   supported accounts in the same cycle stay fresh. The

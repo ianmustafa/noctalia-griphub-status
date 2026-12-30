@@ -1258,6 +1258,10 @@ function M.new(adapters)
 
   local KNOWN_UNSUPPORTED_QUOTA_MESSAGES = {
     ["Usage not available for this connection"] = true,
+    -- 9Router 0.6.5 reports a Codex upstream 401 as HTTP 200 after its one
+    -- forced OAuth refresh attempt; retrying Observer-side cannot fix it and
+    -- would keep the complete quota snapshot reconnecting.
+    ["Codex connected. Usage API temporarily unavailable (401)."] = true,
     ["OpenAI exposes no quota API for Sign in with ChatGPT. Check plan usage at https://chatgpt.com/settings/usage."] = true,
   }
   local UNSUPPORTED_PROVIDER_PREFIX = "Usage API not implemented for "
