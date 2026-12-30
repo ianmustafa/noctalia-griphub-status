@@ -153,8 +153,7 @@ local function handoffAdapter()
 end
 
 local function openDashboard()
-  local current = controller:getState()
-  local base = current.base_url
+  local base = controller:getBaseUrl()
   if type(base) ~= "string" or base == "" then base = DEFAULT_BASE_URL end
   noctalia.runAsync({ "xdg-open", base .. "/dashboard/usage" })
 end
@@ -162,7 +161,7 @@ end
 local function handleAction(action, payload)
   if type(action) ~= "string" then return false end
   if action == "login" then
-    local activeBase = controller:getState().base_url
+    local activeBase = controller:getBaseUrl()
     local password = LoginHandoff.consume(handoffAdapter(), payload, os.time(), activeBase)
     if type(password) == "string" and password ~= "" then controller:login(password) end
   elseif action == "retry" or action == "reconnect" then

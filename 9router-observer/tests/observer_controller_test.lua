@@ -118,7 +118,10 @@ local function newHarness(options)
       return true
     end,
     secretStore = secretStore,
-    publish = function(state) emits[#emits + 1] = state end,
+    publish = function(state)
+      emits[#emits + 1] = state
+      if options.onPublish then options.onPublish(state) end
+    end,
   })
   harness.controller = controller
   return harness
@@ -759,6 +762,109 @@ do
     assertTrue(event.reason ~= "Signed out", "connected update never emits signed out")
   end
   assertSecretsAbsent(h.emits, { oldPassword, newPassword, "connected-old-cookie", "connected-new-cookie", "connected-renewed-cookie" }, "connected update state")
+end
+
+-- 20c. A connected replacement arms watchdog recovery before publishing
+-- connecting; an injected abort during publication does not leave it stuck.
+do
+  local abortNextConnecting = false
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadResult = { ok = true, secret = "abort-recovery-old-secret" },
+    onPublish = function(state)
+      if abortNextConnecting and state.status == "connecting" then
+        abortNextConnecting = false
+        error("injected publish abort")
+      end
+    end,
+  })
+  local function markerCount()
+    local count = 0
+    for path in pairs(h.files) do
+      if path:find(".superseded-", 1, true) then count = count + 1 end
+    end
+    return count
+  end
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=abort-recovery-old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "abort recovery setup connected")
+  assertEqual(markerCount(), 0, "stored startup login writes no replacement guard")
+
+  abortNextConnecting = true
+  local ok = pcall(function() h.controller:login("abort-recovery-new-secret") end)
+  assertEqual(ok, false, "injected publication abort propagates")
+  assertEqual(h.emits[#h.emits].status, "connecting", "connecting state is published before guard arm/dispatch")
+  assertEqual(h.emits[#h.emits].reason, "Signing in", "connecting publication uses signing-in reason")
+  assertEqual(markerCount(), 0, "guard marker is not armed before connecting publication")
+  assertEqual(#h.loginCalls, 1, "aborted publication does not dispatch replacement login")
+
+  h.setNow(135)
+  h.controller:update()
+  assertTrue(contains(h.controller:getState().reason or "", "Signing in"),
+    "recovery watchdog is armed before publication")
+  h.setNow(136)
+  h.controller:update()
+  local timedOut = h.controller:getState()
+  assertEqual(timedOut.status, "connection_error", "armed watchdog recovers interrupted replacement")
+  assertTrue(contains(timedOut.reason or "", "timed out"), "interrupted replacement reports timeout recovery")
+  assertEqual(#h.loginCalls, 1, "timeout recovery waits for paced retry")
+  assertEqual(markerCount(), 0, "replacement is not retried before backoff")
+
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 2, "interrupted replacement retries after backoff")
+  assertEqual(h.loginCalls[2].password, "abort-recovery-new-secret",
+    "interrupted replacement keeps the new password")
+  assertEqual(markerCount(), 1, "replacement guard is armed on retry")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=abort-recovery-new-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "interrupted replacement recovers to connected")
+  assertSecretsAbsent(h.emits, {
+    "abort-recovery-old-secret", "abort-recovery-new-secret",
+    "auth_token=abort-recovery-old-cookie", "auth_token=abort-recovery-new-cookie",
+  }, "abort recovery emits")
+end
+
+-- 20d. Automatic login publication also arms watchdog recovery before
+-- publishing connecting; an injected abort recovers through updates.
+do
+  local abortPublishing = false
+  local h = newHarness({
+    config = config({ remember_password = false }),
+    now = 100,
+    onPublish = function(state)
+      if abortPublishing and state.status == "connecting" and state.reason == "Signing in" then
+        abortPublishing = false
+        error("injected automatic publish abort")
+      end
+    end,
+  })
+  h.controller:start()
+  assertTrue(h.controller:login("auto-abort-secret"), "automatic abort setup login accepted")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=auto-abort-old-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "automatic abort setup connected")
+
+  abortPublishing = true
+  local ok = pcall(function() h.controller:onConfigChanged() end)
+  assertEqual(ok, false, "injected automatic publication abort propagates")
+  assertEqual(h.emits[#h.emits].status, "connecting", "automatic connecting state published before abort")
+  assertEqual(#h.loginCalls, 1, "aborted automatic publication does not dispatch login")
+  h.setNow(135)
+  h.controller:update()
+  assertEqual(h.controller:getState().status, "connecting", "automatic recovery deadline is inclusive")
+  h.setNow(136)
+  h.controller:update()
+  assertEqual(h.controller:getState().status, "connection_error", "automatic interrupted login recovers")
+  assertEqual(#h.loginCalls, 1, "automatic timeout waits for backoff")
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 2, "automatic interrupted login retries after backoff")
+  assertEqual(h.loginCalls[2].password, "auto-abort-secret", "automatic retry uses current password")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=auto-abort-new-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "automatic interrupted login connects")
+  assertSecretsAbsent(h.emits, {
+    "auto-abort-secret", "auth_token=auto-abort-old-cookie", "auth_token=auto-abort-new-cookie",
+  }, "automatic abort emits")
 end
 
 -- 21. Rotation with failed or pending storage keeps the session usable and the warning accurate.

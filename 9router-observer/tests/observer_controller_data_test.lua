@@ -335,6 +335,20 @@ do
   }, "connected replacement transition emits")
 end
 
+-- 3d. Cheap URL lookup returns the configured server without building a snapshot.
+do
+  local h = newHarness({ config = { remember_password = true } })
+  h.controller:start()
+  local snapshots = 0
+  local original = h.data.snapshot
+  h.data.snapshot = function(self)
+    snapshots = snapshots + 1
+    return original(self)
+  end
+  assertEqual(h.controller:getBaseUrl(), "http://localhost:20128", "cheap base URL lookup")
+  assertEqual(snapshots, 0, "cheap base URL lookup builds no data snapshot")
+end
+
 -- 4. CLI-token mode uses the derived token for data requests and keeps it out of published state.
 do
   local token = "b2239f2cb0eea829"

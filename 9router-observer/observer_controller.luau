@@ -567,6 +567,7 @@ function M.new(adapters)
     pendingSecretOp = nil,
     pendingAuthRestart = false,
     pendingAuthRestartExplicit = false,
+    replacementGuardPending = false,
     active_auth_ops = {},
     active_auth_count = 0,
     unconfirmed_auth_ops = {},
@@ -997,11 +998,17 @@ function M.new(adapters)
     data:setSession(self.base_url, function(accept) return self:authHeaders(accept) end)
   end
 
-  function self:stopDataSession()
-    -- Callers publish the replacement auth state immediately afterward, so
-    -- suppress the intermediate data-only publish/snapshot inside the same
-    -- state-watch callback budget.
-    if data ~= nil and type(data.stop) == "function" then data:stop({ silent = true }) end
+  function self:stopDataSession(silent)
+    -- Silent stop is opt-in only for transitions that publish a replacement
+    -- auth state immediately afterward. Default stops publish the cleared
+    -- activity/busy state (for example on service exit).
+    if data ~= nil and type(data.stop) == "function" then
+      if silent == true then
+        data:stop({ silent = true })
+      else
+        data:stop()
+      end
+    end
   end
 
   function self:resetData()
@@ -1029,7 +1036,8 @@ function M.new(adapters)
     end
   end
 
-  function self:startLogin(password, generation, manualCredential, explicitRequest)
+  function self:startLogin(password, generation, manualCredential, explicitRequest, options)
+    local connectingPublished = type(options) == "table" and options.connectingPublished == true
     if pendingReplacementLogins[self.base_url] ~= nil then
       self.loginInFlight = false
       self.loginInFlightManual = false
@@ -1056,10 +1064,11 @@ function M.new(adapters)
     -- Request origin (explicit validated user replacement) is distinct from
     -- password provenance (`manualCredential`) used for reserved-slot retries.
     self.loginInFlightManual = explicitRequest == true
-    self.pendingAuthAt = nil
+    if not connectingPublished then self.pendingAuthAt = nil end
     if type(login) ~= "function" then
       self.loginInFlight = false
       self.loginInFlightManual = false
+      self.pendingAuthAt = nil
       self:setState("connection_error", "Login is unavailable")
       return
     end
@@ -1068,14 +1077,21 @@ function M.new(adapters)
     if op == nil then
       self.loginInFlight = false
       self.loginInFlightManual = false
+      self.pendingAuthAt = nil
       self.pendingAuthRestart = true
       self.pendingAuthRestartExplicit = explicitRequest == true
       self:setState("connecting", "Waiting to retry sign in")
       return
     end
     self.pendingAuthOp = op
-    self:setState("connecting", "Signing in")
-    self.pendingAuthAt = self:now()
+    if not connectingPublished then
+      -- Arm watchdog recovery before publishing the connecting state so a
+      -- callback abort during publication or dispatch is recovered by updates.
+      self.pendingAuthAt = self:now()
+      self:setState("connecting", "Signing in")
+    elseif self.pendingAuthAt == nil then
+      self.pendingAuthAt = self:now()
+    end
     local loginScope = self.base_url
     local delivered = false
     local function onLoginResult(result)
@@ -1674,7 +1690,8 @@ function M.new(adapters)
     self.storage_warning = nil
     self.status = "unconfigured"
     self.reason = nil
-    self:stopDataSession()
+    self.replacementGuardPending = false
+    self:stopDataSession(true)
 
     local mode = trim(self:getConfig("auth_mode"))
     if mode ~= "password" and mode ~= "cli_token" then mode = "password" end
@@ -2106,7 +2123,7 @@ function M.new(adapters)
     self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
-    self:stopDataSession()
+    self:stopDataSession(true)
     self.loginInFlight = true
     self.pendingAuthRestart = false
     self.pendingAuthRestartExplicit = false
@@ -2129,13 +2146,18 @@ function M.new(adapters)
     else
       self.storage_warning = nil
     end
+    self.replacementGuardPending = true
+    -- Arm watchdog recovery and publish connecting before guard arm/dispatch.
+    self.pendingAuthAt = self:now()
+    self:setState("connecting", "Signing in")
     local settled, guardToken = self:acceptReplacementGuard(self.base_url)
+    self.replacementGuardPending = false
     if self.preLoginCredential ~= nil then
       self.preLoginCredential.token = guardToken
     end
     if settled then
       pendingReplacementLogins[self.base_url] = nil
-      self:startLogin(password, generation, true, true)
+      self:startLogin(password, generation, true, true, { connectingPublished = true })
     else
       pendingReplacementLogins[self.base_url] = {
         password = password,
@@ -2175,7 +2197,11 @@ function M.new(adapters)
       if not self:canReserveAuthOp("login", manual) then return false end
       self.pendingAuthRestart = false
       self.pendingAuthRestartExplicit = false
-      self:startLogin(self.currentPassword, self.generation, manual, explicit)
+      if self.replacementGuardPending then
+        self:login(self.currentPassword)
+      else
+        self:startLogin(self.currentPassword, self.generation, manual, explicit)
+      end
       return true
     end
     if self.remember_password and not self:canReserveAuthOp("secret", false) then return false end
@@ -2253,6 +2279,10 @@ function M.new(adapters)
       end
       return false
     end
+    if self.replacementGuardPending then
+      self:login(self.currentPassword)
+      return true
+    end
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
     local generation = self.generation
@@ -2263,14 +2293,16 @@ function M.new(adapters)
 
   function self:handleSessionRejected(reason)
     if self.auth_mode ~= "password" or self.loginInFlight then return false end
-    self:stopDataSession()
     if type(self.currentPassword) ~= "string" or self.currentPassword == "" then
+      local willPublish = self.status ~= "authentication_required"
+      self:stopDataSession(willPublish)
       self.sessionCookie = nil
-      if self.status ~= "authentication_required" then
+      if willPublish then
         self:setState("authentication_required", reason or "Session expired")
       end
       return false
     end
+    self:stopDataSession(true)
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
     local generation = self.generation
@@ -2281,7 +2313,7 @@ function M.new(adapters)
 
   function self:handleUnauthorized(reason)
     if self.auth_mode ~= "password" then
-      self:stopDataSession()
+      self:stopDataSession(true)
       self.sessionCookie = nil
       self.cliToken = nil
       self:clearRetry()
@@ -2290,9 +2322,10 @@ function M.new(adapters)
     end
     if self.loginInFlight then return false end
     if type(self.currentPassword) ~= "string" or self.currentPassword == "" then
-      self:stopDataSession()
+      local willPublish = self.status ~= "authentication_required"
+      self:stopDataSession(willPublish)
       self.sessionCookie = nil
-      if self.status ~= "authentication_required" then
+      if willPublish then
         self:setState("authentication_required", reason or "Session expired")
       end
       return false
@@ -2316,6 +2349,10 @@ function M.new(adapters)
     end
     if self.auth_mode == "password" and self.status == "connection_error"
       and type(self.currentPassword) == "string" and self.currentPassword ~= "" then
+      if self.replacementGuardPending then
+        self:login(self.currentPassword)
+        return true
+      end
       self.generation = self.generation + 1
       self:dropQueuedSecretLoads()
       local generation = self.generation
@@ -2365,6 +2402,7 @@ function M.new(adapters)
     self.guardBlockedLookupScope = nil
     clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
+    self.replacementGuardPending = false
     self.credential_epoch = self.credential_epoch + 1
     bumpReplacementToken(self.base_url)
     pendingReplacementLogins[self.base_url] = nil
@@ -2486,7 +2524,12 @@ function M.new(adapters)
     self.guardBlockedLookupScope = nil
     clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
+    self.replacementGuardPending = false
     self:stopDataSession()
+  end
+
+  function self:getBaseUrl()
+    return self.base_url
   end
 
   function self:getState()
