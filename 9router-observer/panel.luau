@@ -270,13 +270,29 @@ end
 local function renderHeader()
   local overall = tostring(status.status or "connecting")
   local actions = {}
-  if overall == "connected" and status.auth_mode ~= "cli_token" then
+  if overall == "connected" then
     actions[#actions + 1] = ui.button({
+      glyph = "home",
       variant = "ghost",
-      glyph = "lock",
-      glyphSize = 13,
-      tooltip = tr("panel.update_password_title"),
-      onClick = "onToggleUpdatePassword",
+      glyphSize = 15,
+      tooltip = tr("panel.open_dashboard"),
+      onClick = openDashboard,
+    })
+    if status.auth_mode ~= "cli_token" then
+      actions[#actions + 1] = ui.button({
+        variant = "ghost",
+        glyph = "lock",
+        glyphSize = 13,
+        tooltip = tr("panel.update_password_title"),
+        onClick = "onToggleUpdatePassword",
+      })
+    end
+    actions[#actions + 1] = ui.button({
+      glyph = "door",
+      variant = "ghost",
+      glyphSize = 15,
+      tooltip = tr("panel.logout"),
+      onClick = logout,
     })
   end
   actions[#actions + 1] = ui.button({
@@ -303,7 +319,7 @@ local function renderHeader()
       }),
       ui.label({ text = tr("panel.title"), fontSize = 16, fontWeight = "bold", color = "on_surface" }),
     }),
-    ui.row({ align = "center", gap = 4 }, actions),
+    ui.row({ key = "observer-header-actions", align = "center", gap = 4 }, actions),
   })
 end
 
@@ -398,15 +414,18 @@ end
 
 local function renderFooter()
   lastFooterTimestamp = footerTimestamp()
-  local base = dashboardBaseUrl()
   return ui.column({ key = "observer-footer", gap = 4 }, {
     ui.separator({}),
-    ui.row({ align = "center", justify = "space_between", gap = 8 }, {
-      ui.label({ text = lastFooterTimestamp, fontSize = 11, color = "on_surface_variant" }),
-      ui.button({ text = tr("panel.logout"), variant = "ghost", controlSize = "sm", onClick = logout }),
+    ui.row({ align = "center", gap = 8 }, {
+      ui.label({
+        text = lastFooterTimestamp, fontSize = 11, color = "on_surface_variant",
+        flexGrow = 1, maxLines = 1,
+      }),
+      ui.label({
+        text = dashboardBaseUrl(), fontSize = 11, color = "on_surface_variant",
+        flexGrow = 1, textAlign = "end", maxLines = 1,
+      }),
     }),
-    ui.button({ text = base, tooltip = tr("panel.open_dashboard") .. ": " .. base,
-      variant = "ghost", controlSize = "sm", onClick = openDashboard }),
   })
 end
 

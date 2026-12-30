@@ -14,7 +14,7 @@ readme = (ROOT / "README.md").read_text()
 assert manifest["id"] == "ianmustafa/9router-observer"
 assert manifest["name"] == "9Router Observer"
 assert manifest["plugin_api"] == 43
-assert manifest["version"] == "0.2.20"
+assert manifest["version"] == "0.2.21"
 assert manifest["author"] == "ianmustafa"
 assert manifest["license"] == "MIT"
 assert manifest["icon"] == "route"
@@ -43,18 +43,24 @@ assert required_dependencies.issubset(set(manifest.get("dependencies", [])))
 entries = {
     "service": [(entry["id"], entry["entry"]) for entry in manifest.get("service", [])],
     "widget": [(entry["id"], entry["entry"]) for entry in manifest.get("widget", [])],
-    "panel": [(entry["id"], entry["entry"]) for entry in manifest.get("panel", [])],
 }
 assert entries["service"] == [("service", "service.luau")]
 assert entries["widget"] == [("widget", "widget.luau")]
-assert entries["panel"] == [("panel", "panel.luau"), ("dismissible-panel", "panel.luau")]
-assert manifest["panel"][0]["dismiss_on_outside_click"] is False
-assert manifest["panel"][1]["dismiss_on_outside_click"] is True
+panels = {
+    entry["id"]: (entry["entry"], entry["width"], entry["height"], entry["dismiss_on_outside_click"])
+    for entry in manifest["panel"]
+}
+assert panels == {
+    "panel": ("panel.luau", 480, 600, False),
+    "dismissible-panel": ("panel.luau", 480, 600, True),
+    "compact-panel": ("panel.luau", 420, 420, False),
+    "compact-dismissible-panel": ("panel.luau", 420, 420, True),
+}
 
 settings = {setting["key"]: setting for setting in manifest["setting"]}
 assert set(settings) == {
     "auth_mode", "base_url", "remember_password", "cli_token_path",
-    "refresh_seconds", "show_model_label", "busy_hold_seconds", "close_on_outside_click",
+    "refresh_seconds", "show_model_label", "busy_hold_seconds", "close_on_outside_click", "popup_size",
 }
 
 auth_mode = settings["auth_mode"]
@@ -87,6 +93,11 @@ show_model = settings["show_model_label"]
 assert show_model["type"] == "bool"
 assert show_model["default"] is True
 
+popup_size = settings["popup_size"]
+assert popup_size["type"] == "select"
+assert popup_size["default"] == "roomy"
+assert [option["value"] for option in popup_size["options"]] == ["roomy", "compact"]
+
 assert settings["close_on_outside_click"]["type"] == "bool"
 assert settings["close_on_outside_click"]["default"] is False
 
@@ -106,8 +117,8 @@ assert "password" not in settings
 for setting in settings.values():
     assert isinstance(translations.get(setting["label_key"]), str), setting["label_key"]
     assert isinstance(translations.get(setting["description_key"]), str), setting["description_key"]
-for option in auth_mode["options"]:
-    assert isinstance(translations.get(option["label_key"]), str), option["label_key"]
+    for option in setting.get("options", []):
+        assert isinstance(translations.get(option["label_key"]), str), option["label_key"]
 
 required_translation_keys = (
     "panel.title",
