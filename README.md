@@ -1,47 +1,100 @@
-# Noctalia plugins
+# Noctalia Plugins
 
-Community plugins for [Noctalia](https://github.com/noctalia-dev/noctalia), laid out like [noctalia-dev/community-plugins](https://github.com/noctalia-dev/community-plugins). These plugins are not produced, maintained, or endorsed by Noctalia.
+A collection of community-maintained plugins for
+[Noctalia](https://github.com/noctalia-dev/noctalia), maintained by
+[ianmustafa](https://github.com/ianmustafa). The repository follows the layout
+of [noctalia-dev/community-plugins](https://github.com/noctalia-dev/community-plugins),
+with one self-contained plugin per top-level directory.
+
+These plugins are not produced, maintained, or endorsed by Noctalia.
 
 ## Plugins
 
-| Plugin | Id | Description |
+| Plugin | ID | Description |
 | --- | --- | --- |
-| [Griphub Status](griphub-status/README.md) | `ianmustafa/griphub-status` | Griphub credits status for the Noctalia bar. |
-| [9Router Observer](9router-observer/README.md) | `ianmustafa/9router-observer` | Live 9Router activity, last model, usage and quotas with fresh authentication. |
+| **Griphub Status** · [documentation](griphub-status/README.md) | `ianmustafa/griphub-status` | Griphub credits status for the Noctalia bar. |
+| **9Router Observer** · [documentation](9router-observer/README.md) | `ianmustafa/9router-observer` | Live 9Router activity, last model, usage, and quotas with fresh authentication. |
+
+Each plugin README documents its setup, settings, compatibility, privacy
+behavior, and tests.
+
+## Requirements
+
+- Noctalia with at least the `plugin_api` level required by the plugin's
+  `plugin.toml`. See each plugin README for its supported baseline.
+- [Griphub Status](griphub-status/README.md) uses `xdg-open` to open the
+  Griphub portal.
+- [9Router Observer](9router-observer/README.md) assumes Linux and uses `curl`,
+  `gdbus`, and `xdg-open`; `secret-tool` is optional at runtime. All external
+  commands are declared in `plugin.toml`.
+
+## Installation
+
+Add this repository as a Git plugin source, then enable the plugins you want
+to use:
+
+```sh
+noctalia msg plugins source add ianmustafa-plugins git https://github.com/ianmustafa/noctalia-plugins
+noctalia msg plugins enable ianmustafa/griphub-status
+noctalia msg plugins enable ianmustafa/9router-observer
+```
+
+`ianmustafa-plugins` is a local source label and can be renamed. To fetch
+later repository updates:
+
+```sh
+noctalia msg plugins update ianmustafa-plugins
+```
+
+### Local development
+
+To work from a checkout instead, add it as a `path` source:
+
+```sh
+noctalia msg plugins source add ianmustafa-plugins-dev path /path/to/noctalia-plugins
+noctalia msg plugins enable ianmustafa/griphub-status
+noctalia msg plugins enable ianmustafa/9router-observer
+```
+
+`.luau` edits hot-reload; manifest changes are picked up on the next config
+reload.
 
 ## Layout
 
-Each plugin is one top-level directory named after the part of its id that follows the `/`.
+Each plugin is a top-level directory named after the part of its ID that
+follows the `/`:
 
-```
+```text
+9router-observer/
 griphub-status/
-  plugin.toml             # manifest: id, metadata, entries, settings
-  widget.luau             # entry script
-  widget_controller.luau  # widget logic
-  README.md               # plugin page
-  thumbnail.webp          # plugin card image
-  translations/en.json    # strings referenced by the manifest
-  tests/                  # offline tests
-catalog.toml              # index of the plugins in this repo
-docs/                     # agent and research notes
 ```
 
-`catalog.toml` is maintained by hand here. `community-plugins` generates its own copy in CI, so leave it out of submission PRs.
+Inside each plugin directory:
 
-## Use locally
-
-Add this checkout as a `path` source, then enable the plugin:
-
-```sh
-noctalia msg plugins source add dev path /media/Vault/Projects/Ian/Noctalia/noctalia-plugins
-noctalia msg plugins enable ianmustafa/griphub-status
+```text
+<plugin>/
+  plugin.toml            # manifest: id, metadata, entries, settings
+  *.luau                 # entry scripts and plugin logic
+  README.md              # plugin page
+  thumbnail.webp         # plugin card image
+  translations/en.json   # strings referenced by the manifest
+  tests/                 # offline tests
 ```
 
-`.luau` edits hot-reload; manifest changes are picked up on the next config reload.
+At the repository root:
+
+```text
+catalog.toml             # hand-maintained index of the plugins in this repository
+docs/                    # agent guides and research notes
+```
+
+`catalog.toml` is maintained by hand here. `community-plugins` generates its
+own copy in CI, so leave it out of submission PRs.
 
 ## Tests
 
-Run from a plugin directory. All suites are offline and need no credentials.
+Run each plugin's suites from its directory. All suites are offline and need
+no credentials.
 
 ```sh
 cd griphub-status
@@ -69,4 +122,7 @@ python3 tests/plugin_metadata_test.py
 
 ## Contributing
 
-Follow the [community-plugins guidelines](https://github.com/noctalia-dev/community-plugins#readme): one plugin per directory, `version` bumped on every change, `plugin_api` set to the oldest API level required, and every external command listed in `dependencies`.
+Follow the [community-plugins guidelines](https://github.com/noctalia-dev/community-plugins#readme):
+one plugin per directory, `version` bumped on every change, `plugin_api` set to
+the oldest API level required, and every external command listed in
+`dependencies`.
