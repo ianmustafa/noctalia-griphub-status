@@ -253,14 +253,19 @@ metadata-confirmation failure marks the old entry outcome unknown so a later
 403 cannot restore saved state without confirmed presence, and retains durable
 guards across reload and restart. Secret-queue completion persists its result,
 callback, and accounting/callback phase before detaching the active item, keeps
-the queue registered and active through its callback, settles accounting and
-release idempotently on later ticks, and only drains the next item after
-release, so an interrupted asynchronous completion resumes without
-re-dispatching the physical operation, reentrant operations queue safely, and
-queue removal only matches the registered queue identity. Draining keeps the
-item registered/reachable until active dispatch ownership is recorded, and an
-interrupted pre-dispatch drain can be pumped again from recovery without losing
-the item. Timeout processing scans expired
+the queue registered and active through its callback, and updates pending-erase
+accounting together with its phase flag in one call-free block so a loop call
+checkpoint cannot double-decrement on retry; accounting, callback, and release
+settle idempotently on later ticks and only drain the next item after release,
+so an interrupted asynchronous completion resumes without re-dispatching the
+physical operation, reentrant operations queue safely, and queue removal only
+matches the registered queue identity. A successful fallback-erase completion
+persists its pending replacement-login handoff before invoking the callback;
+cleanup and login dispatch are replayed from ticks/retries with watchdog
+support, and the handoff retires without duplicate dispatch when login is
+already active. Draining keeps the item registered/reachable until active
+dispatch ownership is recorded, and an interrupted pre-dispatch drain can be
+pumped again from recovery without losing the item. Timeout processing scans expired
 operations, arms its paced retry before finishing auth operations, and records
 timed-out queued cancellations durably until their cancellations demonstrably
 settle across ticks; cancellation completion is resumable and publication

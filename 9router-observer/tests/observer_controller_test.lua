@@ -38,6 +38,16 @@ local function replacementMarkerCount(files)
   return count
 end
 
+local function findUpvalue(fn, target)
+  local index = 1
+  while true do
+    local name, value = debug.getupvalue(fn, index)
+    if name == nil then return nil end
+    if name == target then return value end
+    index = index + 1
+  end
+end
+
 package.path = "./?.lua;./?.luau;" .. package.path
 package.preload["./sha256.luau"] = function() return dofile("sha256.luau") end
 package.preload["./auth_client.luau"] = function() return dofile("auth_client.luau") end
@@ -2578,9 +2588,9 @@ do
     "login call commit emits")
 end
 
--- 20af. An async erase completion interrupted after detaching its callback and
--- before accounting/release persists its result and resumes on a later tick
--- without re-dispatching the erase.
+-- 20af. An async erase completion interrupted at the completion call checkpoint
+-- persists its result and resumes on a later tick without re-dispatching the
+-- erase or repeating the callback.
 do
   local A = "http://a.example:20128"
   local files = {}
@@ -2611,30 +2621,31 @@ do
   local sourceHandle = assert(io.open("observer_controller.luau", "r"))
   local source = sourceHandle:read("*a")
   sourceHandle:close()
-  local drainStart, decLine = nil, nil
+  local resumeCompletionLine = nil
   local lineNumber = 0
   for line in (source .. "\n"):gmatch("(.-)\n") do
     lineNumber = lineNumber + 1
-    if line:find("local function drainSecretQueue(", 1, true) then
-      drainStart = lineNumber
-    elseif drainStart ~= nil and line:find("local function clearUnqueuedFallbackErase(", 1, true) then
+    if line:find("resumeQueueCompletion = function(scope, queue)", 1, true) then
+      resumeCompletionLine = lineNumber
       break
-    elseif drainStart ~= nil and decLine == nil and line:find("decPendingErase(scope)", 1, true) then
-      decLine = lineNumber
     end
   end
-  assertTrue(decLine ~= nil, "erase completion accounting line located")
+  assertTrue(resumeCompletionLine ~= nil, "resumeQueueCompletion function line located")
   local injected = false
-  debug.sethook(function(_, line)
-    if not injected and line == decLine then
-      injected = true
-      error("injected abort before erase completion accounting")
+  debug.sethook(function(event)
+    if not injected and event == "call" then
+      local info = debug.getinfo(2, "Sl")
+      if info ~= nil and info.linedefined == resumeCompletionLine
+        and tostring(info.source or ""):find("observer_controller.luau", 1, true) then
+        injected = true
+        error("injected budget interrupt at erase completion resume call")
+      end
     end
-  end, "l")
+  end, "c")
   local ok = pcall(function() eraseCallbacks[1].callback({ ok = true }) end)
   debug.sethook()
   assertEqual(ok, false, "erase completion interrupt propagates")
-  assertTrue(injected, "erase completion accounting fault injected")
+  assertTrue(injected, "erase completion resume fault injected")
   assertEqual(#h.loginCalls, 1, "interrupted erase completion waits for recovery")
   h.controller:update()
   assertEqual(#eraseCallbacks, 1, "recovery does not re-dispatch erase")
@@ -2717,6 +2728,289 @@ do
     "erase-release-old-secret", "erase-release-new-secret",
     "auth_token=erase-release-old-cookie",
   }, "erase release recovery emits")
+end
+
+-- 20ah. A budget interrupt at the CALL checkpoint into resumePendingReplacement
+-- during fallback erase completion is caught by the completion pcall; the
+-- persisted login handoff must still dispatch the replacement once on retry.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-handoff-call-resume-test",
+    writeFile = function() return false end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "handoff-call-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=handoff-call-old-cookie" })
+  assertTrue(h.controller:login("handoff-call-new-secret"), "handoff call replacement starts")
+  assertEqual(#eraseCallbacks, 1, "handoff call fallback erase dispatched")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local resumeLine = nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("function self:resumePendingReplacement(", 1, true) then
+      resumeLine = lineNumber
+      break
+    end
+  end
+  assertTrue(resumeLine ~= nil, "handoff call resume function line located")
+  local injected = false
+  debug.sethook(function(event)
+    if not injected and event == "call" then
+      local info = debug.getinfo(2, "Sl")
+      if info ~= nil and info.linedefined == resumeLine
+        and tostring(info.source or ""):find("observer_controller.luau", 1, true) then
+        injected = true
+        error("injected budget interrupt at resumePendingReplacement call")
+      end
+    end
+  end, "c")
+  local ok = pcall(function() eraseCallbacks[1].callback({ ok = true }) end)
+  debug.sethook()
+  assertEqual(ok, false, "handoff call interrupt propagates")
+  assertTrue(injected, "handoff call checkpoint injected")
+  assertEqual(#h.loginCalls, 1, "interrupted handoff waits for recovery")
+  h.controller:update()
+  assertEqual(#eraseCallbacks, 1, "handoff recovery does not repeat erase")
+  assertEqual(#h.loginCalls, 2, "persisted handoff dispatches replacement on retry")
+  assertEqual(h.loginCalls[2].password, "handoff-call-new-secret",
+    "handoff retry keeps replacement password")
+  h.controller:update()
+  assertEqual(#h.loginCalls, 2, "handoff retry does not duplicate login dispatch")
+  assertSecretsAbsent(h.emits, {
+    "handoff-call-old-secret", "handoff-call-new-secret",
+    "auth_token=handoff-call-old-cookie",
+  }, "handoff call emits")
+end
+
+-- 20ai. A budget interrupt at the RETURN checkpoint from clearFailedErase
+-- inside the fallback erase completion callback must leave the login handoff
+-- recoverable rather than permanently waiting.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-handoff-return-cleanup-test",
+    writeFile = function() return false end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "handoff-return-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=handoff-return-old-cookie" })
+  assertTrue(h.controller:login("handoff-return-new-secret"), "handoff return replacement starts")
+  assertEqual(#eraseCallbacks, 1, "handoff return fallback erase dispatched")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local clearLine = nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("function self:clearFailedErase(", 1, true) then
+      clearLine = lineNumber
+      break
+    end
+  end
+  assertTrue(clearLine ~= nil, "handoff return clearFailedErase function line located")
+  local injected = false
+  debug.sethook(function(event)
+    if not injected and event == "return" then
+      local info = debug.getinfo(2, "Sl")
+      if info ~= nil and info.linedefined == clearLine
+        and tostring(info.source or ""):find("observer_controller.luau", 1, true) then
+        injected = true
+        error("injected budget interrupt at clearFailedErase return")
+      end
+    end
+  end, "r")
+  local ok = pcall(function() eraseCallbacks[1].callback({ ok = true }) end)
+  debug.sethook()
+  assertEqual(ok, false, "handoff return interrupt propagates")
+  assertTrue(injected, "handoff return checkpoint injected")
+  assertEqual(#h.loginCalls, 1, "handoff return leaves replacement waiting")
+  h.controller:update()
+  assertEqual(#eraseCallbacks, 1, "handoff return recovery does not repeat erase")
+  assertEqual(#h.loginCalls, 2, "persisted handoff recovers after cleanup return interrupt")
+  assertEqual(h.loginCalls[2].password, "handoff-return-new-secret",
+    "handoff return recovery keeps replacement password")
+  h.controller:update()
+  assertEqual(#h.loginCalls, 2, "handoff return recovery dispatches once")
+  assertSecretsAbsent(h.emits, {
+    "handoff-return-old-secret", "handoff-return-new-secret",
+    "auth_token=handoff-return-old-cookie",
+  }, "handoff return emits")
+end
+
+-- 20aj. A budget interrupt at the RETURN checkpoint from decPendingErase on
+-- erase completion accounting must not double-decrement the pending erase
+-- count on retry; accounting and its phase flag settle in one no-call block.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-erase-accounting-return-test",
+    writeFile = function() return false end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "erase-accounting-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=erase-accounting-old-cookie" })
+  assertTrue(h.controller:login("erase-accounting-new-secret"), "erase accounting replacement starts")
+  assertEqual(#eraseCallbacks, 1, "erase accounting fallback erase dispatched")
+  assertTrue(h.controller:logout(), "erase accounting queues second erase")
+  assertEqual(#eraseCallbacks, 1, "second erase queues behind active erase")
+  local pendingEraseCounts = findUpvalue(h.controller.initialize, "pendingEraseCounts")
+  assertTrue(type(pendingEraseCounts) == "table", "pending erase count upvalue located")
+  assertEqual(pendingEraseCounts[A], 2, "two pending erases counted")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local decLine = nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("local function decPendingErase(", 1, true) then
+      decLine = lineNumber
+      break
+    end
+  end
+  assertTrue(decLine ~= nil, "decPendingErase function line located")
+  local injected = false
+  debug.sethook(function(event)
+    if not injected and event == "return" then
+      local info = debug.getinfo(2, "Sl")
+      if info ~= nil and info.linedefined == decLine
+        and tostring(info.source or ""):find("observer_controller.luau", 1, true) then
+        injected = true
+        error("injected budget interrupt at decPendingErase return")
+      end
+    end
+  end, "r")
+  local ok = pcall(function() eraseCallbacks[1].callback({ ok = true }) end)
+  debug.sethook()
+  if not ok then h.controller:update() end
+  h.controller:update()
+  assertEqual(pendingEraseCounts[A], 1,
+    "pending erase accounting decrements exactly once across retry")
+  assertEqual(#eraseCallbacks, 2, "queued erase dispatches after accounted completion")
+  assertSecretsAbsent(h.emits, {
+    "erase-accounting-old-secret", "erase-accounting-new-secret",
+    "auth_token=erase-accounting-old-cookie",
+  }, "erase accounting emits")
+end
+
+-- 20ak. A budget interrupt at the RETURN checkpoint from startLogin after the
+-- handoff dispatched login must retire the persisted handoff on retry without
+-- dispatching a duplicate login request.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-handoff-dispatch-once-test",
+    writeFile = function() return false end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "handoff-once-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=handoff-once-old-cookie" })
+  assertTrue(h.controller:login("handoff-once-new-secret"), "handoff once replacement starts")
+  assertEqual(#eraseCallbacks, 1, "handoff once fallback erase dispatched")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local startLoginLine = nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("function self:startLogin(", 1, true) then
+      startLoginLine = lineNumber
+      break
+    end
+  end
+  assertTrue(startLoginLine ~= nil, "handoff once startLogin function line located")
+  local injected = false
+  debug.sethook(function(event)
+    if not injected and event == "return" then
+      local info = debug.getinfo(2, "Sl")
+      if info ~= nil and info.linedefined == startLoginLine
+        and tostring(info.source or ""):find("observer_controller.luau", 1, true) then
+        injected = true
+        error("injected budget interrupt at startLogin return")
+      end
+    end
+  end, "r")
+  local ok = pcall(function() eraseCallbacks[1].callback({ ok = true }) end)
+  debug.sethook()
+  assertEqual(ok, false, "handoff startLogin return interrupt propagates")
+  assertTrue(injected, "handoff startLogin return checkpoint injected")
+  assertEqual(#h.loginCalls, 2, "handoff dispatches login before return interrupt")
+  assertEqual(h.loginCalls[2].password, "handoff-once-new-secret",
+    "handoff dispatch keeps replacement password")
+  h.controller:update()
+  h.controller:update()
+  assertEqual(#eraseCallbacks, 1, "handoff dispatch recovery does not repeat erase")
+  assertEqual(#h.loginCalls, 2, "handoff dispatch recovery does not duplicate login")
+  assertSecretsAbsent(h.emits, {
+    "handoff-once-old-secret", "handoff-once-new-secret",
+    "auth_token=handoff-once-old-cookie",
+  }, "handoff dispatch once emits")
 end
 
 -- 21. Rotation with failed or pending storage keeps the session usable and the warning accurate.

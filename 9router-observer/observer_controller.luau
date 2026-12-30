@@ -310,6 +310,7 @@ function M.new(adapters)
     if scope ~= nil then saveAttemptTokens[scope] = nil end
   end
   local pendingReplacementLogins = {}
+  local pendingReplacementHandoffs = {}
   local guardFallbackEraseTokens = {}
   local guardFallbackEraseQueued = {}
   local pendingTimeoutCancels = {}
@@ -452,6 +453,7 @@ function M.new(adapters)
         callback = item.onComplete,
         cancel = cancel,
         accounted = false,
+        handoffPersisted = false,
         callbackDone = false,
         callbackOk = true,
         callbackErr = nil,
@@ -532,7 +534,38 @@ function M.new(adapters)
       item.op.cancelQueue = nil
     end
     if not completion.accounted then
-      if item.kind == "erase" then decPendingErase(scope) end; completion.accounted = true
+      if item.kind == "erase" then
+        local count = (pendingEraseCounts[scope] or 0) - 1
+        if count <= 0 then
+          pendingEraseCounts[scope] = nil
+        else
+          pendingEraseCounts[scope] = count
+        end
+      end
+      completion.accounted = true
+    end
+    if not completion.handoffPersisted then
+      local handoffToken = item.handoffToken
+      if handoffToken ~= nil and completion.skipped ~= true
+        and completion.accepted ~= false
+        and type(completion.result) == "table" and completion.result.ok == true
+        and scopeReplacementToken[scope] == handoffToken then
+        local pending = pendingReplacementLogins[scope]
+        if pending ~= nil and pending.token == handoffToken then
+          if guardFallbackEraseTokens[scope] == handoffToken then
+            guardFallbackEraseTokens[scope] = nil
+            guardFallbackEraseQueued[scope] = nil
+          end
+          pendingReplacementHandoffs[scope] = {
+            token = handoffToken,
+            password = pending.password,
+            manual = pending.manual == true,
+            explicit = pending.explicit == true,
+            cleanupDone = false,
+          }
+        end
+      end
+      completion.handoffPersisted = true
     end
     if not completion.callbackDone then
       local callback = completion.callback
@@ -633,6 +666,7 @@ function M.new(adapters)
       onSettle = options and options.onSettle,
       op = options and options.op,
       token = options and options.token,
+      handoffToken = options and options.handoffToken,
       keepStoreAfter = options and options.keepStoreAfter,
       dispatched = false,
     }
@@ -914,6 +948,10 @@ function M.new(adapters)
               self.preLoginCredential.oldEntryState = "erased"
             end
             self:clearFailedErase(scope, true, true)
+            local handoff = pendingReplacementHandoffs[scope]
+            if handoff ~= nil and handoff.token == eraseToken then
+              handoff.cleanupDone = true
+            end
             self:resumePendingReplacement(scope, eraseToken)
           else
             if type(self.preLoginCredential) == "table"
@@ -936,6 +974,7 @@ function M.new(adapters)
           end
         end, {
           token = eraseToken,
+          handoffToken = eraseToken,
           keepStoreAfter = true,
           onQueued = function()
             if guardFallbackEraseTokens[scope] == eraseToken then
@@ -1047,7 +1086,93 @@ function M.new(adapters)
     return true
   end
 
+  function self:completeReplacementHandoff(scope, handoff)
+    if handoff == nil then return false end
+    local pending = pendingReplacementLogins[scope]
+    if scopeReplacementToken[scope] ~= handoff.token
+      or (self.replacementAttemptToken ~= nil and self.replacementAttemptToken ~= handoff.token) then
+      pendingReplacementHandoffs[scope] = nil
+      return false
+    end
+    if pending ~= nil and pending.token ~= handoff.token then
+      pendingReplacementHandoffs[scope] = nil
+      return false
+    end
+    if scope ~= self.base_url or self.currentPassword ~= handoff.password then
+      pendingReplacementHandoffs[scope] = nil
+      if pending ~= nil and pending.token == handoff.token then
+        pendingReplacementLogins[scope] = nil
+      end
+      return false
+    end
+    if self.loginInFlight then
+      local op = self.pendingAuthOp
+      if op ~= nil and op.inFlight == true then
+        pendingReplacementHandoffs[scope] = nil
+        if pending ~= nil and pending.token == handoff.token then
+          pendingReplacementLogins[scope] = nil
+        end
+        return true
+      end
+      if op ~= nil then
+        self:finishAuthOp(op)
+        self:settleAuthOpPhysical(op)
+        self.pendingAuthOp = nil
+      end
+      self.pendingAuthAt = nil
+      self.loginInFlight = false
+      self.loginInFlightManual = false
+    elseif self.pendingAuthOp ~= nil or self.pendingAuthAt ~= nil then
+      pendingReplacementHandoffs[scope] = nil
+      if pending ~= nil and pending.token == handoff.token then
+        pendingReplacementLogins[scope] = nil
+      end
+      return true
+    end
+    if type(self.preLoginCredential) == "table" and self.preLoginCredential.scope == scope then
+      self.preLoginCredential.oldEntryState = "erased"
+    end
+    if guardFallbackEraseTokens[scope] == handoff.token then
+      guardFallbackEraseTokens[scope] = nil
+      guardFallbackEraseQueued[scope] = nil
+    end
+    if handoff.cleanupDone ~= true then
+      self:clearFailedErase(scope, true, true)
+      handoff.cleanupDone = true
+    end
+    if pending ~= nil and pending.token == handoff.token then
+      pendingReplacementLogins[scope] = nil
+    end
+    self.loginInFlight = false
+    self.loginInFlightManual = false
+    self.loginContinuationSeq = self.loginContinuationSeq + 1
+    self:startLogin(handoff.password, self.generation, handoff.manual == true,
+      handoff.explicit == true)
+    if pendingReplacementHandoffs[scope] == handoff then
+      pendingReplacementHandoffs[scope] = nil
+    end
+    return true
+  end
+
+  function self:processPendingReplacementHandoffs()
+    local scopes = {}
+    for scope in pairs(pendingReplacementHandoffs) do
+      scopes[#scopes + 1] = scope
+    end
+    for _, scope in ipairs(scopes) do
+      local handoff = pendingReplacementHandoffs[scope]
+      if handoff ~= nil then
+        self:completeReplacementHandoff(scope, handoff)
+      end
+    end
+    return #scopes > 0
+  end
+
   function self:resumePendingReplacement(scope, token)
+    local handoff = pendingReplacementHandoffs[scope]
+    if handoff ~= nil and handoff.token == token then
+      return self:completeReplacementHandoff(scope, handoff)
+    end
     local pending = pendingReplacementLogins[scope]
     if pending == nil or pending.token ~= token then return end
     if scopeReplacementToken[scope] ~= token
@@ -2476,6 +2601,7 @@ function M.new(adapters)
     scopeActiveToken[scope] = attemptToken
     self.replacementAttemptToken = attemptToken
     pendingReplacementLogins[scope] = nil
+    pendingReplacementHandoffs[scope] = nil
     if previousCredential ~= nil then
       previousCredential.token = attemptToken
     end
@@ -2695,6 +2821,7 @@ function M.new(adapters)
   function self:tick()
     self:expireStaleAuthOps()
     pumpSecretQueue(self.base_url)
+    self:processPendingReplacementHandoffs()
     if self:maybeRunPendingAuthOp() then return true end
     if self:expireStalledAuth() then return false end
     if self.loginInFlight then return false end
@@ -2847,6 +2974,7 @@ function M.new(adapters)
     self.credential_epoch = self.credential_epoch + 1
     bumpReplacementToken(self.base_url)
     pendingReplacementLogins[self.base_url] = nil
+    pendingReplacementHandoffs[self.base_url] = nil
     self:clearRetry()
     self.cliToken = nil
     self.remembered = false
@@ -2946,6 +3074,7 @@ function M.new(adapters)
   function self:stop()
     self.generation = self.generation + 1
     pendingReplacementLogins[self.base_url] = nil
+    pendingReplacementHandoffs[self.base_url] = nil
     self:dropQueuedSecretLoads()
     self.credential_epoch = self.credential_epoch + 1
     self.loginInFlight = false
