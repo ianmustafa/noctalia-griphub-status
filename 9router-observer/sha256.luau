@@ -1,5 +1,6 @@
--- Pure Luau/Lua SHA-256 (hex). Uses bit32 when the runtime provides it
--- (Luau/Noctalia) and falls back to arithmetic bit operations for plain Lua tests.
+-- Pure Luau/Lua SHA-256 (hex). Uses bit32 directly on the hot path when the
+-- runtime provides it (Luau/Noctalia), and falls back to arithmetic bit
+-- operations for plain Lua tests.
 
 local MASK = 4294967296
 local bitlib = type(bit32) == "table" and bit32 or nil
@@ -94,7 +95,7 @@ local K = {
   0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 }
 
-local function sha256_hex(message)
+local function sha256_hex_fallback(message)
   local length = #message
   local bitLength = length * 8
   local padLength = (56 - (length + 1) % 64) % 64
@@ -159,4 +160,84 @@ local function sha256_hex(message)
   )
 end
 
+local fakeBand, fakeBxor, fakeBnot, fakeRrotate, fakeRshift, fakeLshift
+if bitlib then
+  fakeBand = bitlib.band
+  fakeBxor = bitlib.bxor
+  fakeBnot = bitlib.bnot
+  fakeRrotate = bitlib.rrotate
+  fakeRshift = bitlib.rshift
+  fakeLshift = bitlib.lshift
+end
+
+local function sha256_hex_fast(message)
+  local fastBand, fastBxor, fastBnot = fakeBand, fakeBxor, fakeBnot
+  local fastRrotate, fastRshift, fastLshift = fakeRrotate, fakeRshift, fakeLshift
+  local length = #message
+  local bitLength = length * 8
+  local padLength = (56 - (length + 1) % 64) % 64
+  local high = math.floor(bitLength / MASK)
+  local low = bitLength % MASK
+  local lengthBytes = string.char(
+    fastRshift(high, 24), fastBand(fastRshift(high, 16), 0xff),
+    fastBand(fastRshift(high, 8), 0xff), fastBand(high, 0xff),
+    fastRshift(low, 24), fastBand(fastRshift(low, 16), 0xff),
+    fastBand(fastRshift(low, 8), 0xff), fastBand(low, 0xff)
+  )
+  local full = message .. "\128" .. string.rep("\0", padLength) .. lengthBytes
+
+  local h0, h1, h2, h3 = 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
+  local h4, h5, h6, h7 = 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+  local w = {}
+
+  for chunk = 1, #full, 64 do
+    for i = 0, 15 do
+      local p = chunk + i * 4
+      local b1, b2, b3, b4 = string.byte(full, p, p + 3)
+      w[i + 1] = (fastLshift(b1, 24) + fastLshift(b2, 16) + fastLshift(b3, 8) + b4) % MASK
+    end
+    for i = 16, 63 do
+      local w15 = w[i - 14]
+      local s0 = fastBxor(fastRrotate(w15, 7), fastRrotate(w15, 18), fastRshift(w15, 3))
+      local w2 = w[i - 1]
+      local s1 = fastBxor(fastRrotate(w2, 17), fastRrotate(w2, 19), fastRshift(w2, 10))
+      w[i + 1] = (w[i - 15] + s0 + w[i - 6] + s1) % MASK
+    end
+
+    local a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+    for i = 0, 63 do
+      local s1 = fastBxor(fastRrotate(e, 6), fastRrotate(e, 11), fastRrotate(e, 25))
+      local ch = fastBxor(fastBand(e, f), fastBand(fastBnot(e), g))
+      local temp1 = (h + s1 + ch + K[i + 1] + w[i + 1]) % MASK
+      local s0 = fastBxor(fastRrotate(a, 2), fastRrotate(a, 13), fastRrotate(a, 22))
+      local maj = fastBxor(fastBand(a, b), fastBand(a, c), fastBand(b, c))
+      local temp2 = (s0 + maj) % MASK
+
+      h = g
+      g = f
+      f = e
+      e = (d + temp1) % MASK
+      d = c
+      c = b
+      b = a
+      a = (temp1 + temp2) % MASK
+    end
+
+    h0 = (h0 + a) % MASK
+    h1 = (h1 + b) % MASK
+    h2 = (h2 + c) % MASK
+    h3 = (h3 + d) % MASK
+    h4 = (h4 + e) % MASK
+    h5 = (h5 + f) % MASK
+    h6 = (h6 + g) % MASK
+    h7 = (h7 + h) % MASK
+  end
+
+  return string.format(
+    "%08x%08x%08x%08x%08x%08x%08x%08x",
+    h0, h1, h2, h3, h4, h5, h6, h7
+  )
+end
+
+local sha256_hex = bitlib and sha256_hex_fast or sha256_hex_fallback
 return { hex = sha256_hex }

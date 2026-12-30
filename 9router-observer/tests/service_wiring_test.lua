@@ -11,11 +11,20 @@ end
 -- Load the real service entry against an injected Noctalia host. This checks the
 -- entry wiring (settings, command channel, state publication and subprocess
 -- adapter) without touching a real keyring, HTTP server or 9Router instance.
+local realSha256 = dofile("sha256.luau")
+local shaCalls = 0
 package.preload["./observer_controller.luau"] = function() return dofile("observer_controller.luau") end
 package.preload["./observer_data.luau"] = function() return dofile("observer_data.luau") end
 package.preload["./auth_client.luau"] = function() return dofile("auth_client.luau") end
 package.preload["./secret_store.luau"] = function() return dofile("secret_store.luau") end
-package.preload["./sha256.luau"] = function() return dofile("sha256.luau") end
+package.preload["./sha256.luau"] = function()
+  return {
+    hex = function(message)
+      shaCalls = shaCalls + 1
+      return realSha256.hex(message)
+    end,
+  }
+end
 package.preload["./login_handoff.luau"] = function() return dofile("login_handoff.luau") end
 
 local settings = {
@@ -99,6 +108,7 @@ assertTrue(type(initial) == "table", "service publishes initial status")
 assertEqual(initial.status, "unconfigured", "service starts unconfigured")
 assertEqual(initial.reason, "Enter a password to connect", "initial reason")
 assertEqual(initial.base_url, "http://localhost:20128", "initial status publishes configured server URL")
+assertEqual(shaCalls, 1, "startup computes one marker digest per server scope")
 
 -- Legacy shared-state plaintext password commands are ignored.
 noctalia.state.set("9router-observer.command", { action = "login", password = "wiring-secret-password" })
@@ -134,6 +144,7 @@ noctalia.state.set("9router-observer.command", {
 })
 local final = state["9router-observer.status"]
 assertEqual(final.status, "connected", "service handles panel login command")
+assertEqual(shaCalls, 1, "connected password replacement reuses cached marker digest")
 assertEqual(#runCalls, 2, "service runs exclusive allocation then one login process")
 assertEqual(runCalls[1].argv[1], "/bin/sh", "service allocates temp file with shell noclobber")
 assertTrue(contains(runCalls[1].argv[3] or "", "set -C"), "allocation uses no-clobber exclusive create")

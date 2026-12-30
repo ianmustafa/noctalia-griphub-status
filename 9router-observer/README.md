@@ -218,7 +218,12 @@ fresh-login path without logging out first, replaces the in-memory session
 cookie and (when remembering is enabled) saves the replacement under the same
 server scope, and leaves Monitor-derived settings untouched. A rejected update
 clears the stale stored credential and asks for correction instead of falling
-back to the old cookie or password.
+back to the old cookie or password. Server-scope marker digests are cached per
+runtime and stopping the old data session does not publish an intermediate
+data-only snapshot, so a connected password replacement publishes its
+`connecting` transition once and stays within the host's callback CPU budget;
+the initial digest and CLI-token hashing use the inlined `bit32` SHA-256 path
+where available.
 An HTTP 403 login response is classified separately as a 9Router tunnel/SSO or
 password-policy denial rather than a wrong-password rejection; it preserves
 the stored/remembered credential without erasing it while showing the policy
@@ -917,6 +922,7 @@ Run the offline checks from the `9router-observer/` directory (no network or
 credentials required):
 
 ```sh
+lua tests/sha256_test.lua
 lua tests/observer_controller_test.lua
 lua tests/observer_controller_data_test.lua
 lua tests/observer_data_test.lua
@@ -935,7 +941,8 @@ python3 tests/plugin_metadata_test.py
 ```
 
 Tests use injected HTTP, subprocess, stream, clock and secret-store adapters
-and checked-in fixtures. Recovery and lifecycle tests cover idle heartbeats,
+and checked-in fixtures. SHA-256 known vectors cover both the arithmetic fallback
+and bit32 hot path. Recovery and lifecycle tests cover idle heartbeats,
 silent stream stalls, request watchdogs, late/superseded responses, partial
 usage and quota failures (including watchdog-finalized quota partials, FIFO
 queued work, transport abort of queued quota requests, fresh-dispatch usage

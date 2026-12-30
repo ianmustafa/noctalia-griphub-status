@@ -309,6 +309,32 @@ do
   assertSecretsAbsent(h.emits, { "initial-data-password", "rotated-data-password", "initial-data-cookie", "rotated-data-cookie" }, "connected data update emits")
 end
 
+-- 3c. A connected password replacement does not publish an intermediate
+-- connected/stale snapshot before reporting the replacement sign-in state.
+do
+  local h = newHarness({ config = { remember_password = true } })
+  h.controller:start()
+  h.controller:login("initial-replacement-password")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=initial-replacement-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "initial session connected")
+
+  local emittedBefore = #h.emits
+  local snapshots = 0
+  local original = h.data.snapshot
+  h.data.snapshot = function(self)
+    snapshots = snapshots + 1
+    return original(self)
+  end
+  assertTrue(h.controller:login("updated-replacement-password"), "connected replacement starts")
+  assertEqual(#h.emits, emittedBefore + 1, "connected replacement publishes one transition state")
+  assertEqual(h.emits[#h.emits].status, "connecting", "connected replacement first publishes connecting")
+  assertEqual(snapshots, 1, "connected replacement snapshots the transition once")
+  assertSecretsAbsent(h.emits, {
+    "initial-replacement-password", "updated-replacement-password",
+    "auth_token=initial-replacement-cookie",
+  }, "connected replacement transition emits")
+end
+
 -- 4. CLI-token mode uses the derived token for data requests and keeps it out of published state.
 do
   local token = "b2239f2cb0eea829"

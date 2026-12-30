@@ -152,11 +152,24 @@ function M.new(adapters)
     return nil
   end
 
+  -- Marker filenames hash the configured server scope. Cache the digest per
+  -- server so repeated guard reads/writes and password replacement callbacks
+  -- do not redo pure-Luau SHA-256 inside a host CPU-budget window.
+  local markerDigests = {}
+  local function markerDigest(scope)
+    local digest = markerDigests[scope]
+    if digest == nil then
+      digest = sha256.hex(scope)
+      markerDigests[scope] = digest
+    end
+    return digest
+  end
+
   local function markerPath(prefix, scope)
     if type(scope) ~= "string" or scope == "" then return nil end
     local dir = resolveDataDir()
     if dir == nil then return nil end
-    return dir .. "/" .. prefix .. sha256.hex(scope)
+    return dir .. "/" .. prefix .. markerDigest(scope)
   end
 
   local function tombstonePath(scope)
@@ -985,7 +998,10 @@ function M.new(adapters)
   end
 
   function self:stopDataSession()
-    if data ~= nil and type(data.stop) == "function" then data:stop() end
+    -- Callers publish the replacement auth state immediately afterward, so
+    -- suppress the intermediate data-only publish/snapshot inside the same
+    -- state-watch callback budget.
+    if data ~= nil and type(data.stop) == "function" then data:stop({ silent = true }) end
   end
 
   function self:resetData()

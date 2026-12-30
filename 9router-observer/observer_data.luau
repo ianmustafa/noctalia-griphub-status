@@ -2166,7 +2166,7 @@ function M.new(adapters)
     changed()
   end
 
-  function self:stop()
+  function self:stop(options)
     generation = generation + 1
     stopStreamHandle()
     invalidateHttpWork()
@@ -2187,7 +2187,9 @@ function M.new(adapters)
     nextUsageAt = nil
     nextQuotaAt = nil
     markActivityStale("Data updates stopped")
-    changed()
+    if not (type(options) == "table" and options.silent == true) then
+      changed()
+    end
   end
 
   function self:reset()
