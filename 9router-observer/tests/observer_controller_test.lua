@@ -1362,6 +1362,255 @@ do
   }, "marker read error emits")
 end
 
+-- 20m. A replacement allocates a unique attempt token before any interruptible
+-- guard work; resuming only reuses that attempt's own token.
+do
+  local seenTokens = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadResult = { ok = true, secret = "token-identity-old-secret" },
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=token-identity-old-cookie" })
+  local originalEnsure = h.controller.ensureSupersededGuard
+  h.controller.ensureSupersededGuard = function(self, scope, token)
+    seenTokens[#seenTokens + 1] = token
+    return originalEnsure(self, scope, token)
+  end
+  assertTrue(h.controller:login("token-identity-first-secret"), "token identity first replacement starts")
+  assertEqual(#h.loginCalls, 2, "token identity first replacement dispatched")
+  assertEqual(#seenTokens, 1, "token identity first replacement allocated token")
+  local firstToken = seenTokens[1]
+  h.loginCalls[2].callback({ outcome = "connection_error", reason = "Unable to reach 9Router" })
+  assertEqual(h.controller:getState().status, "connection_error", "token identity first replacement failed")
+
+  local originalAccept = h.controller.acceptReplacementGuard
+  local interruptBeforeGuard = true
+  h.controller.acceptReplacementGuard = function(self, scope, options)
+    if interruptBeforeGuard then
+      interruptBeforeGuard = false
+      error("injected interrupt before guard token allocation")
+    end
+    return originalAccept(self, scope, options)
+  end
+  local ok = pcall(function() h.controller:login("token-identity-second-secret") end)
+  assertEqual(ok, false, "second replacement interrupted before guard allocation")
+  assertEqual(#h.loginCalls, 2, "interrupted second replacement not dispatched")
+  h.setNow(136)
+  h.controller:update()
+  assertEqual(h.controller:getState().status, "connection_error", "token identity timeout recovered")
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 3, "interrupted second replacement retries after backoff")
+  assertEqual(h.loginCalls[3].password, "token-identity-second-secret", "retry keeps second password")
+  assertEqual(#seenTokens, 2, "retried replacement invokes guard allocation")
+  assertTrue(seenTokens[2] ~= firstToken, "retried replacement uses fresh attempt token")
+  assertSecretsAbsent(h.emits, {
+    "token-identity-old-secret", "token-identity-first-secret", "token-identity-second-secret",
+    "auth_token=token-identity-old-cookie",
+  }, "token identity emits")
+end
+
+-- 20n. Secret queue completion settles active/bookkeeping state before calling
+-- a publishing callback, so an abort cannot wedge queued work.
+do
+  local loadCalls = {}
+  local abortNextPublish = false
+  local h = newHarness({
+    config = config({ remember_password = true, refresh_seconds = 5 }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    onPublish = function()
+      if abortNextPublish then
+        abortNextPublish = false
+        error("injected queue completion publish abort")
+      end
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "queue abort initial lookup active")
+  abortNextPublish = true
+  local ok = pcall(function()
+    loadCalls[1].callback({ ok = true, secret = "queue-completion-secret" })
+  end)
+  assertEqual(ok, false, "queue completion publication abort propagates")
+  h.settings.refresh_seconds = 30
+  h.controller:onConfigChanged()
+  assertEqual(#loadCalls, 2, "queue remains usable after completion callback abort")
+  assertSecretsAbsent(h.emits, { "queue-completion-secret" }, "queue completion abort emits")
+end
+
+-- 20o. Unreadable marker persistence retries automatically with bounded
+-- backoff after filesystem recovery, while erase-in-flight never marker-retries.
+do
+  local A = "http://a.example:20128"
+
+  local files = {}
+  local writeAllowed = false
+  local readError = false
+  local writeAttempts = 0
+  local eraseCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-marker-read-retry-test",
+    writeFile = function(path, content)
+      if path:find(".superseded-", 1, true) then writeAttempts = writeAttempts + 1 end
+      if not writeAllowed then return false end
+      files[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if readError then error("raw-marker-read-error") end
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "marker-retry-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCalls[#eraseCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=marker-retry-old-cookie" })
+  readError = true
+  assertTrue(h.controller:login("marker-retry-new-secret"), "marker retry replacement starts")
+  assertEqual(#eraseCalls, 0, "unreadable marker avoids destructive erase")
+  assertEqual(#h.loginCalls, 1, "unreadable marker gated initially")
+  local initialAttempts = writeAttempts
+  assertTrue(initialAttempts >= 2, "initial marker persistence attempts performed")
+  assertEqual(h.controller:getState().status, "connecting", "unreadable marker waits in connecting state")
+  h.setNow(101)
+  h.controller:update()
+  assertEqual(writeAttempts, initialAttempts, "marker retry waits for initial backoff")
+  h.setNow(102)
+  h.controller:update()
+  assertTrue(writeAttempts > initialAttempts, "marker retry rechecks after initial backoff")
+  local retriedAttempts = writeAttempts
+  assertEqual(#eraseCalls, 0, "still-unreadable marker retry avoids erase")
+  assertEqual(#h.loginCalls, 1, "still-unreadable marker retry remains gated")
+  h.setNow(103)
+  h.controller:update()
+  assertEqual(writeAttempts, retriedAttempts, "marker retry backoff grows")
+  readError = false
+  writeAllowed = true
+  h.setNow(106)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 2, "marker retry dispatches after filesystem recovery")
+  assertEqual(h.loginCalls[2].password, "marker-retry-new-secret", "marker retry keeps replacement password")
+  assertEqual(replacementMarkerCount(files), 1, "recovered marker persistence writes marker")
+  assertEqual(#eraseCalls, 0, "recovered marker needs no fallback erase")
+  h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=marker-retry-new-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "marker retry replacement connects")
+
+  local files2 = {}
+  local writeAllowed2 = false
+  local stored2 = { [A] = "erase-flight-old-secret" }
+  local eraseCalls2 = {}
+  local h2 = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 200,
+    files = files2,
+    dataDir = "/data/observer-erase-flight-no-marker-retry-test",
+    writeFile = function(path, content)
+      if not writeAllowed2 then return false end
+      files2[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if files2[path] == nil then return nil, "not found" end
+      return files2[path]
+    end,
+    fileExists = function(path) return files2[path] ~= nil end,
+    removeFile = function(path) files2[path] = nil; return true end,
+    loadResult = { ok = true, secret = "erase-flight-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCalls2[#eraseCalls2 + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h2.controller:start()
+  h2.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=erase-flight-old-cookie" })
+  assertTrue(h2.controller:login("erase-flight-new-secret"), "erase flight replacement starts")
+  assertEqual(#eraseCalls2, 1, "erase flight fallback erase queued")
+  assertEqual(#h2.loginCalls, 1, "erase flight replacement gated")
+  writeAllowed2 = true
+  h2.setNow(202)
+  h2.controller:update()
+  h2.setNow(206)
+  h2.controller:update()
+  assertEqual(#h2.loginCalls, 1, "erase-in-flight does not marker-retry or dispatch")
+  assertEqual(replacementMarkerCount(files2), 0, "erase-in-flight writes no marker")
+  assertEqual(#eraseCalls2, 1, "erase-in-flight does not duplicate erase")
+  stored2[A] = nil
+  eraseCalls2[1].callback({ ok = true })
+  assertEqual(#h2.loginCalls, 2, "erase completion resumes original replacement")
+  assertEqual(h2.loginCalls[2].password, "erase-flight-new-secret", "erase completion keeps password")
+end
+
+-- 20p. Erase metadata confirmation failure is an unknown erase outcome; a
+-- later 403 must fail closed instead of restoring saved state.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local failSuperseded = true
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A, refresh_seconds = 5 }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-unknown-erase-403-test",
+    writeFile = function(path, content)
+      if failSuperseded and path:find(".superseded-", 1, true) then return false end
+      files[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "unknown-erase-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=unknown-erase-old-cookie" })
+  assertTrue(h.controller:login("unknown-erase-new-secret"), "unknown erase replacement starts")
+  assertEqual(#eraseCallbacks, 1, "unknown erase fallback erase queued")
+  assertEqual(#h.loginCalls, 1, "unknown erase replacement gated")
+  eraseCallbacks[1].callback({ ok = false, error = "raw-metadata-confirmation-failure" })
+  assertEqual(h.controller:getState().status, "storage_error", "metadata failure surfaces storage error")
+  failSuperseded = false
+  h.settings.refresh_seconds = 30
+  h.controller:onConfigChanged()
+  assertEqual(#h.loginCalls, 2, "reload resumes replacement after marker recovers")
+  assertEqual(h.loginCalls[2].password, "unknown-erase-new-secret", "reload keeps replacement password")
+  h.loginCalls[2].callback({
+    outcome = "policy_denied",
+    reason = "Login blocked by 9Router policy",
+  })
+  local denied = h.controller:getState()
+  assertEqual(denied.status, "authentication_required", "unknown erase 403 requires authentication")
+  assertEqual(denied.remembered, false, "unknown erase 403 does not restore remembered state")
+  assertEqual(denied.storage_status, "not_requested", "unknown erase 403 does not restore saved state")
+  assertEqual(#h.secretStoreCalls.erase, 1, "unknown erase attempted erase once")
+  assertSecretsAbsent(h.emits, {
+    "unknown-erase-old-secret", "unknown-erase-new-secret",
+    "auth_token=unknown-erase-old-cookie", "raw-metadata-confirmation-failure",
+  }, "unknown erase 403 emits")
+end
+
 -- 21. Rotation with failed or pending storage keeps the session usable and the warning accurate.
 do
   local rotated = "rotated-secret-with-broken-keyring"

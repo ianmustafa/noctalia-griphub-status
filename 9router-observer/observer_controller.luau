@@ -435,13 +435,19 @@ function M.new(adapters)
       if item.op ~= nil and cancel ~= nil and item.op.cancelQueue == cancel then
         item.op.cancelQueue = nil
       end
-      if type(item.onComplete) == "function" then
-        item.onComplete(result, accepted, skipped, reason)
-      end
-      if item.kind == "erase" then decPendingErase(scope) end
+      -- Settle queue bookkeeping before calling into controller state updates
+      -- so a publication abort cannot leave the queue permanently active.
+      local callback = item.onComplete
+      item.onComplete = nil
       item.secret = nil
+      if item.kind == "erase" then decPendingErase(scope) end
       queue.active = false
+      local ok, err = true, nil
+      if type(callback) == "function" then
+        ok, err = pcall(callback, result, accepted, skipped, reason)
+      end
       drainSecretQueue(scope, queue)
+      if not ok then error(err, 0) end
     end
     cancel = function()
       if completed then return end
@@ -568,6 +574,7 @@ function M.new(adapters)
     pendingAuthRestart = false,
     pendingAuthRestartExplicit = false,
     replacementGuardPending = false,
+    replacementAttemptToken = nil,
     active_auth_ops = {},
     active_auth_count = 0,
     unconfirmed_auth_ops = {},
@@ -771,17 +778,30 @@ function M.new(adapters)
           if guardFallbackEraseTokens[scope] == eraseToken then
             guardFallbackEraseTokens[scope] = nil
           end
-          if skipped then return end
+          if skipped then
+            if scopeReplacementToken[scope] == eraseToken
+              and type(self.preLoginCredential) == "table"
+              and self.preLoginCredential.scope == scope then
+              self.preLoginCredential.oldEntryState = "unknown"
+            end
+            return
+          end
           if accepted == false then result = { ok = false } end
           if scopeReplacementToken[scope] ~= eraseToken then return end
           if type(result) == "table" and result.ok == true then
             if type(self.preLoginCredential) == "table"
               and self.preLoginCredential.scope == scope then
-              self.preLoginCredential.oldEntryErased = true
+              self.preLoginCredential.oldEntryState = "erased"
             end
             self:clearFailedErase(scope, true, true)
             self:resumePendingReplacement(scope, eraseToken)
           else
+            if type(self.preLoginCredential) == "table"
+              and self.preLoginCredential.scope == scope then
+              -- Erase failure, timeout, or metadata confirmation failure leaves
+              -- the old keyring entry state unconfirmed.
+              self.preLoginCredential.oldEntryState = "unknown"
+            end
             failedEraseScopes[scope] = true
             writeEraseTombstone(scope)
             if self.auth_mode == "password" and self.base_url == scope then
@@ -816,10 +836,15 @@ function M.new(adapters)
 
   function self:acceptReplacementGuard(scope, options)
     if type(scope) ~= "string" or scope == "" then return false, nil end
-    local reuseToken = type(options) == "table" and options.reuseToken == true
     local token = nil
-    if reuseToken then token = scopeReplacementToken[scope] end
+    if type(options) == "table" then
+      token = options.token
+      if token == nil and options.reuseAttemptToken == true then
+        token = self.replacementAttemptToken
+      end
+    end
     if token == nil then token = bumpReplacementToken(scope) end
+    self.replacementAttemptToken = token
     if type(self.preLoginCredential) == "table" and self.preLoginCredential.scope == scope then
       self.preLoginCredential.token = token
     end
@@ -833,6 +858,63 @@ function M.new(adapters)
     else
       self:setState("connecting", "Waiting for credential storage")
     end
+  end
+
+  function self:pendingMarkerRetryEligible()
+    local scope = self.base_url
+    return pendingReplacementLogins[scope] ~= nil
+      and guardWriteFailedScopes[scope] == true
+      and guardFallbackEraseTokens[scope] == nil
+      and failedEraseScopes[scope] ~= true
+  end
+
+  function self:armPendingMarkerRetry()
+    if not self:pendingMarkerRetryEligible() then return false end
+    self:scheduleRetry()
+    return true
+  end
+
+  function self:retryPendingMarkerGuard()
+    local scope = self.base_url
+    local pending = pendingReplacementLogins[scope]
+    if not self:pendingMarkerRetryEligible() then return false end
+    if self.retry_at == nil or self:now() < self.retry_at then return false end
+    self.retry_at = nil
+    local token = pending.token or self.replacementAttemptToken
+    if token == nil then token = bumpReplacementToken(scope) end
+    self.replacementAttemptToken = token
+    local settled = self:ensureSupersededGuard(scope, token)
+    if settled then
+      self:clearRetry()
+      if guardWriteFailedScopes[scope] == true
+        and failedEraseScopes[scope] ~= true and failedSaveScopes[scope] ~= true then
+        guardWriteFailedScopes[scope] = nil
+        if self.auth_mode == "password" and self.base_url == scope then
+          local warning = self.storage_warning
+          if warningContains(warning, SAVE_FAILURE_WARNING) then
+            warning = stripSaveWarning(warning)
+          end
+          self.storage_warning = warning
+          if warning == nil and self.storage_status == "failed" then
+            self.storage_status = "not_requested"
+          end
+        end
+      end
+      self:resumePendingReplacement(scope, token)
+    else
+      if guardFallbackEraseTokens[scope] ~= nil or failedEraseScopes[scope] == true then
+        self:clearRetry()
+      else
+        self:scheduleRetry()
+      end
+      if scope == self.base_url then
+        local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+        self.storage_warning = guardedStorageWarning(failedEraseScopes[scope] == true,
+          saveGuard, self.storage_warning)
+        self:waitForReplacementGuard()
+      end
+    end
+    return true
   end
 
   function self:resumePendingReplacement(scope, token)
@@ -1200,6 +1282,7 @@ function M.new(adapters)
           and forwardedTrial.password == password
         self.preLoginCredential = nil
         self.forwardTrial = nil
+        self.replacementAttemptToken = nil
         self.loginInFlightManual = false
         rejectedTrialReasons[loginScope] = nil
         if forwardedSuccess and type(forwardedTrial.token) == "number" then
@@ -1440,7 +1523,9 @@ function M.new(adapters)
         end
         if type(policyFallback) == "table" then
           local cleaned = self:clearFailedErase(self.base_url, true, true, true)
-          if cleaned and self.remember_password and policyFallback.oldEntryErased ~= true then
+          local oldEntryConfirmedPresent = policyFallback.oldEntryState == "present"
+            or (policyFallback.oldEntryState == nil and policyFallback.oldEntryErased ~= true)
+          if cleaned and self.remember_password and oldEntryConfirmedPresent then
             self.currentPassword = policyFallback.currentPassword
             self.currentPasswordManual = policyFallback.currentPasswordManual == true
             self.credentialStored = policyFallback.credentialStored == true
@@ -1499,6 +1584,7 @@ function M.new(adapters)
         end
         self.preLoginCredential = nil
         self.forwardTrial = nil
+        self.replacementAttemptToken = nil
         self.sessionCookie = nil
         self.currentPassword = nil
         self.currentPasswordManual = false
@@ -1822,6 +1908,9 @@ function M.new(adapters)
     -- saves separately; a failed trial never erases or overwrites the new
     -- server's own saved keyring entry.
     local serverChanged = previousBaseUrl ~= "" and base ~= previousBaseUrl
+    if serverChanged or mode ~= "password" then
+      self.replacementAttemptToken = nil
+    end
     local previousConfirmedRemembered = previousRemember and previousCredentialStored == true
       and previousStorageStatus == "saved" and not previousSaveCleanupPending
     local retainedForwardTrial = nil
@@ -1971,13 +2060,10 @@ function M.new(adapters)
         or (type(previousPendingReplacement) == "table"
           and previousPendingReplacement.explicit == true
           and previousPendingReplacement.password == previousPassword)
+      local attemptToken = self.replacementAttemptToken
       local pendingEraseToken = guardFallbackEraseTokens[self.base_url]
-      if pendingEraseToken ~= nil
-        and (scopeReplacementToken[self.base_url] == nil
-          or scopeReplacementToken[self.base_url] == pendingEraseToken) then
-        if scopeReplacementToken[self.base_url] == nil then
-          scopeReplacementToken[self.base_url] = pendingEraseToken
-        end
+      if pendingEraseToken ~= nil and attemptToken ~= nil
+        and pendingEraseToken == attemptToken then
         self.replacementGuardPending = false
         pendingReplacementLogins[self.base_url] = {
           password = self.currentPassword,
@@ -1988,13 +2074,14 @@ function M.new(adapters)
         self:waitForReplacementGuard()
         return
       end
-      local guardToken = scopeReplacementToken[self.base_url]
+      local guardToken = attemptToken or scopeReplacementToken[self.base_url]
       local needsGuardSettlement = supersededScopes[self.base_url] == true
         or markerGuard or guardWriteFailedScopes[self.base_url] == true
         or failedEraseScopes[self.base_url] == true
       local settled = true
       if needsGuardSettlement then
         if guardToken == nil then guardToken = bumpReplacementToken(self.base_url) end
+        self.replacementAttemptToken = guardToken
         settled = self:ensureSupersededGuard(self.base_url, guardToken)
       end
       if settled then
@@ -2008,6 +2095,7 @@ function M.new(adapters)
           explicit = continuationExplicit,
           token = guardToken,
         }
+        self:armPendingMarkerRetry()
         self:waitForReplacementGuard()
       end
       return
@@ -2155,6 +2243,10 @@ function M.new(adapters)
       self:setUnconfigured("Server URL is not configured")
       return false
     end
+    -- Allocate a unique attempt identity before any interruptible work so a
+    -- resumed attempt never reuses a previous password's replacement token.
+    local attemptToken = bumpReplacementToken(self.base_url)
+    self.replacementAttemptToken = attemptToken
     -- An explicit manual login supersedes an in-flight automatic attempt,
     -- clears any correction-required marker, and discards retained trials or
     -- guard-blocked automatic lookup continuations.
@@ -2173,10 +2265,13 @@ function M.new(adapters)
         storage_status = self.storage_status,
         storage_warning = self.storage_warning,
         eraseOnReject = self.eraseOnReject,
-        oldEntryErased = false,
+        oldEntryState = "present",
       }
     else
       self.preLoginCredential = nil
+    end
+    if self.preLoginCredential ~= nil then
+      self.preLoginCredential.token = attemptToken
     end
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
@@ -2210,7 +2305,7 @@ function M.new(adapters)
     -- abort in either remains recoverable through updates.
     self.pendingAuthAt = self:now()
     -- Persist the replacement guard before publishing the accepted transition.
-    local settled, guardToken = self:acceptReplacementGuard(self.base_url)
+    local settled, guardToken = self:acceptReplacementGuard(self.base_url, { token = attemptToken })
     self.replacementGuardPending = false
     if self.preLoginCredential ~= nil then
       self.preLoginCredential.token = guardToken
@@ -2229,6 +2324,7 @@ function M.new(adapters)
       self.loginInFlight = false
       self.loginInFlightManual = false
       self.pendingAuthAt = nil
+      self:armPendingMarkerRetry()
       self:waitForReplacementGuard()
     end
     return true
@@ -2239,23 +2335,19 @@ function M.new(adapters)
     if type(self.currentPassword) ~= "string" or self.currentPassword == "" then return false end
     if self.base_url == "" or self.loginInFlight then return false end
     local scope = self.base_url
-    local existingToken = scopeReplacementToken[scope]
+    local attemptToken = self.replacementAttemptToken
     local pendingEraseToken = guardFallbackEraseTokens[scope]
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
     local generation = self.generation
     self.sessionCookie = nil
     self:stopDataSession(true)
-    if pendingEraseToken ~= nil and (existingToken == nil or pendingEraseToken == existingToken) then
+    if pendingEraseToken ~= nil and attemptToken ~= nil and pendingEraseToken == attemptToken then
       -- Keep the original attempt identity and wait for the outstanding
-      -- fallback erase; its callback records oldEntryErased before any 403
+      -- fallback erase; its callback records erase outcome before any 403
       -- fallback restoration can happen.
-      if existingToken == nil then
-        existingToken = pendingEraseToken
-        scopeReplacementToken[scope] = existingToken
-      end
       if type(self.preLoginCredential) == "table" and self.preLoginCredential.scope == scope then
-        self.preLoginCredential.token = existingToken
+        self.preLoginCredential.token = attemptToken
       end
       self.loginInFlight = false
       self.loginInFlightManual = false
@@ -2269,7 +2361,7 @@ function M.new(adapters)
         password = self.currentPassword,
         manual = self.currentPasswordManual == true,
         explicit = true,
-        token = existingToken,
+        token = attemptToken,
       }
       self:waitForReplacementGuard()
       return true
@@ -2283,7 +2375,7 @@ function M.new(adapters)
     self:clearRetry()
     self.replacementGuardPending = true
     self.pendingAuthAt = self:now()
-    local settled, guardToken = self:acceptReplacementGuard(scope, { reuseToken = true })
+    local settled, guardToken = self:acceptReplacementGuard(scope, { reuseAttemptToken = true })
     self.replacementGuardPending = false
     if self.preLoginCredential ~= nil then
       self.preLoginCredential.token = guardToken
@@ -2303,6 +2395,7 @@ function M.new(adapters)
       self.loginInFlight = false
       self.loginInFlightManual = false
       self.pendingAuthAt = nil
+      self:armPendingMarkerRetry()
       self:waitForReplacementGuard()
     end
     return true
@@ -2336,6 +2429,14 @@ function M.new(adapters)
     if type(self.currentPassword) == "string" and self.currentPassword ~= "" then
       local manual = self.currentPasswordManual == true
       local explicit = self.pendingAuthRestartExplicit == true
+      if self:pendingMarkerRetryEligible() then
+        self.pendingAuthRestart = false
+        self.pendingAuthRestartExplicit = false
+        self:clearRetry()
+        self.retry_at = self:now()
+        self:retryPendingMarkerGuard()
+        return true
+      end
       if not self:canReserveAuthOp("login", manual) then return false end
       self.pendingAuthRestart = false
       self.pendingAuthRestartExplicit = false
@@ -2403,6 +2504,7 @@ function M.new(adapters)
     if self:maybeRunPendingAuthOp() then return true end
     if self:expireStalledAuth() then return false end
     if self.loginInFlight then return false end
+    if self:retryPendingMarkerGuard() then return true end
     if self.retry_at == nil or self:now() < self.retry_at then return false end
     self.retry_at = nil
     if self.auth_mode == "cli_token" then
@@ -2547,6 +2649,7 @@ function M.new(adapters)
     clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
     self.replacementGuardPending = false
+    self.replacementAttemptToken = nil
     self.credential_epoch = self.credential_epoch + 1
     bumpReplacementToken(self.base_url)
     pendingReplacementLogins[self.base_url] = nil
@@ -2669,6 +2772,7 @@ function M.new(adapters)
     clearSaveAttempt(self.base_url)
     self.eraseOnReject = false
     self.replacementGuardPending = false
+    self.replacementAttemptToken = nil
     self:stopDataSession()
   end
 
