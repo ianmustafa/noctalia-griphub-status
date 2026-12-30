@@ -1,0 +1,127 @@
+-- Pure presentation formatting helpers shared by the Observer bar and panel.
+
+local M = {}
+
+local function finite(value)
+  local n = tonumber(value)
+  if n == nil or n ~= n or n == math.huge or n == -math.huge then return nil end
+  return n
+end
+
+function M.format_count(value)
+  local n = finite(value)
+  if n == nil then return nil end
+  local text = tostring(math.floor(n))
+  while true do
+    local replaced
+    text, replaced = text:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+    if replaced == 0 then break end
+  end
+  return text
+end
+
+function M.format_tokens(value)
+  local n = finite(value)
+  if n == nil then return nil end
+  if n >= 1000000 then return string.format("%.1fM", n / 1000000) end
+  if n >= 1000 then return string.format("%.1fk", n / 1000) end
+  return tostring(math.floor(n))
+end
+
+function M.format_cost(value)
+  local cost = finite(value)
+  if cost == nil then return nil end
+  if cost <= 0 then return "$0.00" end
+  if cost < 0.01 then return string.format("$%.4f", cost) end
+  if cost < 1.0 then return string.format("$%.3f", cost) end
+  return string.format("$%.2f", cost)
+end
+
+function M.format_quota_num(value)
+  local n = finite(value)
+  if n == nil then return nil end
+  if n == math.floor(n) then return M.format_count(n) end
+  local text = string.format("%.2f", n)
+  text = text:gsub("0+$", ""):gsub("%.$", "")
+  return text
+end
+
+function M.provider_label(id)
+  local text = tostring(id or ""):gsub("[%-_]", " ")
+  text = text:gsub("(%a)([%w']*)", function(first, rest)
+    return first:upper() .. rest
+  end)
+  return text
+end
+
+function M.short_model(name)
+  if type(name) ~= "string" or name == "" then return "" end
+  local suffix = name:match(".*/(.*)")
+  if suffix ~= nil and suffix ~= "" then return suffix end
+  return name
+end
+
+local function utcEpoch(year, month, day, hour, minute, second)
+  local localEpoch = os.time({
+    year = year, month = month, day = day,
+    hour = hour, min = minute, sec = second,
+    isdst = false,
+  })
+  if localEpoch == nil then return nil end
+  local utcEpochValue = os.time(os.date("!*t", localEpoch))
+  if utcEpochValue == nil then return nil end
+  return localEpoch + os.difftime(localEpoch, utcEpochValue)
+end
+
+function M.parse_iso_epoch(value)
+  if type(value) ~= "string" or value == "" then return nil end
+  local year, month, day, hour, minute, second =
+    value:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)")
+  if not year then return nil end
+  local epoch = utcEpoch(tonumber(year), tonumber(month), tonumber(day),
+    tonumber(hour), tonumber(minute), tonumber(second))
+  if epoch == nil then return nil end
+  local sign, offsetHours, offsetMinutes = value:match("([+%-])(%d%d):?(%d%d)$")
+  if sign ~= nil then
+    local offset = (tonumber(offsetHours) or 0) * 3600 + (tonumber(offsetMinutes) or 0) * 60
+    if sign == "+" then epoch = epoch - offset else epoch = epoch + offset end
+  end
+  return epoch
+end
+
+function M.ago_bucket(iso, nowEpoch)
+  local epoch = M.parse_iso_epoch(iso)
+  if epoch == nil then return nil end
+  local current = finite(nowEpoch)
+  if current == nil then current = os.time() end
+  local diff = math.max(0, current - epoch)
+  if diff < 10 then return { key = "just_now" } end
+  if diff < 60 then return { key = "seconds_ago", count = math.floor(diff) } end
+  if diff < 3600 then return { key = "minutes_ago", count = math.floor(diff / 60) } end
+  if diff < 86400 then return { key = "hours_ago", count = math.floor(diff / 3600) } end
+  return { key = "days_ago", count = math.floor(diff / 86400) }
+end
+
+function M.format_countdown(iso, nowEpoch)
+  if type(iso) ~= "string" or iso == "" then return "" end
+  local reset = M.parse_iso_epoch(iso)
+  if reset == nil then return iso end
+  local current = finite(nowEpoch)
+  if current == nil then current = os.time() end
+  local diff = reset - current
+  if diff <= 0 then return "now" end
+  local days = math.floor(diff / 86400)
+  local hours = math.floor((diff % 86400) / 3600)
+  local minutes = math.floor((diff % 3600) / 60)
+  if days > 0 then return string.format("in %dd %dh", days, hours) end
+  if hours > 0 then return string.format("in %dh %dm", hours, minutes) end
+  return string.format("in %dm", math.max(1, minutes))
+end
+
+function M.format_clock(epoch)
+  local value = finite(epoch)
+  if value == nil then return nil end
+  return os.date("%H:%M:%S", value)
+end
+
+return M

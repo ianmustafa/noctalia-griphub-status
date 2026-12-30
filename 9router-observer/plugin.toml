@@ -1,0 +1,87 @@
+id = "ianmustafa/9router-observer"
+name = "9Router Observer"
+version = "0.2.19"
+plugin_api = 43
+author = "ianmustafa"
+license = "MIT"
+icon = "route"
+description = "Community-maintained 9Router Observer with live activity, last model, usage and quotas."
+dependencies = ["curl", "secret-tool", "gdbus", "xdg-open"]
+tags = ["ai", "indicator", "bar", "panel", "service", "utility"]
+
+[[setting]]
+key = "auth_mode"
+type = "select"
+label_key = "settings.auth_mode.label"
+description_key = "settings.auth_mode.description"
+default = "password"
+options = [
+  { value = "password", label_key = "settings.auth_mode.options.password" },
+  { value = "cli_token", label_key = "settings.auth_mode.options.cli_token" },
+]
+
+[[setting]]
+key = "base_url"
+type = "string"
+label_key = "settings.base_url.label"
+description_key = "settings.base_url.description"
+default = "http://localhost:20128"
+
+[[setting]]
+key = "remember_password"
+type = "bool"
+label_key = "settings.remember_password.label"
+description_key = "settings.remember_password.description"
+default = true
+
+[[setting]]
+key = "cli_token_path"
+type = "folder"
+label_key = "settings.cli_token_path.label"
+description_key = "settings.cli_token_path.description"
+default = "~/.9router"
+visible_when = { key = "auth_mode", values = ["cli_token"] }
+
+[[setting]]
+key = "refresh_seconds"
+type = "int"
+label_key = "settings.refresh_seconds.label"
+description_key = "settings.refresh_seconds.description"
+default = 5
+min = 2
+max = 120
+
+[[setting]]
+key = "show_model_label"
+type = "bool"
+label_key = "settings.show_model_label.label"
+description_key = "settings.show_model_label.description"
+default = true
+
+[[setting]]
+key = "busy_hold_seconds"
+type = "int"
+label_key = "settings.busy_hold_seconds.label"
+description_key = "settings.busy_hold_seconds.description"
+default = 12
+min = 3
+max = 60
+
+[[service]]
+id = "service"
+entry = "service.luau"
+
+[[widget]]
+id = "widget"
+entry = "widget.luau"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 420
+height = 420
+placement = "floating"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+dismiss_on_outside_click = false
