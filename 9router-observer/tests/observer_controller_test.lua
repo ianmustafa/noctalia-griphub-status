@@ -2514,6 +2514,211 @@ do
   assertSecretsAbsent(h.emits, { "finish-retry-secret" }, "finish retry emits")
 end
 
+-- 20ae. Interrupting at the clearSaveAttempt call in login must not happen
+-- before new password ownership and watchdog are committed, so a late old
+-- lookup cannot override the replacement.
+do
+  local loadCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "login call commit initial lookup active")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local loginStart, resumeStart, clearSaveLine = nil, nil, nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("function self:login(password)", 1, true) then
+      loginStart = lineNumber
+    elseif loginStart ~= nil and line:find("function self:resumeReplacementAttempt()", 1, true) then
+      resumeStart = lineNumber
+    elseif loginStart ~= nil and (resumeStart == nil or lineNumber < resumeStart)
+      and clearSaveLine == nil and line:find("clearSaveAttempt(", 1, true) then
+      clearSaveLine = lineNumber
+    end
+  end
+  assertTrue(clearSaveLine ~= nil, "login clearSaveAttempt call line located")
+  local injected = false
+  debug.sethook(function(event)
+    if not injected and event == "call" then
+      for level = 2, 4 do
+        local info = debug.getinfo(level, "Sl")
+        if info ~= nil and info.currentline == clearSaveLine
+          and tostring(info.source or ""):find("observer_controller.luau", 1, true) then
+          injected = true
+          error("injected abort at clearSaveAttempt call")
+        end
+      end
+    end
+  end, "c")
+  local ok = pcall(function() h.controller:login("login-call-new-secret") end)
+  debug.sethook()
+  assertEqual(ok, false, "clearSaveAttempt call abort propagates")
+  assertTrue(injected, "clearSaveAttempt call checkpoint injected")
+  loadCalls[1].callback({ ok = true, secret = "login-call-old-secret" })
+  assertEqual(#h.loginCalls, 0, "late lookup cannot dispatch old password after call abort")
+  h.setNow(136)
+  h.controller:update()
+  assertEqual(h.controller:getState().status, "connection_error", "call commit watchdog recovers timeout")
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 1, "call commit watchdog retries replacement")
+  assertEqual(h.loginCalls[1].password, "login-call-new-secret",
+    "call commit recovery keeps new password")
+  assertEqual(replacementMarkerCount(h.files), 1, "call commit recovery persists marker")
+  assertSecretsAbsent(h.emits, { "login-call-old-secret", "login-call-new-secret" },
+    "login call commit emits")
+end
+
+-- 20af. An async erase completion interrupted after detaching its callback and
+-- before accounting/release persists its result and resumes on a later tick
+-- without re-dispatching the erase.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-erase-completion-resume-test",
+    writeFile = function() return false end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "erase-completion-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=erase-completion-old-cookie" })
+  assertTrue(h.controller:login("erase-completion-new-secret"),
+    "erase completion replacement starts")
+  assertEqual(#eraseCallbacks, 1, "erase completion fallback erase dispatched")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local drainStart, decLine = nil, nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("local function drainSecretQueue(", 1, true) then
+      drainStart = lineNumber
+    elseif drainStart ~= nil and line:find("local function clearUnqueuedFallbackErase(", 1, true) then
+      break
+    elseif drainStart ~= nil and decLine == nil and line:find("decPendingErase(scope)", 1, true) then
+      decLine = lineNumber
+    end
+  end
+  assertTrue(decLine ~= nil, "erase completion accounting line located")
+  local injected = false
+  debug.sethook(function(_, line)
+    if not injected and line == decLine then
+      injected = true
+      error("injected abort before erase completion accounting")
+    end
+  end, "l")
+  local ok = pcall(function() eraseCallbacks[1].callback({ ok = true }) end)
+  debug.sethook()
+  assertEqual(ok, false, "erase completion interrupt propagates")
+  assertTrue(injected, "erase completion accounting fault injected")
+  assertEqual(#h.loginCalls, 1, "interrupted erase completion waits for recovery")
+  h.controller:update()
+  assertEqual(#eraseCallbacks, 1, "recovery does not re-dispatch erase")
+  assertEqual(#h.loginCalls, 2, "recovery resumes persisted erase completion")
+  assertEqual(h.loginCalls[2].password, "erase-completion-new-secret",
+    "erase completion recovery keeps replacement password")
+  h.controller:update()
+  assertEqual(#eraseCallbacks, 1, "settled erase completion remains idempotent")
+  assertEqual(#h.loginCalls, 2, "settled erase completion resumes once")
+  assertSecretsAbsent(h.emits, {
+    "erase-completion-old-secret", "erase-completion-new-secret",
+    "auth_token=erase-completion-old-cookie",
+  }, "erase completion recovery emits")
+end
+
+-- 20ag. Interrupting an async erase completion at release must keep its
+-- callback consumed: recovery releases the queue without repeating the erase
+-- or resuming the replacement twice.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-erase-release-resume-test",
+    writeFile = function() return false end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "erase-release-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=erase-release-old-cookie" })
+  assertTrue(h.controller:login("erase-release-new-secret"), "erase release replacement starts")
+  assertEqual(#eraseCallbacks, 1, "erase release fallback erase dispatched")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local drainStart, releaseLine = nil, nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("local function drainSecretQueue(", 1, true) then
+      drainStart = lineNumber
+    elseif drainStart ~= nil and line:find("local function clearUnqueuedFallbackErase(", 1, true) then
+      break
+    elseif drainStart ~= nil and releaseLine == nil and line:find("queue.active = false", 1, true) then
+      releaseLine = lineNumber
+    end
+  end
+  assertTrue(releaseLine ~= nil, "erase completion release line located")
+  local injected = false
+  debug.sethook(function(_, line)
+    if not injected and line == releaseLine then
+      injected = true
+      error("injected abort before erase completion release")
+    end
+  end, "l")
+  local ok = pcall(function() eraseCallbacks[1].callback({ ok = true }) end)
+  debug.sethook()
+  assertEqual(ok, false, "erase completion release interrupt propagates")
+  assertTrue(injected, "erase completion release fault injected")
+  assertEqual(#h.loginCalls, 2, "erase completion callback consumed before release")
+  h.controller:update()
+  h.controller:update()
+  assertEqual(#eraseCallbacks, 1, "release recovery does not repeat erase")
+  assertEqual(#h.loginCalls, 2, "release recovery does not resume replacement twice")
+  assertEqual(h.loginCalls[2].password, "erase-release-new-secret",
+    "release recovery keeps replacement password")
+  assertSecretsAbsent(h.emits, {
+    "erase-release-old-secret", "erase-release-new-secret",
+    "auth_token=erase-release-old-cookie",
+  }, "erase release recovery emits")
+end
+
 -- 21. Rotation with failed or pending storage keeps the session usable and the warning accurate.
 do
   local rotated = "rotated-secret-with-broken-keyring"

@@ -421,6 +421,8 @@ function M.new(adapters)
     queue.items = remaining
   end
 
+  local resumeQueueCompletion
+
   local function drainSecretQueue(scope, queue)
     if queue.active then return end
     local item = queue.items[1]
@@ -434,41 +436,38 @@ function M.new(adapters)
     queue.activeItemDispatched = false
     queue.active = true
     table.remove(queue.items, 1)
-    local accounted = false
-    local finalized = false
     local cancel = nil
     local function complete(result, accepted, skipped, reason)
-      if finalized then return end
-      if item.op ~= nil and cancel ~= nil and item.op.cancelQueue == cancel then
-        item.op.cancelQueue = nil
-      end
-      -- Settle item/accounting state before the callback, but keep the queue
-      -- registered and active through the callback so reentrant operations
-      -- queue behind it instead of replacing the registry entry.
-      local callback = item.onComplete
+      if item.completionStarted == true or queue.completion ~= nil then return end
+      if queue.activeItem ~= item then return end
+      -- Persist the completion result and callback before detaching the item
+      -- so an interrupted accounting/callback/release step can resume later
+      -- without re-dispatching the physical operation.
+      local completion = {
+        item = item,
+        result = result,
+        accepted = accepted,
+        skipped = skipped,
+        reason = reason,
+        callback = item.onComplete,
+        cancel = cancel,
+        accounted = false,
+        callbackDone = false,
+        callbackOk = true,
+        callbackErr = nil,
+      }
+      queue.completion = completion
+      item.completionStarted = true
       item.onComplete = nil
       item.secret = nil
-      if not accounted then
-        accounted = true
-        if item.kind == "erase" then decPendingErase(scope) end
-      end
-      local ok, err = true, nil
-      if type(callback) == "function" then
-        ok, err = pcall(callback, result, accepted, skipped, reason)
-      end
-      if queue.activeItem == item then
-        queue.active = false
-        queue.activeItem = nil
-        queue.activeItemDispatched = nil
-      end
-      if not finalized then
-        drainSecretQueue(scope, queue)
-        finalized = true
-      end
+      local ok, err = resumeQueueCompletion(scope, queue)
       if not ok then error(err, 0) end
     end
     cancel = function()
-      if finalized then return end
+      if item.completionStarted == true or queue.activeItem ~= item
+        or queue.completion ~= nil then
+        return
+      end
       complete({ ok = false }, false, true, "cancelled")
     end
     if type(item.shouldSkip) == "function" then
@@ -517,10 +516,43 @@ function M.new(adapters)
         end)
       end
     end)
-    if (not ok or accepted == false) and not finalized then
+    if (not ok or accepted == false) and item.completionStarted ~= true then
       settlePhysical()
       complete({ ok = false }, false)
     end
+  end
+
+  resumeQueueCompletion = function(scope, queue)
+    local completion = queue.completion
+    if completion == nil then return true end
+    local item = completion.item
+    item.completionStarted = true
+    if item.op ~= nil and completion.cancel ~= nil
+      and item.op.cancelQueue == completion.cancel then
+      item.op.cancelQueue = nil
+    end
+    if not completion.accounted then
+      if item.kind == "erase" then decPendingErase(scope) end; completion.accounted = true
+    end
+    if not completion.callbackDone then
+      local callback = completion.callback
+      if type(callback) == "function" then
+        local ok, err = pcall(callback, completion.result, completion.accepted, completion.skipped, completion.reason); completion.callbackOk, completion.callbackErr, completion.callback, completion.callbackDone = ok, err, nil, true
+      else
+        completion.callbackDone = true
+      end
+    end
+    if queue.activeItem == item then
+      queue.active = false
+      queue.activeItemDispatched = nil
+      queue.activeItem = nil
+    end
+    queue.completion = nil
+    drainSecretQueue(scope, queue)
+    if completion.callbackOk == false then
+      return false, completion.callbackErr
+    end
+    return true
   end
 
   local function clearUnqueuedFallbackErase(scope)
@@ -541,6 +573,11 @@ function M.new(adapters)
   local function pumpSecretQueue(scope)
     local queue = secretQueues[scope]
     if queue == nil then return end
+    if queue.completion ~= nil then
+      local ok, err = resumeQueueCompletion(scope, queue)
+      if not ok then error(err, 0) end
+      return
+    end
     if queue.active then
       if queue.activeItem ~= nil and queue.activeItemDispatched ~= true then
         local item = queue.activeItem
@@ -2384,19 +2421,13 @@ function M.new(adapters)
       self:setUnconfigured("Server URL is not configured")
       return false
     end
-    -- Install the new password, attempt identity, and recovery state before
-    -- any interruptible teardown/guard work so an abort can never leave the
-    -- previous password reachable through a stale timer.
-    -- Disarm stale attempt timers and install the new password, attempt
-    -- identity, and recovery watchdog as one ownership commit before any
-    -- interruptible teardown or guard work. Generation increments last.
-    self:clearRetry()
     local attemptNow = self:now()
+    local scope = self.base_url
     local previousCredential = nil
     if self.credentialStored == true and self.remembered == true
       and self.storage_status == "saved" and not self.saveCleanupPending then
       previousCredential = {
-        scope = self.base_url,
+        scope = scope,
         currentPassword = self.currentPassword,
         currentPasswordManual = self.currentPasswordManual,
         credentialStored = self.credentialStored,
@@ -2407,30 +2438,31 @@ function M.new(adapters)
         oldEntryState = "present",
       }
     end
-    -- An explicit manual login supersedes an in-flight automatic attempt,
-    -- clears any correction-required marker, and discards retained trials or
-    -- guard-blocked automatic lookup continuations.
+    local storageWarning = nil
+    if storageBlocked(scope) or guardWriteFailedScopes[scope] == true then
+      local eraseGuard = failedEraseScopes[scope] == true
+      local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
+      storageWarning = guardedStorageWarning(eraseGuard, saveGuard, nil)
+    end
+    -- Disarm stale attempt timers and install the new password, ownership,
+    -- and recovery watchdog in a pure commit with no function calls before
+    -- any interruptible teardown or guard work. Generation increments last.
+    self.retry_at = nil
+    self.retry_delay = 0
+    self.lookupRetry = false
     self.forwardTrial = nil
     self.guardBlockedLookupScope = nil
-    rejectedTrialReasons[self.base_url] = nil
+    rejectedTrialReasons[scope] = nil
     self.loginInFlightManual = false
-    self.preLoginCredential = previousCredential
     self.currentPassword = password
     self.currentPasswordManual = true
     self.credentialStored = false
     self.saveCleanupPending = false
-    clearSaveAttempt(self.base_url)
     self.eraseOnReject = true
     self.credential_epoch = self.credential_epoch + 1
     self.remembered = false
     self.storage_status = "not_requested"
-    if storageBlocked(self.base_url) or guardWriteFailedScopes[self.base_url] == true then
-      local eraseGuard = failedEraseScopes[self.base_url] == true
-      local saveGuard = failedSaveScopes[self.base_url] == true or guardWriteFailedScopes[self.base_url] == true
-      self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, nil)
-    else
-      self.storage_warning = nil
-    end
+    self.storage_warning = storageWarning
     self.loginInFlight = true
     self.pendingAuthRestart = false
     self.pendingAuthRestartExplicit = false
@@ -2438,16 +2470,21 @@ function M.new(adapters)
     self.pendingSecretOp = nil
     self.replacementGuardPending = true
     self.pendingAuthAt = attemptNow
-    local attemptToken = bumpReplacementToken(self.base_url)
+    replacementTokenSeq = replacementTokenSeq + 1
+    local attemptToken = replacementTokenSeq
+    scopeReplacementToken[scope] = attemptToken
+    scopeActiveToken[scope] = attemptToken
     self.replacementAttemptToken = attemptToken
-    pendingReplacementLogins[self.base_url] = nil
-    if self.preLoginCredential ~= nil then
-      self.preLoginCredential.token = attemptToken
+    pendingReplacementLogins[scope] = nil
+    if previousCredential ~= nil then
+      previousCredential.token = attemptToken
     end
+    self.preLoginCredential = previousCredential
     self.generation = self.generation + 1
     local generation = self.generation
 
-    -- Interruptible teardown happens only after the attempt commit.
+    -- Interruptible work happens only after the ownership/watchdog commit.
+    clearSaveAttempt(scope)
     self.sessionCookie = nil
     self:dropQueuedSecretLoads()
     self:stopDataSession(true)

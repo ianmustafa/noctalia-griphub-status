@@ -229,13 +229,14 @@ publish that clears active requests and busy state. Same-server configuration
 reloads honor an unfinished replacement guard and resume the original attempt
 with its 403 policy-denial fallback intact; wake/manual refresh prioritizes an
 unfinished replacement even from the unconfigured screen. A replacement
-disarms stale timers, installs its new password, unique attempt identity,
-recovery watchdog, and ownership state as one commit, and increments its
-generation only after that state is installed, before any interruptible
-teardown or guard work; older pending replacement records are invalidated at
-acceptance and ownership is checked before resuming. Remembered-lookup
-callbacks also validate credential-epoch ownership independently of generation,
-so an interrupted pre-increment commit cannot be overridden by an old lookup.
+disarms stale timers and commits its new password, credential epoch, unique
+attempt identity, recovery watchdog, and ownership state with no function calls
+in that commit block, incrementing its generation last before any interruptible
+teardown, save-attempt cleanup, guard, or publication work; older pending
+replacement records are invalidated at acceptance and ownership is checked
+before resuming. Remembered-lookup callbacks also validate credential-epoch
+ownership independently of generation, so an interrupted pre-increment commit
+cannot be overridden by an old lookup.
 Resuming reuses only that attempt's token and awaits any outstanding fallback
 erase so its completion is recorded before a 403 fallback decision. Fallback
 erase reservations track whether an erase was actually enqueued versus merely
@@ -250,13 +251,16 @@ arming the next retry before interruptible guard work while erase-in-flight
 waits for its callback. Erase failure or
 metadata-confirmation failure marks the old entry outcome unknown so a later
 403 cannot restore saved state without confirmed presence, and retains durable
-guards across reload and restart. Secret-queue completion settles item and
-accounting state independently while keeping the queue registered and active
-through its callback, so reentrant operations queue safely, an aborted callback
-cannot wedge work, and queue removal only matches the registered queue
-identity. Draining keeps the item registered/reachable until active dispatch
-ownership is recorded, and an interrupted pre-dispatch drain can be pumped
-again from recovery without losing the item. Timeout processing scans expired
+guards across reload and restart. Secret-queue completion persists its result,
+callback, and accounting/callback phase before detaching the active item, keeps
+the queue registered and active through its callback, settles accounting and
+release idempotently on later ticks, and only drains the next item after
+release, so an interrupted asynchronous completion resumes without
+re-dispatching the physical operation, reentrant operations queue safely, and
+queue removal only matches the registered queue identity. Draining keeps the
+item registered/reachable until active dispatch ownership is recorded, and an
+interrupted pre-dispatch drain can be pumped again from recovery without losing
+the item. Timeout processing scans expired
 operations, arms its paced retry before finishing auth operations, and records
 timed-out queued cancellations durably until their cancellations demonstrably
 settle across ticks; cancellation completion is resumable and publication
