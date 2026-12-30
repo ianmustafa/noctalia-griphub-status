@@ -1258,11 +1258,13 @@ function M.new(adapters)
 
   local KNOWN_UNSUPPORTED_QUOTA_MESSAGES = {
     ["Usage not available for this connection"] = true,
-    -- 9Router 0.6.5 reports a Codex upstream 401 as HTTP 200 after its one
-    -- forced OAuth refresh attempt; retrying Observer-side cannot fix it and
-    -- would keep the complete quota snapshot reconnecting.
-    ["Codex connected. Usage API temporarily unavailable (401)."] = true,
     ["OpenAI exposes no quota API for Sign in with ChatGPT. Check plan usage at https://chatgpt.com/settings/usage."] = true,
+  }
+  -- 9Router 0.6.5 reports a Codex upstream 401 as HTTP 200 and can be a
+  -- transient refresh failure. Keep it retriable per account without making
+  -- a healthy idle session report global reconnecting.
+  local ACCOUNT_LOCAL_QUOTA_FAILURE_MESSAGES = {
+    ["Codex connected. Usage API temporarily unavailable (401)."] = true,
   }
   local UNSUPPORTED_PROVIDER_PREFIX = "Usage API not implemented for "
 
@@ -1290,6 +1292,13 @@ function M.new(adapters)
     return type(quotaData) == "table"
       and quotaData.error == nil
       and isKnownUnsupportedQuotaMessage(quotaData.message, provider)
+  end
+
+  local function isAccountLocalQuotaFailure(quotaData)
+    return type(quotaData) == "table"
+      and quotaData.error == nil
+      and type(quotaData.message) == "string"
+      and ACCOUNT_LOCAL_QUOTA_FAILURE_MESSAGES[quotaData.message] == true
   end
 
   local TRANSIENT_QUOTA_MESSAGE_MARKERS = {
@@ -1443,6 +1452,8 @@ function M.new(adapters)
       local cycleDone = false
       local failedCount = 0
       local failureReason = nil
+      local localFailedCount = 0
+      local localFailureReason = nil
 
       local function baseEntry(item)
         local connection = item.connection
@@ -1462,7 +1473,7 @@ function M.new(adapters)
         }
       end
 
-      local function pushFailedEntry(item, reason)
+      local function pushFailedEntry(item, reason, localOnly)
         local entry = baseEntry(item)
         local previous = previousById[entry.id]
         if type(previous) == "table" and previous.available == true then
@@ -1474,8 +1485,13 @@ function M.new(adapters)
           entry.updated_at = previous.updated_at
         end
         results[#results + 1] = entry
-        failedCount = failedCount + 1
-        if failureReason == nil and reason ~= nil then failureReason = reason end
+        if localOnly then
+          localFailedCount = localFailedCount + 1
+          if localFailureReason == nil and reason ~= nil then localFailureReason = reason end
+        else
+          failedCount = failedCount + 1
+          if failureReason == nil and reason ~= nil then failureReason = reason end
+        end
       end
 
       local function failItem(item, reason)
@@ -1504,6 +1520,17 @@ function M.new(adapters)
           state.quotas_freshness = anyData and "stale" or "unavailable"
           state.quotas_reason = failureReason or "Some quota accounts could not be refreshed"
           quotasRetrying = true
+          quotaRetryDelay = nextRetryDelay(quotaRetryDelay)
+          nextQuotaAt = completedAt + quotaRetryDelay
+          refreshReconnecting()
+        elseif localFailedCount > 0 then
+          local anyData = false
+          for _, entry in ipairs(results) do
+            if entry.available == true then anyData = true break end
+          end
+          state.quotas_freshness = anyData and "stale" or "unavailable"
+          state.quotas_reason = localFailureReason or "Some quota accounts could not be refreshed"
+          quotasRetrying = false
           quotaRetryDelay = nextRetryDelay(quotaRetryDelay)
           nextQuotaAt = completedAt + quotaRetryDelay
           refreshReconnecting()
@@ -1578,7 +1605,8 @@ function M.new(adapters)
           local quotaData = responseStatusValue ~= nil and decodeBody(quotaResponse) or nil
           local succeeded = false
           local unsupported = false
-          if type(quotaData) == "table" then
+          local accountLocalFailure = isAccountLocalQuotaFailure(quotaData)
+          if type(quotaData) == "table" and not accountLocalFailure then
             unsupported = isUnsupportedQuotaResponse(quotaData, item.provider)
             if not unsupported and type(quotaData.quotas) == "table" then
               succeeded = true
@@ -1603,6 +1631,11 @@ function M.new(adapters)
             -- unavailable without staling or retrying the whole snapshot.
             resolvedItems[item] = true
             results[#results + 1] = baseEntry(item)
+          elseif accountLocalFailure then
+            resolvedItems[item] = true
+            local reason = responseStatusValue == nil and quotaRequestFailureReason(quotaResponse)
+              or "Invalid quota response"
+            pushFailedEntry(item, reason, true)
           else
             local reason = responseStatusValue == nil and quotaRequestFailureReason(quotaResponse)
               or "Invalid quota response"

@@ -606,64 +606,151 @@ do
   assertSecretsAbsent(h.emits, { "unsupported-quota-password", "unsupported-quota-cookie" }, "unsupported quota emits")
 end
 
--- 7b. A connected live Observer stays connected and not reconnecting when one
--- Codex account reports the 9Router 0.6.5 upstream 401 quota message.
+-- 7b. A connected idle Observer keeps healthy activity/usage and a Codex
+-- success→401 account locally stale (without global reconnecting), preserves
+-- its last-known rows/timestamp, and recovers on the paced retry.
 do
+  local base = "http://localhost:20128"
+  local providersUrl = base .. "/api/providers"
   local h = newHarness({
+    now = 1000,
     decodeTable = {
+      idleSnapshot = {
+        activeRequests = {},
+        recentRequests = {
+          { model = "gpt-5", provider = "codex", timestamp = "2026-12-28T10:00:00Z" },
+        },
+      },
       stats = {
         totalRequests = 4, totalCost = 0.5, totalPromptTokens = 12,
         totalCompletionTokens = 6, totalCachedTokens = 2,
         activeRequests = {}, recentRequests = {}, byModel = {},
       },
-      codexGood = {
-        plan = "Pro",
-        quotas = {
-          session = { displayName = "Session", used = 10, total = 100, remainingPercentage = 90 },
-        },
-      },
       providers = {
         connections = {
           { id = "codex-good", provider = "codex", name = "Codex A", isActive = true },
-          { id = "codex-auth", provider = "codex", name = "Codex B", isActive = true },
+          { id = "codex-bad", provider = "codex", name = "Codex B", isActive = true },
         },
       },
-      codexAuthDown = { message = "Codex connected. Usage API temporarily unavailable (401)." },
+      codexGood = {
+        plan = "Pro",
+        quotas = {
+          session = { displayName = "Session", used = 12, total = 100, remainingPercentage = 88 },
+        },
+      },
+      codexBadInitial = {
+        plan = "Team",
+        quotas = {
+          weekly = { displayName = "Weekly", used = 25, total = 50, remainingPercentage = 50 },
+        },
+      },
+      codexBadDown = { message = "Codex connected. Usage API temporarily unavailable (401)." },
+      codexBadRecovered = {
+        plan = "Team",
+        quotas = {
+          weekly = { displayName = "Weekly", used = 35, total = 50, remainingPercentage = 30 },
+        },
+      },
     },
   })
+  local function nextPending(url)
+    for index = #h.httpCalls, 1, -1 do
+      local call = h.httpCalls[index]
+      if call.request.url == url and not call.done then return call end
+    end
+    return nil
+  end
+  local function respondQuotaCycle(goodBody, badBody)
+    local providers = nextPending(providersUrl)
+    assertTrue(providers ~= nil, "pending providers request")
+    providers.done = true
+    providers.callback({ ok = true, status = 200, body = "providers" })
+    local good = nextPending(base .. "/api/usage/codex-good")
+    local bad = nextPending(base .. "/api/usage/codex-bad")
+    assertTrue(good ~= nil and bad ~= nil, "pending Codex account quota requests")
+    good.done = true
+    bad.done = true
+    good.callback({ ok = true, status = 200, body = goodBody })
+    bad.callback({ ok = true, status = 200, body = badBody })
+  end
+
   h.controller:start()
   h.controller:login("codex-401-password")
   h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=codex-401-cookie" })
-  h.streamCalls[1].onLine(": ping")
-  h.streamCalls[1].onLine("")
+  local stream = h.streamCalls[1]
+  stream.onLine("data: idleSnapshot")
+  stream.onLine("")
   for _, period in ipairs({ "today", "24h", "7d", "30d", "60d" }) do
-    local call = findHttp(h, function(request)
-      return request.url == "http://localhost:20128/api/usage/stats?period=" .. period
-    end)
+    local call = nextPending(base .. "/api/usage/stats?period=" .. period)
+    assertTrue(call ~= nil, "pending stats request for " .. period)
+    call.done = true
     call.callback({ ok = true, status = 200, body = "stats" })
   end
-  local providers = findHttp(h, function(request)
-    return request.url == "http://localhost:20128/api/providers"
-  end)
-  providers.callback({ ok = true, status = 200, body = "providers" })
-  local goodQuota = findHttp(h, function(request)
-    return request.url == "http://localhost:20128/api/usage/codex-good"
-  end)
-  goodQuota.callback({ ok = true, status = 200, body = "codexGood" })
-  local authQuota = findHttp(h, function(request)
-    return request.url == "http://localhost:20128/api/usage/codex-auth"
-  end)
-  authQuota.callback({ ok = true, status = 200, body = "codexAuthDown" })
+  respondQuotaCycle("codexGood", "codexBadInitial")
+  local baseline = h.controller:getState()
+  assertEqual(baseline.status, "connected", "initial Codex session connected")
+  assertEqual(baseline.busy, false, "user idle with no active requests")
+  assertEqual(baseline.activity_freshness, "fresh", "idle stream activity fresh")
+  assertEqual(baseline.usage_freshness, "fresh", "usage fresh before quota failure")
+  assertEqual(baseline.quotas_freshness, "fresh", "both Codex accounts start fresh")
+  assertEqual(baseline.reconnecting, false, "baseline not reconnecting")
+  assertEqual(baseline.quota_fetched_at, 1000, "baseline quota timestamp")
+  assertEqual(baseline.quotas[2].quotas[1].used, 25, "Codex B baseline rows")
+  assertEqual(baseline.quotas[2].updated_at, 1000, "Codex B baseline timestamp")
 
-  local state = h.controller:getState()
-  assertEqual(state.status, "connected", "Codex 401 quota account does not disturb auth status")
-  assertEqual(state.activity_freshness, "fresh", "healthy idle stream stays fresh")
-  assertEqual(state.usage_freshness, "fresh", "usage stays fresh")
-  assertEqual(state.quotas_freshness, "fresh", "other quota accounts keep snapshot fresh")
-  assertEqual(state.quotas[1].available, true, "healthy Codex account available")
-  assertEqual(state.quotas[2].available, false, "Codex 401 account unavailable")
-  assertEqual(state.reconnecting, false, "published state is not stuck reconnecting")
+  h.setNow(1010)
+  assertTrue(h.controller:refreshQuotas(), "manual quota refresh accepted")
+  respondQuotaCycle("codexGood", "codexBadDown")
+  local stale = h.controller:getState()
+  assertEqual(stale.status, "connected", "Codex 401 quota account does not disturb auth status")
+  assertEqual(stale.busy, false, "idle state stays idle with no active requests")
+  assertEqual(stale.activity_freshness, "fresh", "healthy idle activity remains fresh")
+  assertEqual(stale.usage_freshness, "fresh", "healthy usage remains fresh")
+  assertEqual(stale.quotas_freshness, "stale", "Codex 401 account makes quota snapshot stale")
+  assertTrue(stale.quotas_reason ~= nil, "Codex 401 account records quota reason")
+  assertEqual(stale.quota_fetched_at, 1000, "Codex 401 preserves quota timestamp")
+  assertEqual(stale.reconnecting, false, "healthy idle Observer is not reconnecting")
+  assertEqual(stale.quotas[1].available, true, "healthy Codex account stays available")
+  assertEqual(stale.quotas[1].freshness, "fresh", "healthy Codex account stays fresh")
+  assertEqual(stale.quotas[2].available, true, "Codex 401 preserves last-known availability")
+  assertEqual(stale.quotas[2].freshness, "stale", "Codex 401 account is stale")
+  assertEqual(stale.quotas[2].quotas[1].used, 25, "Codex 401 preserves last-known rows")
+  assertEqual(stale.quotas[2].updated_at, 1000, "Codex 401 preserves account timestamp")
   assertSecretsAbsent(h.emits, { "codex-401-password", "codex-401-cookie" }, "codex quota emits")
+
+  local providersBeforeRetry = 0
+  for _, call in ipairs(h.httpCalls) do
+    if call.request.url == providersUrl then providersBeforeRetry = providersBeforeRetry + 1 end
+  end
+  h.setNow(1011)
+  stream.onLine(": ping")
+  stream.onLine("")
+  h.controller:update()
+  local providersAfterOneSecond = 0
+  for _, call in ipairs(h.httpCalls) do
+    if call.request.url == providersUrl then providersAfterOneSecond = providersAfterOneSecond + 1 end
+  end
+  assertEqual(providersAfterOneSecond, providersBeforeRetry, "Codex 401 retry is paced")
+
+  h.setNow(1012)
+  stream.onLine(": ping")
+  stream.onLine("")
+  h.controller:update()
+  local providersAfterRetry = 0
+  for _, call in ipairs(h.httpCalls) do
+    if call.request.url == providersUrl then providersAfterRetry = providersAfterRetry + 1 end
+  end
+  assertEqual(providersAfterRetry, providersBeforeRetry + 1, "Codex 401 retries after backoff")
+  respondQuotaCycle("codexGood", "codexBadRecovered")
+  local recovered = h.controller:getState()
+  assertEqual(recovered.quotas_freshness, "fresh", "Codex 401 recovery restores fresh quotas")
+  assertEqual(recovered.quotas_reason, nil, "Codex 401 recovery clears quota reason")
+  assertEqual(recovered.quota_fetched_at, 1012, "Codex 401 recovery advances quota timestamp")
+  assertEqual(recovered.reconnecting, false, "Codex 401 recovery remains not reconnecting")
+  assertEqual(recovered.quotas[2].available, true, "Codex 401 recovery restores availability")
+  assertEqual(recovered.quotas[2].freshness, "fresh", "Codex 401 recovery restores freshness")
+  assertEqual(recovered.quotas[2].quotas[1].used, 35, "Codex 401 recovery updates rows")
+  assertEqual(recovered.quotas[2].updated_at, 1012, "Codex 401 recovery updates account timestamp")
 end
 
 -- 7. Each emit builds one data snapshot instead of snapshotting twice.

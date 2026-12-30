@@ -1162,7 +1162,6 @@ do
   local knownUnsupported = {
     "Usage not available for this connection",
     "Usage API not implemented for custom-provider.v2",
-    "Codex connected. Usage API temporarily unavailable (401).",
     "OpenAI exposes no quota API for Sign in with ChatGPT. Check plan usage at https://chatgpt.com/settings/usage.",
   }
   local transientOrUnknown = {
@@ -1211,53 +1210,172 @@ do
   end
 end
 
--- 15b. 9Router 0.6.5 Codex 401 message stays per-account unavailable without
--- poisoning a healthy quota snapshot or leaving idle Observer reconnecting.
+-- 15b. 9Router 0.6.5 Codex 401 is a paced account-local failure: success→401
+-- preserves that account's rows and timestamp stale, stays not globally
+-- reconnecting, and 401→recovery restores fresh values.
 do
-  local supportedJson = "codex-supported-quota"
+  local providersJson = "providers-codex"
+  local aQuota = "codex-a-quota"
+  local bInitial = "codex-b-initial"
+  local bDown = "codex-b-down"
+  local bRecovered = "codex-b-recovered"
   local h = newHarness({
     now = 1000,
     decodeTable = {
-      [supportedJson] = {
+      [providersJson] = { connections = {
+        { id = "codex-a", provider = "codex", name = "Codex A", isActive = true },
+        { id = "codex-b", provider = "codex", name = "Codex B", isActive = true },
+      } },
+      [aQuota] = {
         plan = "Pro",
         quotas = {
-          session = { displayName = "Session", used = 10, total = 100, remainingPercentage = 90 },
+          session = { displayName = "Session", used = 12, total = 100, remainingPercentage = 88 },
         },
       },
-      ["codex-b-quota"] = {
+      [bInitial] = {
+        plan = "Team",
+        quotas = {
+          weekly = { displayName = "Weekly", used = 25, total = 50, remainingPercentage = 50 },
+        },
+      },
+      [bDown] = {
         message = "Codex connected. Usage API temporarily unavailable (401).",
       },
+      [bRecovered] = {
+        plan = "Team",
+        quotas = {
+          weekly = { displayName = "Weekly", used = 35, total = 50, remainingPercentage = 30 },
+        },
+      },
+      ["idle-snapshot"] = { activeRequests = {}, recentRequests = {} },
     },
   })
+  local providersUrl = "http://localhost:20128/api/providers"
+  local function pending(callList, url)
+    for index = #callList, 1, -1 do
+      local call = callList[index].call
+      if call.request.url == url and not call.used then return call end
+    end
+    return nil
+  end
+  local function respondQuotaCycle(aBody, bBody, at)
+    h.setNow(at)
+    local providers = pending(findHttp(h, function(request) return request.url == providersUrl end), providersUrl)
+    assertTrue(providers ~= nil, "providers request pending at " .. at)
+    providers.used = true
+    providers.callback({ ok = true, status = 200, body = providersJson })
+    local a = pending(findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/codex-a"
+    end), "http://localhost:20128/api/usage/codex-a")
+    local b = pending(findHttp(h, function(request)
+      return request.url == "http://localhost:20128/api/usage/codex-b"
+    end), "http://localhost:20128/api/usage/codex-b")
+    assertTrue(a ~= nil and b ~= nil, "account quota requests pending at " .. at)
+    a.used = true
+    a.callback({ ok = true, status = 200, body = aBody })
+    b.used = true
+    b.callback({ ok = true, status = 200, body = bBody })
+  end
+
   h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
-  findHttp(h, function(request) return request.url == "http://localhost:20128/api/providers" end)[1].call
-    .callback({ ok = true, status = 200, body = { connections = {
-      { id = "codex-a", provider = "codex", name = "Codex A", isActive = true },
-      { id = "codex-b", provider = "codex", name = "Codex B", isActive = true },
-    } } })
-  findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/codex-a" end)[1].call
-    .callback({ ok = true, status = 200, body = supportedJson })
-  findHttp(h, function(request) return request.url == "http://localhost:20128/api/usage/codex-b" end)[1].call
-    .callback({ ok = true, status = 200, body = "codex-b-quota" })
+  h.streamCalls[1].onLine("data: idle-snapshot")
+  h.streamCalls[1].onLine("")
+  respondQuotaCycle(aQuota, bInitial, 1000)
+  local baseline = h.data:snapshot()
+  assertEqual(baseline.quotas_freshness, "fresh", "both Codex accounts start fresh")
+  assertEqual(baseline.quotas[2].quotas[1].used, 25, "Codex B initial quota value")
+  assertEqual(baseline.quotas[2].updated_at, 1000, "Codex B initial timestamp")
+  assertEqual(baseline.quota_fetched_at, 1000, "initial quota snapshot timestamp")
 
+  h.setNow(1010)
+  assertTrue(h.data:refreshQuotas(), "quota refresh accepted")
+  respondQuotaCycle(aQuota, bDown, 1010)
+  local stale = h.data:snapshot()
+  assertEqual(stale.quotas_freshness, "stale", "Codex 401 stales quota snapshot")
+  assertTrue(stale.quotas_reason ~= nil, "Codex 401 records quota failure reason")
+  assertEqual(stale.quota_fetched_at, 1000, "Codex 401 preserves global quota timestamp")
+  assertEqual(stale.reconnecting, false, "Codex 401 alone does not set global reconnecting")
+  assertEqual(stale.quotas[1].freshness, "fresh", "healthy Codex account stays fresh")
+  assertEqual(stale.quotas[1].updated_at, 1010, "healthy Codex account updates timestamp")
+  assertEqual(stale.quotas[2].available, true, "Codex 401 preserves last-known availability")
+  assertEqual(stale.quotas[2].freshness, "stale", "Codex 401 marks account stale")
+  assertEqual(stale.quotas[2].stale, true, "Codex 401 stale flag set")
+  assertEqual(stale.quotas[2].plan, "Team", "Codex 401 preserves plan")
+  assertEqual(stale.quotas[2].quotas[1].used, 25, "Codex 401 preserves last-known rows")
+  assertEqual(stale.quotas[2].updated_at, 1000, "Codex 401 preserves account timestamp")
+
+  local providersBeforeRetry = #findHttp(h, function(request) return request.url == providersUrl end)
+  h.setNow(1011)
+  h.streamCalls[1].onLine(": ping")
+  h.streamCalls[1].onLine("")
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return request.url == providersUrl end), providersBeforeRetry,
+    "Codex 401 retry is paced, not immediate")
+
+  h.setNow(1012)
+  h.streamCalls[1].onLine(": ping")
+  h.streamCalls[1].onLine("")
+  h.data:update()
+  assertTrue(#findHttp(h, function(request) return request.url == providersUrl end) > providersBeforeRetry,
+    "Codex 401 retries after paced backoff")
+  respondQuotaCycle(aQuota, bRecovered, 1012)
+  local recovered = h.data:snapshot()
+  assertEqual(recovered.quotas_freshness, "fresh", "Codex 401 recovery restores fresh quota snapshot")
+  assertEqual(recovered.quotas_reason, nil, "Codex 401 recovery clears quota reason")
+  assertEqual(recovered.quota_fetched_at, 1012, "Codex 401 recovery advances quota timestamp")
+  assertEqual(recovered.reconnecting, false, "Codex 401 recovery stays not reconnecting")
+  assertEqual(recovered.quotas[2].available, true, "Codex 401 recovery restores availability")
+  assertEqual(recovered.quotas[2].freshness, "fresh", "Codex 401 recovery restores freshness")
+  assertEqual(recovered.quotas[2].stale, false, "Codex 401 recovery clears stale flag")
+  assertEqual(recovered.quotas[2].quotas[1].used, 35, "Codex 401 recovery updates rows")
+  assertEqual(recovered.quotas[2].updated_at, 1012, "Codex 401 recovery updates account timestamp")
+end
+
+-- 15c. A never-fetched Codex 401 account stays unavailable locally, is paced
+-- for retry, and still does not set global reconnecting by itself.
+do
+  local providersJson = "providers-codex-never"
+  local downJson = "codex-never-401"
+  local h = newHarness({
+    now = 1000,
+    decodeTable = {
+      [providersJson] = { connections = {
+        { id = "codex-never", provider = "codex", name = "Codex", isActive = true },
+      } },
+      [downJson] = {
+        message = "Codex connected. Usage API temporarily unavailable (401).",
+      },
+      ["idle-snapshot"] = { activeRequests = {}, recentRequests = {} },
+    },
+  })
+  local providersUrl = "http://localhost:20128/api/providers"
+  h.data:setSession("http://localhost:20128", function(accept) return { "Accept: " .. accept } end)
+  h.streamCalls[1].onLine("data: idle-snapshot")
+  h.streamCalls[1].onLine("")
+  local providers = findHttp(h, function(request) return request.url == providersUrl end)[1].call
+  providers.callback({ ok = true, status = 200, body = providersJson })
+  local quota = findHttp(h, function(request)
+    return request.url == "http://localhost:20128/api/usage/codex-never"
+  end)[1].call
+  quota.callback({ ok = true, status = 200, body = downJson })
   local state = h.data:snapshot()
-  assertEqual(state.quotas_available, true, "healthy Codex account keeps quota snapshot available")
-  assertEqual(state.quotas_freshness, "fresh", "Codex 401 account does not stale quota snapshot")
-  assertEqual(state.quotas_reason, nil, "Codex 401 account records no aggregate failure reason")
-  assertEqual(state.reconnecting, false, "Codex 401 account does not leave Observer reconnecting")
-  assertEqual(state.quota_fetched_at, 1000, "Codex 401 account still records quota success time")
-  assertEqual(#state.quotas, 2, "both Codex connections remain listed")
-  assertEqual(state.quotas[1].available, true, "healthy Codex account stays available")
-  assertEqual(state.quotas[1].freshness, "fresh", "healthy Codex account stays fresh")
-  assertEqual(state.quotas[2].available, false, "Codex 401 account is unavailable")
-  assertEqual(state.quotas[2].freshness, "unavailable", "Codex 401 account freshness is unavailable")
-  assertEqual(#state.quotas[2].quotas, 0, "Codex 401 account fabricates no quota rows")
+  assertEqual(state.quotas_freshness, "unavailable", "never-fetched Codex 401 quota is unavailable")
+  assertTrue(state.quotas_reason ~= nil, "never-fetched Codex 401 records quota reason")
+  assertNil(state.quota_fetched_at, "never-fetched Codex 401 leaves quota timestamp unset")
+  assertEqual(state.reconnecting, false, "never-fetched Codex 401 alone does not set reconnecting")
+  assertEqual(state.quotas[1].available, false, "never-fetched Codex 401 account unavailable")
+  assertEqual(state.quotas[1].freshness, "unavailable", "never-fetched Codex 401 freshness unavailable")
+  assertEqual(state.quotas[1].stale, false, "never-fetched Codex 401 account not marked stale")
+  assertEqual(#state.quotas[1].quotas, 0, "never-fetched Codex 401 fabricates no rows")
 
+  h.setNow(1001)
+  h.data:update()
+  assertEqual(#findHttp(h, function(request) return request.url == providersUrl end), 1,
+    "never-fetched Codex 401 retry is paced")
   h.setNow(1002)
   h.data:update()
-  assertEqual(#findHttp(h, function(request)
-    return request.url == "http://localhost:20128/api/providers"
-  end), 1, "Codex 401 account does not trigger failure backoff retry")
+  assertEqual(#findHttp(h, function(request) return request.url == providersUrl end), 2,
+    "never-fetched Codex 401 retries after initial backoff")
 end
 
 -- 16. MiniMax Code broker lease unavailability reuses the generic "not
