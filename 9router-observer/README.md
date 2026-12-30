@@ -227,12 +227,18 @@ dispatch; silent data stop is opt-in only for transitions that immediately
 publish a replacement auth state, while service exit keeps the normal stop
 publish that clears active requests and busy state. Same-server configuration
 reloads honor an unfinished replacement guard and resume the original attempt
-with its 403 policy-denial fallback intact. Timeout processing schedules its
-paced retry before publishing the timed-out state, so a publication abort cannot
-disable automatic recovery; injected aborts during guard/publication are
-recovered by updates while keeping the transition within the host's callback
-CPU budget. The initial digest and CLI-token hashing use the inlined `bit32`
-SHA-256 path where available.
+with its 403 policy-denial fallback intact; wake/manual refresh prioritizes an
+unfinished replacement even from the unconfigured screen. Resuming reuses the
+original attempt token and awaits any outstanding fallback erase so its
+completion is recorded before a 403 fallback decision. Marker persistence
+confirms marker presence or retries once after an interrupted write, only
+falls back to erasing the old entry when absence is confirmed, and treats
+unreadable marker state as fail-closed without destructive erasure. Timeout
+processing schedules its paced retry before publishing the timed-out state, so
+a publication abort cannot disable automatic recovery; injected aborts during
+guard/publication are recovered by updates while keeping the transition within
+the host's callback CPU budget. The initial digest and CLI-token hashing use the
+inlined `bit32` SHA-256 path where available.
 An HTTP 403 login response is classified separately as a 9Router tunnel/SSO or
 password-policy denial rather than a wrong-password rejection; it preserves
 the stored/remembered credential without erasing it while showing the policy
