@@ -431,7 +431,7 @@ click(findButtonByGlyph(rendered, "x"))
 assertTrue(closed == true, "close button closes panel")
 
 -- Connected header shows icon actions in order.
-local actions = rendered.children[1].children[2].children
+local actions = findNode(rendered, function(node) return node.opts.key == "observer-header-actions" end).children
 for index, glyph in ipairs({ "home", "lock", "door", "settings", "x" }) do
   assertEqual(actions[index].opts.glyph, glyph, "header action order")
   assertEqual(actions[index].opts.text, nil, "header action is icon-only")

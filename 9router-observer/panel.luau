@@ -278,17 +278,15 @@ local function renderHeader()
       tooltip = tr("panel.open_dashboard"),
       onClick = openDashboard,
     })
-  end
-  if overall == "connected" and status.auth_mode ~= "cli_token" then
-    actions[#actions + 1] = ui.button({
-      variant = "ghost",
-      glyph = "lock",
-      glyphSize = 13,
-      tooltip = tr("panel.update_password_title"),
-      onClick = "onToggleUpdatePassword",
-    })
-  end
-  if overall == "connected" then
+    if status.auth_mode ~= "cli_token" then
+      actions[#actions + 1] = ui.button({
+        variant = "ghost",
+        glyph = "lock",
+        glyphSize = 13,
+        tooltip = tr("panel.update_password_title"),
+        onClick = "onToggleUpdatePassword",
+      })
+    end
     actions[#actions + 1] = ui.button({
       glyph = "door",
       variant = "ghost",
@@ -321,7 +319,7 @@ local function renderHeader()
       }),
       ui.label({ text = tr("panel.title"), fontSize = 16, fontWeight = "bold", color = "on_surface" }),
     }),
-    ui.row({ align = "center", gap = 4 }, actions),
+    ui.row({ key = "observer-header-actions", align = "center", gap = 4 }, actions),
   })
 end
 
