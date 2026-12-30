@@ -214,7 +214,8 @@ function update()
 end
 
 function onClick()
-  noctalia.togglePanel("ianmustafa/9router-observer:panel")
+  local entry = noctalia.getConfig("close_on_outside_click") == true and "dismissible-panel" or "panel"
+  noctalia.togglePanel("ianmustafa/9router-observer:" .. entry)
 end
 
 function onRightClick()

@@ -46,6 +46,58 @@ function M.format_quota_num(value)
   return text
 end
 
+local day = 24 * 60
+local windowMinutes = {
+  hourly = 60, rolling = 5 * 60, session = 5 * 60, daily = day,
+  weekly = 7 * day, monthly = 30 * day, yearly = 365 * day, annual = 365 * day,
+}
+
+local unitMinutes = {
+  m = 1, min = 1, minute = 1, minutes = 1,
+  h = 60, hr = 60, hour = 60, hours = 60,
+  d = day, day = day, days = day,
+  w = 7 * day, week = 7 * day, weeks = 7 * day,
+  mo = 30 * day, month = 30 * day, months = 30 * day,
+}
+
+local function explicitWindowMinutes(value)
+  for count, unit in value:gmatch("%f[%w](%d+)[%s_%-]*(%a+)") do
+    local minutes = unitMinutes[unit]
+    if minutes ~= nil then return tonumber(count) * minutes end
+  end
+  return nil
+end
+
+local function namedWindowMinutes(value)
+  for word in value:gmatch("%a+") do
+    local minutes = windowMinutes[word]
+    if minutes ~= nil then return minutes end
+  end
+  return nil
+end
+
+function M.ordered_quotas(quotas, provider)
+  local ordered = {}
+  for index, quota in ipairs(quotas) do
+    if type(quota) == "table" then
+      local id = tostring(quota.id or ""):lower()
+      local name = tostring(quota.display_name or ""):lower()
+      local minutes = explicitWindowMinutes(id) or explicitWindowMinutes(name)
+        or namedWindowMinutes(id) or namedWindowMinutes(name)
+      if provider == "commandcode" and id == "credits" then minutes = windowMinutes.monthly end
+      ordered[#ordered + 1] = { quota = quota, minutes = minutes or math.huge, index = index }
+    end
+  end
+  table.sort(ordered, function(left, right)
+    if left.minutes == right.minutes then return left.index < right.index end
+    return left.minutes < right.minutes
+  end)
+  for index, entry in ipairs(ordered) do
+    ordered[index] = entry.quota
+  end
+  return ordered
+end
+
 function M.provider_label(id)
   local text = tostring(id or ""):gsub("[%-_]", " ")
   text = text:gsub("(%a)([%w']*)", function(first, rest)
@@ -90,7 +142,11 @@ function M.parse_iso_epoch(value)
 end
 
 function M.ago_bucket(iso, nowEpoch)
-  local epoch = M.parse_iso_epoch(iso)
+  return M.elapsed_bucket(M.parse_iso_epoch(iso), nowEpoch)
+end
+
+function M.elapsed_bucket(epoch, nowEpoch)
+  epoch = finite(epoch)
   if epoch == nil then return nil end
   local current = finite(nowEpoch)
   if current == nil then current = os.time() end

@@ -47,12 +47,14 @@ entries = {
 }
 assert entries["service"] == [("service", "service.luau")]
 assert entries["widget"] == [("widget", "widget.luau")]
-assert entries["panel"] == [("panel", "panel.luau")]
+assert entries["panel"] == [("panel", "panel.luau"), ("dismissible-panel", "panel.luau")]
+assert manifest["panel"][0]["dismiss_on_outside_click"] is False
+assert manifest["panel"][1]["dismiss_on_outside_click"] is True
 
 settings = {setting["key"]: setting for setting in manifest["setting"]}
 assert set(settings) == {
     "auth_mode", "base_url", "remember_password", "cli_token_path",
-    "refresh_seconds", "show_model_label", "busy_hold_seconds",
+    "refresh_seconds", "show_model_label", "busy_hold_seconds", "close_on_outside_click",
 }
 
 auth_mode = settings["auth_mode"]
@@ -85,6 +87,9 @@ show_model = settings["show_model_label"]
 assert show_model["type"] == "bool"
 assert show_model["default"] is True
 
+assert settings["close_on_outside_click"]["type"] == "bool"
+assert settings["close_on_outside_click"]["default"] is False
+
 busy_hold = settings["busy_hold_seconds"]
 assert busy_hold["type"] == "int"
 assert busy_hold["default"] == 12
@@ -112,7 +117,6 @@ required_translation_keys = (
     "panel.sign_in",
     "panel.signing_in",
     "panel.password_required",
-    "panel.update_password",
     "panel.update_password_title",
     "panel.update_password_hint",
     "panel.update_password_label",
@@ -174,6 +178,7 @@ required_translation_keys = (
     "panel.refresh",
     "panel.logout",
     "panel.updated_at",
+    "panel.not_updated_yet",
     "tab.activity",
     "tab.models",
     "tab.quotas",

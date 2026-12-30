@@ -39,3 +39,9 @@ token configured, a first fetch pending, or a first fetch that failed. It never
 represents zero credits.
 
 _Avoid_: empty state, null state, dash.
+
+## Quota Window
+
+The period over which a provider measures an account's usage against a limit.
+Providers may call it Rolling, Session, Weekly, Monthly, or Credits. One
+account can have several Quota Windows at once.

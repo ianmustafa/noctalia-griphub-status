@@ -809,18 +809,23 @@ UI or published state and no secrets are written to disk for this mode.
   shows the compact global outage label. The last model remains in the tooltip
   and panel. Right-click opens the 9Router dashboard, middle-click requests a
   refresh, and left-click toggles the panel. Turning off **Show model name in
-  bar** keeps the glyph-only pill with the full tooltip.
+  bar** keeps the glyph-only pill with the full tooltip. Enable **Close on
+  outside click** to dismiss the popup by clicking elsewhere (off by default).
 - **Panel tabs**: **Activity** has the live hero status, Overview totals with a
   `today`, `24h`, `7d`, `30d`, `60d` period selector, active in-flight requests,
-  recent requests and Open dashboard / Refresh / Log out controls. **Models**
+  and recent requests. **Models**
   shows per-period model usage with tokens, requests, cost and last-used time.
   **Quota Tracker** shows active provider connections in dashboard order with
   Antigravity aggregation, progress bars, remaining percentages, used/total
   detail, reset countdowns, unlimited quotas and a provider filter when more
-  than one provider is connected.
+  than one provider is connected. Each account shows its shortest quota windows
+  first. All tabs share a fixed footer with the last update time, a clickable
+  9Router URL, and **Log out**. Refresh is beside the tabs.
 - **IPC**: `panel-toggle ianmustafa/9router-observer:panel` toggles the panel.
   `noctalia msg plugin ianmustafa/9router-observer:panel all set-tab models`
-  (also `activity`, `quotas`, `next-tab`, `prev-tab`) switches tabs.
+  (also `activity`, `quotas`, `next-tab`, `prev-tab`) switches tabs. If **Close
+  on outside click** is enabled, replace `:panel` with `:dismissible-panel` in
+  both commands.
   `noctalia msg plugin ianmustafa/9router-observer:service all refresh`
   refreshes data, and `open-dashboard` or `logout` work on the service entry.
 - **Unavailable versus zero**: values that have not been fetched yet are shown

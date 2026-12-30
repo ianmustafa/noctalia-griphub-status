@@ -55,6 +55,7 @@ local selected_tab = "activity"
 local selected_overview_period = "today"
 local selected_models_period = "today"
 local selected_provider_filter = "all"
+local lastFooterTimestamp
 
 local function currentBaseUrl()
   return type(status.base_url) == "string" and status.base_url or ""
@@ -210,10 +211,13 @@ local function sendCommand(command)
   noctalia.state.set(COMMAND_KEY, command)
 end
 
+local function dashboardBaseUrl()
+  local base = currentBaseUrl()
+  return base ~= "" and base or DEFAULT_BASE_URL
+end
+
 local function openDashboard()
-  local base = status.base_url
-  if type(base) ~= "string" or base == "" then base = DEFAULT_BASE_URL end
-  noctalia.runAsync({ "xdg-open", base .. "/dashboard/usage" })
+  noctalia.runAsync({ "xdg-open", dashboardBaseUrl() .. "/dashboard/usage" })
 end
 
 local function refreshData()
@@ -264,7 +268,6 @@ local function renderHeader()
   local actions = {}
   if overall == "connected" and status.auth_mode ~= "cli_token" then
     actions[#actions + 1] = ui.button({
-      text = tr("panel.update_password"),
       variant = "ghost",
       glyph = "lock",
       glyphSize = 13,
@@ -376,15 +379,31 @@ local function renderTabs()
   })
 end
 
-local function renderFooter(includeLogout)
-  local buttons = {
-    ui.button({ text = tr("panel.open_dashboard"), variant = "default", onClick = function() openDashboard() end }),
-    ui.button({ text = tr("panel.refresh"), variant = "ghost", glyph = "refresh", onClick = function() refreshData() end }),
-  }
-  if includeLogout then
-    buttons[#buttons + 1] = ui.button({ text = tr("panel.logout"), variant = "ghost", onClick = function() logout() end })
-  end
-  return ui.row({ align = "center", gap = 8 }, buttons)
+local function footerTimestamp()
+  local updated = math.max(tonumber(status.last_fetch_at) or 0,
+    tonumber(status.quotas_updated_at or status.quota_fetched_at) or 0)
+  local bucket = updated > 0 and Format.elapsed_bucket(updated, os.time()) or nil
+  if bucket == nil then return tr("panel.not_updated_yet") end
+  local key = bucket.count == nil and "time.just_now"
+    or ("time.full_" .. bucket.key .. (bucket.count == 1 and "_one" or ""))
+  return tr("panel.updated_at", {
+    time = noctalia.formatTime(noctalia.timeFormat(), updated),
+    ago = tr(key, { count = bucket.count }),
+  })
+end
+
+local function renderFooter()
+  lastFooterTimestamp = footerTimestamp()
+  local base = dashboardBaseUrl()
+  return ui.column({ key = "observer-footer", gap = 4 }, {
+    ui.separator({}),
+    ui.row({ align = "center", justify = "space_between", gap = 8 }, {
+      ui.label({ text = lastFooterTimestamp, fontSize = 11, color = "on_surface_variant" }),
+      ui.button({ text = tr("panel.logout"), variant = "ghost", controlSize = "sm", onClick = logout }),
+    }),
+    ui.button({ text = base, tooltip = tr("panel.open_dashboard") .. ": " .. base,
+      variant = "ghost", controlSize = "sm", onClick = openDashboard }),
+  })
 end
 
 local function statBox(label, value, color)
@@ -625,21 +644,6 @@ local function renderActivityView()
     end
   end
   items[#items + 1] = ui.column({ key = "activity-recent", gap = 6 }, recentChildren)
-  items[#items + 1] = ui.row({ key = "activity-footer", gap = 8, align = "center" }, {
-    ui.button({ text = tr("panel.open_dashboard"), variant = "default", onClick = function() openDashboard() end }),
-    ui.button({ text = tr("panel.refresh"), variant = "ghost", glyph = "refresh", onClick = function() refreshData() end }),
-    ui.button({ text = tr("panel.logout"), variant = "ghost", onClick = function() logout() end }),
-  })
-  if status.last_fetch_at ~= nil then
-    local clock = Format.format_clock(status.last_fetch_at)
-    if clock ~= nil then
-      items[#items + 1] = ui.label({
-        text = tr("panel.updated_at", { time = clock, url = tostring(status.base_url or "") }),
-        fontSize = 11,
-        color = "on_surface_variant",
-      })
-    end
-  end
   return items
 end
 
@@ -749,7 +753,6 @@ local function renderModelsView()
   end
 
   items[#items + 1] = ui.column({ key = "models-content", gap = 6 }, children)
-  items[#items + 1] = renderFooter(false)
   return items
 end
 
@@ -759,13 +762,6 @@ local function renderQuotasView()
 
   items[#items + 1] = ui.row({ key = "quotas-header", align = "center", justify = "space_between" }, {
     ui.label({ text = tr("panel.quota_tracker"), fontWeight = "bold", fontSize = 13, color = "on_surface" }),
-    ui.button({
-      text = tr("panel.refresh"),
-      glyph = "refresh",
-      glyphSize = 12,
-      variant = "ghost",
-      onClick = function() refreshData() end,
-    }),
   })
 
   if status.quotas_available ~= true then
@@ -780,7 +776,6 @@ local function renderQuotasView()
       ui.glyph({ name = "chart-donut", size = 28, color = "on_surface_variant" }),
       ui.label({ text = tr("panel.quotas_unavailable"), fontSize = 12, color = "on_surface_variant" }),
     })
-    items[#items + 1] = renderFooter(false)
     return items
   end
 
@@ -860,7 +855,7 @@ local function renderQuotasView()
             text = tr("panel.no_quotas"), fontSize = 11, color = "on_surface_variant",
           })
         else
-          for _, quota in ipairs(connection.quotas) do
+           for _, quota in ipairs(Format.ordered_quotas(connection.quotas, connection.provider)) do
             if type(quota) == "table" then
               local remaining = tonumber(quota.remaining_percentage)
               if remaining ~= nil then remaining = math.min(100, math.max(0, remaining)) end
@@ -948,7 +943,6 @@ local function renderQuotasView()
     end
   end
 
-  items[#items + 1] = renderFooter(false)
   return items
 end
 
@@ -1034,6 +1028,7 @@ function render()
       gap = 10,
       align = "stretch",
     }, viewItems)
+    content[#content + 1] = renderFooter()
   else
     content[#content + 1] = renderStatusCard()
     if status.auth_mode == "cli_token" then
@@ -1260,7 +1255,12 @@ function onOpen(_context)
   if type(savedTab) == "string" and VALID_TABS[savedTab] then selected_tab = savedTab end
   resetPasswordDraft()
   updatePasswordOpen = false
+  panel.setWantsSecondTicks(true)
   render()
+end
+
+function update()
+  if status.status == "connected" and footerTimestamp() ~= lastFooterTimestamp then render() end
 end
 
 function onClose()
