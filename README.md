@@ -41,7 +41,7 @@ noctalia msg plugins enable ianmustafa/griphub-status
 
 ## Tests
 
-Run from a plugin directory. Both suites are offline and need no credentials.
+Run from a plugin directory. All suites are offline and need no credentials.
 
 ```sh
 cd griphub-status
@@ -58,7 +58,9 @@ lua tests/observer_format_test.lua
 lua tests/observer_widget_test.lua
 lua tests/observer_panel_test.lua
 lua tests/auth_client_test.lua
+lua tests/login_handoff_test.lua
 lua tests/secret_store_test.lua
+lua tests/sha256_test.lua
 lua tests/service_wiring_test.lua
 lua tests/service_auth_wiring_test.lua
 lua tests/service_lookup_retry_test.lua

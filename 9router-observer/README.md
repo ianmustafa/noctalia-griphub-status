@@ -17,13 +17,17 @@ state or keyring entries.
   `/api/usage/stats?period=...` for period usage and model breakdowns,
   `/api/providers` plus `/api/usage/<connectionId>` for provider quotas.
   Older 9Router versions are best-effort only, not a release requirement.
-  Source and offline acceptance checks exist, and issue #33 records live
-  checks on Noctalia 5.8.0 / 9Router 0.6.5 over Tailscale. Those live checks
-  do not establish that all acceptance criteria passed: issue #33 remains
-  open with pending checks, including measured server-reachability-to-recovery
-  timing. The stream liveness and reconciliation details below follow the
-  documented 0.6.5 `: ping` heartbeat (25 s) and unnamed stats
-  snapshots, named `event: activity` frames, and REST usage/quota routes.
+  Source and offline acceptance checks exist, and issue #33 (closed) is the
+  acceptance verification record for live checks on Noctalia 5.8.0 /
+  9Router 0.6.5 over Tailscale. That record documents both verified behavior
+  and limitations, including recovery timings measured from Tailscale
+  reconnection or reconstructed from estimates/logs rather than independently
+  measured from server reachability. Later post-fix live smoke checks verified
+  connected password-update recovery and idle status without global
+  `Reconnecting` (see Recorded live checks). The stream liveness and
+  reconciliation details below follow the documented 0.6.5 `: ping` heartbeat
+  (25 s) and unnamed stats snapshots, named `event: activity` frames, and REST
+  usage/quota routes.
 - **Noctalia v5.4.0** or newer is required by `plugin_api = 43`. This is the
   target baseline, not a silent raise to API 47/48. Password input uses the
   panel's masked input and the optional keyring uses `secret-tool`, so no API 47
@@ -670,11 +674,14 @@ for the 9Router 0.6.5 25 s heartbeat and the one-minute fresh-status target afte
 
 ### Recorded live checks
 
-Issue #33 records live checks on a VPS over Tailscale with Noctalia 5.8.0 and
-9Router 0.6.5. They do not establish that all acceptance criteria passed:
-issue #33 remains open for remaining acceptance checks. Measured
-server-reachability-to-recovery timing against the one-minute target remains
-unmeasured/pending.
+Issue #33 (closed) is the acceptance verification record for live checks on a
+VPS over Tailscale with Noctalia 5.8.0 and 9Router 0.6.5. It documents both
+verified behavior and limitations: timings were measured from Tailscale
+reconnection or reconstructed from estimates/logs rather than from an
+independently verified server-reachability timestamp, and the injected 401,
+password-rotation, cold-boot and suspend/resume caveats below remain
+limitations of those specific runs. Later post-fix live smoke checks are
+recorded after the #33 runs.
 
 - **Suspend/resume.** After Tailscale/9Router reconnection and resuming a
   session, the bar, Activity and Models behaved correctly; request
@@ -689,17 +696,17 @@ unmeasured/pending.
   confirmed usage and quotas were current, with no manual refresh or Noctalia
   restart. An earlier test had a last-model outage-indicator issue; the retest
   covered that fix. The ~10 s was measured from Tailscale reconnection, not
-  independently verified server reachability, so this remains open pending
-  measured server-reachability-to-recovery timing and remaining acceptance
-  checks.
+  independently verified server reachability; the #33 record notes that
+  limitation.
 - **Password rotation.** After rotating the dashboard password, the existing
   Observer session stayed connected until the Observer service was
   hot-reloaded for a fix. After the hot reload, Observer displayed
   `Login needed`; entering the new password brought it back up. A Noctalia
   restart was not reported, and the existing session staying connected until hot
   reload does not demonstrate automatic session rejection. Session storage
-  persistence and usage/quotas/warnings were not verified; password rotation
-  and session recovery remain pending full verification.
+  persistence and usage/quotas/warnings were not verified in that run;
+  password rotation and session recovery were recorded there as not fully
+  verified.
 - **Cold boot.** After a reboot, Observer connected automatically without
   manual refresh or an additional Noctalia restart, and usage and quotas
   became current after recovery; the last active model was observed in the
@@ -723,6 +730,35 @@ unmeasured/pending.
   injected failure path, not natural expiry or server revocation; the ~14.8 s
   includes scheduled-poll wait rather than pure recovery, and does not by
   itself establish measured server-reachability-to-recovery timing.
+- **Connected password update (post-fix smoke check).** An earlier connected
+  update after a server-side password rotation stopped the old data session
+  but left statuses stuck `Stale`: the replacement callback exceeded
+  Noctalia's CPU budget before it could start the new login, and manual refresh
+  did not recover it. After the callback-budget and interruption fixes, a
+  connected **Update sign-in password** retry using the current valid password
+  (no second server-side rotation) completed. Both bar and panel briefly showed
+  `Stale` (~400 ms, user-observed and not logged) while the old data session
+  was replaced, then all statuses updated normally; logs showed no new Observer
+  or CPU-budget errors. This run verifies connected replacement with the
+  current valid password, not natural rejection of a live session after
+  server-side rotation.
+- **Idle status and single-account quota failure (post-fix smoke check).**
+  After the password-update retry, the bar later showed stuck `Reconnecting`
+  even after manual refresh, and the user reported it happened only while
+  idle. The activity stream was healthy; one Codex account's quota endpoint
+  returned 9Router 0.6.5's HTTP 200
+  `{ message: "Codex connected. Usage API temporarily unavailable (401)." }`
+  and Observer treated that single-account failure as a global reconnecting
+  condition. It appeared mainly while idle because active activity takes
+  priority on the bar. The fix keeps this response account-local and
+  retriable: previously fetched rows remain last-known and stale, a
+  never-fetched account remains unavailable, and that account retries with
+  paced backoff without setting global `Reconnecting` while activity, usage
+  and other quota accounts remain healthy. After hot reload the user confirmed
+  the bar no longer showed `Reconnecting` while idle. The reload cleared
+  in-memory quota history, so the affected account showed unavailable and
+  retries; the response does not establish that server-side reauthorization is
+  required.
 
 ## Authentication modes
 
