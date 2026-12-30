@@ -127,6 +127,10 @@ local function periodIsStale(period)
   return map[period] == "stale"
 end
 
+local function quotasUpdatedAt()
+  return status.quotas_updated_at or status.quota_fetched_at
+end
+
 local function staleMarker()
   return ui.label({
     text = tr("panel.stale"),
@@ -190,7 +194,7 @@ local function renderFreshnessBanner()
     children[#children + 1] = ui.label({
       text = withLastUpdated(
         tr("panel.quotas_stale", { reason = staleReason(status.quotas_reason) }),
-        status.quotas_updated_at or status.quota_fetched_at
+        quotasUpdatedAt()
       ),
       fontSize = 11,
       color = "on_surface",
@@ -381,7 +385,7 @@ end
 
 local function footerTimestamp()
   local updated = math.max(tonumber(status.last_fetch_at) or 0,
-    tonumber(status.quotas_updated_at or status.quota_fetched_at) or 0)
+    tonumber(quotasUpdatedAt()) or 0)
   local bucket = updated > 0 and Format.elapsed_bucket(updated, os.time()) or nil
   if bucket == nil then return tr("panel.not_updated_yet") end
   local key = bucket.count == nil and "time.just_now"
@@ -846,90 +850,89 @@ local function renderQuotasView()
         end
         cardChildren[#cardChildren + 1] = ui.row({ align = "center", gap = 6 }, headerItems)
 
+        local quotas = Format.ordered_quotas(connection.quotas, connection.provider)
         if connection.available ~= true then
           cardChildren[#cardChildren + 1] = ui.label({
             text = tr("panel.quota_account_unavailable"), fontSize = 11, color = "on_surface_variant",
           })
-        elseif type(connection.quotas) ~= "table" or #connection.quotas == 0 then
+        elseif #quotas == 0 then
           cardChildren[#cardChildren + 1] = ui.label({
             text = tr("panel.no_quotas"), fontSize = 11, color = "on_surface_variant",
           })
         else
-           for _, quota in ipairs(Format.ordered_quotas(connection.quotas, connection.provider)) do
-            if type(quota) == "table" then
-              local remaining = tonumber(quota.remaining_percentage)
-              if remaining ~= nil then remaining = math.min(100, math.max(0, remaining)) end
-              local dotColor = "primary"
-              if remaining == nil then
-                dotColor = "on_surface_variant"
-              elseif remaining < 20 then
-                dotColor = "error"
-              elseif remaining < 50 then
-                dotColor = "secondary"
+          for _, quota in ipairs(quotas) do
+            local remaining = tonumber(quota.remaining_percentage)
+            if remaining ~= nil then remaining = math.min(100, math.max(0, remaining)) end
+            local dotColor = "primary"
+            if remaining == nil then
+              dotColor = "on_surface_variant"
+            elseif remaining < 20 then
+              dotColor = "error"
+            elseif remaining < 50 then
+              dotColor = "secondary"
+            end
+            local resetLabel = ""
+            if type(quota.reset_at) == "string" and quota.reset_at ~= "" then
+              resetLabel = Format.format_countdown(quota.reset_at, os.time())
+            end
+            local rightMeta = {}
+            if quota.unlimited == true then
+              rightMeta[#rightMeta + 1] = ui.label({ text = tr("panel.unlimited"), fontSize = 10, color = "primary" })
+              if resetLabel ~= "" then
+                rightMeta[#rightMeta + 1] = ui.label({ text = "· " .. resetLabel, fontSize = 10, color = "on_surface_variant" })
               end
-              local resetLabel = ""
-              if type(quota.reset_at) == "string" and quota.reset_at ~= "" then
-                resetLabel = Format.format_countdown(quota.reset_at, os.time())
-              end
-              local rightMeta = {}
-              if quota.unlimited == true then
-                rightMeta[#rightMeta + 1] = ui.label({ text = tr("panel.unlimited"), fontSize = 10, color = "primary" })
-                if resetLabel ~= "" then
-                  rightMeta[#rightMeta + 1] = ui.label({ text = "· " .. resetLabel, fontSize = 10, color = "on_surface_variant" })
-                end
-              elseif remaining ~= nil then
-                rightMeta[#rightMeta + 1] = ui.label({
-                  text = string.format("%.0f%%", remaining),
-                  fontSize = 11,
-                  fontWeight = "bold",
-                  color = dotColor,
-                })
-              else
-                rightMeta[#rightMeta + 1] = ui.label({ text = tr("panel.unavailable"), fontSize = 10, color = "on_surface_variant" })
-              end
+            elseif remaining ~= nil then
+              rightMeta[#rightMeta + 1] = ui.label({
+                text = string.format("%.0f%%", remaining),
+                fontSize = 11,
+                fontWeight = "bold",
+                color = dotColor,
+              })
+            else
+              rightMeta[#rightMeta + 1] = ui.label({ text = tr("panel.unavailable"), fontSize = 10, color = "on_surface_variant" })
+            end
 
-              local quotaChildren = {
-                ui.row({ align = "center", justify = "space_between" }, {
-                  ui.row({ align = "center", gap = 5 }, {
-                    ui.glyph({ name = "circle-filled", size = 7, color = dotColor }),
-                    ui.label({ text = tostring(quota.display_name or quota.id or "Quota"), fontSize = 11, fontWeight = "bold", color = "on_surface" }),
-                  }),
-                  ui.row({ align = "center", gap = 4 }, rightMeta),
+            local quotaChildren = {
+              ui.row({ align = "center", justify = "space_between" }, {
+                ui.row({ align = "center", gap = 5 }, {
+                  ui.glyph({ name = "circle-filled", size = 7, color = dotColor }),
+                  ui.label({ text = tostring(quota.display_name or quota.id or "Quota"), fontSize = 11, fontWeight = "bold", color = "on_surface" }),
                 }),
-              }
-              if quota.unlimited ~= true and remaining ~= nil then
-                quotaChildren[#quotaChildren + 1] = ui.row({
-                  fill = "surface_container/0.5",
+                ui.row({ align = "center", gap = 4 }, rightMeta),
+              }),
+            }
+            if quota.unlimited ~= true and remaining ~= nil then
+              quotaChildren[#quotaChildren + 1] = ui.row({
+                fill = "surface_container/0.5",
+                radius = 3,
+                height = 5,
+              }, {
+                ui.row({
+                  fill = dotColor,
                   radius = 3,
                   height = 5,
-                }, {
-                  ui.row({
-                    fill = dotColor,
-                    radius = 3,
-                    height = 5,
-                    flexGrow = math.max(1, math.floor(remaining)),
-                  }),
-                  ui.row({
-                    height = 5,
-                    flexGrow = math.max(0, 100 - math.floor(remaining)),
-                  }),
-                })
-                local usedText = Format.format_quota_num(quota.used) or tr("panel.unavailable")
-                local totalText = Format.format_quota_num(quota.total) or tr("panel.unavailable")
-                local detailParts = {
-                  ui.label({
-                    text = tr("panel.quota_used", { used = usedText, total = totalText }),
-                    fontSize = 10,
-                    color = "on_surface_variant",
-                  }),
-                }
-                if resetLabel ~= "" then
-                  detailParts[#detailParts + 1] = ui.label({ text = resetLabel, fontSize = 10, color = "on_surface_variant" })
-                end
-                quotaChildren[#quotaChildren + 1] = ui.row({ align = "center", justify = "space_between", gap = 6 }, detailParts)
+                  flexGrow = math.max(1, math.floor(remaining)),
+                }),
+                ui.row({
+                  height = 5,
+                  flexGrow = math.max(0, 100 - math.floor(remaining)),
+                }),
+              })
+              local usedText = Format.format_quota_num(quota.used) or tr("panel.unavailable")
+              local totalText = Format.format_quota_num(quota.total) or tr("panel.unavailable")
+              local detailParts = {
+                ui.label({
+                  text = tr("panel.quota_used", { used = usedText, total = totalText }),
+                  fontSize = 10,
+                  color = "on_surface_variant",
+                }),
+              }
+              if resetLabel ~= "" then
+                detailParts[#detailParts + 1] = ui.label({ text = resetLabel, fontSize = 10, color = "on_surface_variant" })
               end
-              cardChildren[#cardChildren + 1] = ui.column({ gap = 4 }, quotaChildren)
+              quotaChildren[#quotaChildren + 1] = ui.row({ align = "center", justify = "space_between", gap = 6 }, detailParts)
             end
+            cardChildren[#cardChildren + 1] = ui.column({ gap = 4 }, quotaChildren)
           end
         end
         items[#items + 1] = ui.column({

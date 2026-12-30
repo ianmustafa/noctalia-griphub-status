@@ -78,7 +78,7 @@ end
 
 function M.ordered_quotas(quotas, provider)
   local ordered = {}
-  for index, quota in ipairs(quotas) do
+  for index, quota in ipairs(type(quotas) == "table" and quotas or {}) do
     if type(quota) == "table" then
       local id = tostring(quota.id or ""):lower()
       local name = tostring(quota.display_name or ""):lower()
