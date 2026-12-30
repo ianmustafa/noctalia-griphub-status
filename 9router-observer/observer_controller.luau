@@ -423,19 +423,22 @@ function M.new(adapters)
 
   local function drainSecretQueue(scope, queue)
     if queue.active then return end
-    local item = table.remove(queue.items, 1)
+    local item = queue.items[1]
     if item == nil then
       if secretQueues[scope] == queue then
         secretQueues[scope] = nil
       end
       return
     end
+    queue.activeItem = item
+    queue.activeItemDispatched = false
     queue.active = true
-    local completed = false
+    table.remove(queue.items, 1)
+    local accounted = false
+    local finalized = false
     local cancel = nil
     local function complete(result, accepted, skipped, reason)
-      if completed then return end
-      completed = true
+      if finalized then return end
       if item.op ~= nil and cancel ~= nil and item.op.cancelQueue == cancel then
         item.op.cancelQueue = nil
       end
@@ -445,17 +448,27 @@ function M.new(adapters)
       local callback = item.onComplete
       item.onComplete = nil
       item.secret = nil
-      if item.kind == "erase" then decPendingErase(scope) end
+      if not accounted then
+        accounted = true
+        if item.kind == "erase" then decPendingErase(scope) end
+      end
       local ok, err = true, nil
       if type(callback) == "function" then
         ok, err = pcall(callback, result, accepted, skipped, reason)
       end
-      queue.active = false
-      drainSecretQueue(scope, queue)
+      if queue.activeItem == item then
+        queue.active = false
+        queue.activeItem = nil
+        queue.activeItemDispatched = nil
+      end
+      if not finalized then
+        drainSecretQueue(scope, queue)
+        finalized = true
+      end
       if not ok then error(err, 0) end
     end
     cancel = function()
-      if completed then return end
+      if finalized then return end
       complete({ ok = false }, false, true, "cancelled")
     end
     if type(item.shouldSkip) == "function" then
@@ -487,21 +500,24 @@ function M.new(adapters)
       if item.kind == "store" then
         local storeSecret = item.secret
         item.secret = nil
+        queue.activeItemDispatched = true
         accepted = callSecret("store", scope, storeSecret, function(result)
           complete(result, true)
         end)
       elseif item.kind == "load" then
+        queue.activeItemDispatched = true
         accepted = callSecret("load", scope, function(result)
           settlePhysical()
           complete(result, true)
         end)
       else
+        queue.activeItemDispatched = true
         accepted = callSecret("erase", scope, function(result)
           complete(result, true)
         end)
       end
     end)
-    if (not ok or accepted == false) and not completed then
+    if (not ok or accepted == false) and not finalized then
       settlePhysical()
       complete({ ok = false }, false)
     end
@@ -524,20 +540,41 @@ function M.new(adapters)
 
   local function pumpSecretQueue(scope)
     local queue = secretQueues[scope]
-    if queue ~= nil and not queue.active and #queue.items > 0 then
+    if queue == nil then return end
+    if queue.active then
+      if queue.activeItem ~= nil and queue.activeItemDispatched ~= true then
+        local item = queue.activeItem
+        if queue.items[1] ~= item then
+          table.insert(queue.items, 1, item)
+        end
+        queue.activeItem = nil
+        queue.activeItemDispatched = nil
+        queue.active = false
+      else
+        return
+      end
+    end
+    if #queue.items > 0 then
       drainSecretQueue(scope, queue)
     end
   end
 
   local function processPendingTimeoutCancels()
     local firstErr = nil
-    while #pendingTimeoutCancels > 0 do
-      local cancel = pendingTimeoutCancels[1]
-      if type(cancel) == "function" then
+    local index = 1
+    while index <= #pendingTimeoutCancels do
+      local cancel = pendingTimeoutCancels[index]
+      if type(cancel) ~= "function" then
+        table.remove(pendingTimeoutCancels, index)
+      else
         local ok, err = pcall(cancel)
-        if not ok and firstErr == nil then firstErr = err end
+        if ok then
+          table.remove(pendingTimeoutCancels, index)
+        else
+          if firstErr == nil then firstErr = err end
+          index = index + 1
+        end
       end
-      table.remove(pendingTimeoutCancels, 1)
     end
     return firstErr
   end
@@ -618,6 +655,7 @@ function M.new(adapters)
     pendingAuthRestartExplicit = false,
     replacementGuardPending = false,
     replacementAttemptToken = nil,
+    loginContinuationSeq = 0,
     active_auth_ops = {},
     active_auth_count = 0,
     unconfirmed_auth_ops = {},
@@ -985,6 +1023,7 @@ function M.new(adapters)
     if self.currentPassword ~= pending.password then return end
     self.loginInFlight = false
     self.loginInFlightManual = false
+    self.loginContinuationSeq = self.loginContinuationSeq + 1
     self:startLogin(pending.password, self.generation, pending.manual, pending.explicit == true)
   end
 
@@ -1069,26 +1108,29 @@ function M.new(adapters)
     local current = self:now()
     local ops = {}
     for op in pairs(self.active_auth_ops) do ops[#ops + 1] = op end
-    local expired = false
+    local expiredOps = {}
     local currentSecretTimedOut = false
     for _, op in ipairs(ops) do
       if op.startedAt ~= nil and current - op.startedAt > authOpTimeout(op) then
+        expiredOps[#expiredOps + 1] = op
         if self.pendingSecretOp == op then currentSecretTimedOut = true end
-        if type(op.cancelQueue) == "function" then
-          pendingTimeoutCancels[#pendingTimeoutCancels + 1] = op.cancelQueue
-          op.cancelQueue = nil
-        end
-        if op.inFlight then self:holdUnconfirmedAuthOp(op) end
-        self:finishAuthOp(op)
-        expired = true
       end
     end
     local timedOutLookup = currentSecretTimedOut and self.status == "connecting"
       and not self.loginInFlight and self.pendingAuthAt == nil
     if timedOutLookup then
-      self.pendingAuthAt = nil
       self.lookupRetry = true
-      self:scheduleRetry()
+      if self.retry_at == nil then self:scheduleRetry() end
+      self.pendingAuthAt = nil
+    end
+    local expired = #expiredOps > 0
+    for _, op in ipairs(expiredOps) do
+      if type(op.cancelQueue) == "function" then
+        pendingTimeoutCancels[#pendingTimeoutCancels + 1] = op.cancelQueue
+        op.cancelQueue = nil
+      end
+      if op.inFlight then self:holdUnconfirmedAuthOp(op) end
+      self:finishAuthOp(op)
     end
     local cancelErr = processPendingTimeoutCancels()
     local publishOk, publishErr = true, nil
@@ -2146,12 +2188,16 @@ function M.new(adapters)
       local attemptToken = self.replacementAttemptToken
       clearUnqueuedFallbackErase(self.base_url)
       local pendingEraseToken = guardFallbackEraseTokens[self.base_url]
+      local continuationSeq = self.loginContinuationSeq
       if pendingEraseToken ~= nil and attemptToken ~= nil
         and pendingEraseToken == attemptToken then
         if hasQueuedFallbackErase(self.base_url, attemptToken) then
           pumpSecretQueue(self.base_url)
           pendingEraseToken = guardFallbackEraseTokens[self.base_url]
         end
+      end
+      if self.loginContinuationSeq ~= continuationSeq then
+        return
       end
       if pendingEraseToken ~= nil and attemptToken ~= nil
         and pendingEraseToken == attemptToken then
@@ -2216,6 +2262,12 @@ function M.new(adapters)
           return
         end
         self.pendingSecretOp = op
+        local loadGeneration = generation
+        local loadEpoch = self.credential_epoch
+        local loadScope = self.base_url
+        local function lookupOwned()
+          return loadGeneration == self.generation and loadEpoch == self.credential_epoch
+        end
         local function failLookup()
           self.remembered = false
           self.storage_status = "failed"
@@ -2226,7 +2278,7 @@ function M.new(adapters)
         end
         local function onLoaded(result)
           self:finishAuthOp(op)
-          if generation ~= self.generation then
+          if not lookupOwned() then
             self:maybeRunPendingAuthOp()
             return
           end
@@ -2249,8 +2301,6 @@ function M.new(adapters)
           end
           failLookup()
         end
-        local loadGeneration = generation
-        local loadScope = self.base_url
         local function recheckDurableGuardsAtDispatch()
           if tombstoneState(loadScope) ~= "absent" then
             failedEraseScopes[loadScope] = true
@@ -2262,7 +2312,7 @@ function M.new(adapters)
         enqueueSecretOp("load", loadScope, nil, function(result, accepted, skipped)
           if skipped then
             self:finishAuthOp(op)
-            if loadGeneration == self.generation and storageBlocked(loadScope) then
+            if lookupOwned() and storageBlocked(loadScope) then
               self.storage_status = "failed"
               local eraseGuard = failedEraseScopes[loadScope] == true
               local saveGuard = failedSaveScopes[loadScope] == true
@@ -2275,14 +2325,14 @@ function M.new(adapters)
             end
             return
           end
-          if op.finished or loadGeneration ~= self.generation then
+          if op.finished or not lookupOwned() then
             self:finishAuthOp(op)
             self:maybeRunPendingAuthOp()
             return
           end
           if accepted == false then
             self:finishAuthOp(op)
-            if loadGeneration == self.generation then
+            if lookupOwned() then
               failLookup()
             end
             self:maybeRunPendingAuthOp()
@@ -2292,7 +2342,7 @@ function M.new(adapters)
         end, {
           op = op,
           shouldSkip = function()
-            if op.finished or loadGeneration ~= self.generation then return true end
+            if op.finished or not lookupOwned() then return true end
             recheckDurableGuardsAtDispatch()
             return storageBlocked(loadScope)
           end,
@@ -2435,9 +2485,13 @@ function M.new(adapters)
     local attemptToken = self.replacementAttemptToken
     clearUnqueuedFallbackErase(scope)
     local pendingEraseToken = guardFallbackEraseTokens[scope]
+    local continuationSeq = self.loginContinuationSeq
     if hasQueuedFallbackErase(scope, attemptToken) then
       pumpSecretQueue(scope)
       pendingEraseToken = guardFallbackEraseTokens[scope]
+    end
+    if self.loginContinuationSeq ~= continuationSeq then
+      return true
     end
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()

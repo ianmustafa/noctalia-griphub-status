@@ -2216,6 +2216,304 @@ do
   assertSecretsAbsent(h.emits, { "lookup-cancel-secret" }, "lookup cancellation emits")
 end
 
+-- 20z. A late remembered-lookup callback cannot override a replacement that
+-- installed its attempt state before generation commit was interrupted.
+do
+  local loadCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "late lookup ownership initial lookup active")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local loginLine, resumeLine, generationLine = nil, nil, nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("function self:login(password)", 1, true) then
+      loginLine = lineNumber
+    elseif loginLine ~= nil and line:find("function self:resumeReplacementAttempt()", 1, true) then
+      resumeLine = lineNumber
+    elseif loginLine ~= nil and resumeLine == nil
+      and line:find("self.generation = self.generation + 1", 1, true) then
+      generationLine = lineNumber
+    end
+  end
+  assertTrue(generationLine ~= nil, "late lookup ownership generation line located")
+  local injected = false
+  debug.sethook(function(_, line)
+    if not injected and line == generationLine then
+      injected = true
+      error("injected abort at generation commit")
+    end
+  end, "l")
+  local ok = pcall(function() h.controller:login("late-lookup-new-secret") end)
+  debug.sethook()
+  assertEqual(ok, false, "late lookup ownership commit abort propagates")
+  loadCalls[1].callback({ ok = true, secret = "late-lookup-old-secret" })
+  assertEqual(#h.loginCalls, 0, "late lookup callback cannot dispatch old password")
+  h.setNow(136)
+  h.controller:update()
+  assertEqual(h.controller:getState().status, "connection_error", "late lookup replacement timeout recovers")
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 1, "late lookup rejection recovers new attempt")
+  assertEqual(h.loginCalls[1].password, "late-lookup-new-secret",
+    "late lookup rejection keeps new password")
+  assertEqual(replacementMarkerCount(h.files), 1, "late lookup rejection persists new marker")
+  assertSecretsAbsent(h.emits, { "late-lookup-old-secret", "late-lookup-new-secret" },
+    "late lookup ownership emits")
+end
+
+-- 20aa. Same-server init pumping a synchronous fallback erase must notice the
+-- finished continuation and not start the pending login twice.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local writeAllowed = false
+  local readError = false
+  local eraseCalls = 0
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-init-pump-duplicate-test",
+    writeFile = function(path, content)
+      if not writeAllowed then return false end
+      files[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if readError then error("raw-init-pump-read-error") end
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "init-pump-old-secret" },
+    eraseHandler = function(_, callback)
+      eraseCalls = eraseCalls + 1
+      callback({ ok = true })
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=init-pump-old-cookie" })
+  readError = true
+  assertTrue(h.controller:login("init-pump-new-secret"), "init pump replacement starts")
+  assertEqual(#h.loginCalls, 1, "init pump replacement gated with marker retry")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local enqueueStart, drainLine = nil, nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("local function enqueueSecretOp(", 1, true) then
+      enqueueStart = lineNumber
+    elseif enqueueStart ~= nil and line:find("local function invalidateQueuedStores(", 1, true) then
+      break
+    elseif enqueueStart ~= nil and line:find("drainSecretQueue(scope, queue)", 1, true) then
+      drainLine = lineNumber
+    end
+  end
+  assertTrue(drainLine ~= nil, "init pump enqueue drain fault line located")
+  readError = false
+  writeAllowed = false
+  local injected = false
+  debug.sethook(function(_, line)
+    if not injected and line == drainLine then
+      injected = true
+      error("injected abort before fallback erase drain")
+    end
+  end, "l")
+  h.setNow(102)
+  local ok = pcall(function() h.controller:update() end)
+  debug.sethook()
+  assertEqual(ok, false, "init pump enqueue abort propagates")
+  assertEqual(eraseCalls, 0, "init pump fallback erase remains idle after abort")
+  h.settings.refresh_seconds = 30
+  h.controller:onConfigChanged()
+  assertEqual(eraseCalls, 1, "same-server init pumps idle fallback erase")
+  assertEqual(#h.loginCalls, 2, "synchronous erase callback starts pending login only once")
+  assertEqual(h.loginCalls[2].password, "init-pump-new-secret", "pumped continuation keeps password")
+  assertSecretsAbsent(h.emits, {
+    "init-pump-old-secret", "init-pump-new-secret", "auth_token=init-pump-old-cookie",
+    "raw-init-pump-read-error",
+  }, "init pump duplicate emits")
+end
+
+-- 20ab. Draining must not lose a popped erase item if interrupted before the
+-- active flag is recorded; recovery pumps the still-reachable item.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local eraseCallbacks = {}
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-drain-pop-abort-test",
+    writeFile = function() return false end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "drain-pop-old-secret" },
+    eraseHandler = function(scope, callback)
+      eraseCallbacks[#eraseCallbacks + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=drain-pop-old-cookie" })
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local drainStart, activeLine = nil, nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("local function drainSecretQueue(", 1, true) then
+      drainStart = lineNumber
+    elseif drainStart ~= nil and line:find("local function clearUnqueuedFallbackErase(", 1, true) then
+      break
+    elseif drainStart ~= nil and line:find("queue.active = true", 1, true) then
+      activeLine = lineNumber
+    end
+  end
+  assertTrue(activeLine ~= nil, "drain active fault line located")
+  local injected = false
+  debug.sethook(function(_, line)
+    if not injected and line == activeLine then
+      injected = true
+      error("injected abort before queue active recorded")
+    end
+  end, "l")
+  local ok = pcall(function() h.controller:login("drain-pop-new-secret") end)
+  debug.sethook()
+  assertEqual(ok, false, "drain active abort propagates")
+  assertEqual(#eraseCallbacks, 0, "popped erase was not dispatched before abort")
+  h.setNow(136)
+  h.controller:update()
+  assertEqual(h.controller:getState().status, "connection_error", "drain active timeout recovers")
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#eraseCallbacks, 1, "recovery drains recoverable idle erase item")
+  assertEqual(#h.loginCalls, 1, "recovered erase keeps replacement gated")
+  eraseCallbacks[1].callback({ ok = true })
+  assertEqual(#h.loginCalls, 2, "recovered erase completion resumes replacement")
+  assertEqual(h.loginCalls[2].password, "drain-pop-new-secret", "drain recovery keeps new password")
+  assertSecretsAbsent(h.emits, { "drain-pop-old-secret", "drain-pop-new-secret" }, "drain active emits")
+end
+
+-- 20ac. A timeout cancellation interrupted inside completion stays persisted
+-- and can finalize on a later tick without wedging the secret queue.
+do
+  local loadCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "cancel-finalize initial lookup active")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local drainStart, releaseLine = nil, nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("local function drainSecretQueue(", 1, true) then
+      drainStart = lineNumber
+    elseif drainStart ~= nil and line:find("local function clearUnqueuedFallbackErase(", 1, true) then
+      break
+    elseif drainStart ~= nil and line:find("queue.active = false", 1, true) then
+      releaseLine = lineNumber
+    end
+  end
+  assertTrue(releaseLine ~= nil, "cancel finalize fault line located")
+  local injected = false
+  debug.sethook(function(_, line)
+    if not injected and line == releaseLine then
+      injected = true
+      error("injected abort before queue release")
+    end
+  end, "l")
+  h.setNow(113)
+  local ok = pcall(function() h.controller:update() end)
+  debug.sethook()
+  assertEqual(ok, false, "interrupted cancel completion propagates")
+  h.setNow(114)
+  h.controller:update()
+  h.setNow(115)
+  h.controller:update()
+  assertEqual(#loadCalls, 2, "persisted cancellation finalizes and lookup retries")
+  assertSecretsAbsent(h.emits, { "cancel-finalize-secret" }, "cancel finalize emits")
+end
+
+-- 20ad. Interruption after finishAuthOp but before scheduleRetry still arms a
+-- lookup timeout retry because retry is prepared before finishing auth ops.
+do
+  local loadCalls = {}
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "finish retry initial lookup active")
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local timeoutLine = nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("local timedOutLookup = currentSecretTimedOut", 1, true) then
+      timeoutLine = lineNumber
+      break
+    end
+  end
+  assertTrue(timeoutLine ~= nil, "finish retry fault line located")
+  local injected = false
+  debug.sethook(function(_, line)
+    if not injected and line == timeoutLine then
+      injected = true
+      error("injected abort after finish before retry arm")
+    end
+  end, "l")
+  h.setNow(113)
+  local ok = pcall(function() h.controller:update() end)
+  debug.sethook()
+  assertEqual(ok, false, "finish retry interruption propagates")
+  h.setNow(114)
+  h.controller:update()
+  h.setNow(115)
+  h.controller:update()
+  assertEqual(#loadCalls, 1, "timeout retry waits armed backoff after interruption")
+  h.setNow(116)
+  h.controller:update()
+  assertEqual(#loadCalls, 2, "timeout retry remains armed after finish interruption")
+  assertSecretsAbsent(h.emits, { "finish-retry-secret" }, "finish retry emits")
+end
+
 -- 21. Rotation with failed or pending storage keeps the session usable and the warning accurate.
 do
   local rotated = "rotated-secret-with-broken-keyring"

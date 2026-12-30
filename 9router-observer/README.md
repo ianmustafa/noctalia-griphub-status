@@ -233,12 +233,15 @@ disarms stale timers, installs its new password, unique attempt identity,
 recovery watchdog, and ownership state as one commit, and increments its
 generation only after that state is installed, before any interruptible
 teardown or guard work; older pending replacement records are invalidated at
-acceptance and ownership is checked before resuming. Resuming reuses only that
-attempt's token and awaits any outstanding fallback erase so its completion is
-recorded before a 403 fallback decision. Fallback erase reservations track
-whether an erase was actually enqueued versus merely reserved, clearing
-phantom reservations on recovery, pumping registered idle queues, and
-executing queued fallback erases normally. Marker
+acceptance and ownership is checked before resuming. Remembered-lookup
+callbacks also validate credential-epoch ownership independently of generation,
+so an interrupted pre-increment commit cannot be overridden by an old lookup.
+Resuming reuses only that attempt's token and awaits any outstanding fallback
+erase so its completion is recorded before a 403 fallback decision. Fallback
+erase reservations track whether an erase was actually enqueued versus merely
+reserved, clearing phantom reservations on recovery, pumping registered idle
+queues, rechecking whether a synchronous erase completion already consumed the
+login continuation, and executing queued fallback erases normally. Marker
 persistence confirms marker presence or retries once after an interrupted
 write, only falls back to erasing the old entry when absence is confirmed, and
 treats unreadable marker state as fail-closed without destructive erasure;
@@ -251,16 +254,20 @@ guards across reload and restart. Secret-queue completion settles item and
 accounting state independently while keeping the queue registered and active
 through its callback, so reentrant operations queue safely, an aborted callback
 cannot wedge work, and queue removal only matches the registered queue
-identity. Timeout processing schedules its paced retry and records timed-out
-queued cancellations durably across ticks, executing them before publishing the
-timed-out state, so a publication/cancellation interrupt cannot disable
-automatic recovery or wedge the secret queue; injected aborts during
+identity. Draining keeps the item registered/reachable until active dispatch
+ownership is recorded, and an interrupted pre-dispatch drain can be pumped
+again from recovery without losing the item. Timeout processing scans expired
+operations, arms its paced retry before finishing auth operations, and records
+timed-out queued cancellations durably until their cancellations demonstrably
+settle across ticks; cancellation completion is resumable and publication
+happens after cancellation, so a publication/cancellation interrupt cannot
+disable automatic recovery or wedge the secret queue; injected aborts during
 guard/publication are recovered by updates while keeping the transition within
 the host's callback CPU budget. The host may still interrupt between individual
-Lua instructions inside a pure commit block; ordering makes all interruption
-points fail safe rather than claiming instruction-level atomicity. The initial
-digest and CLI-token hashing use the inlined `bit32` SHA-256 path where
-available.
+Lua instructions inside pure commit/cleanup blocks; ordering and persisted
+obligations make interruption points recoverable rather than claiming
+instruction-level atomicity. The initial digest and CLI-token hashing use the
+inlined `bit32` SHA-256 path where available.
 An HTTP 403 login response is classified separately as a 9Router tunnel/SSO or
 password-policy denial rather than a wrong-password rejection; it preserves
 the stored/remembered credential without erasing it while showing the policy
