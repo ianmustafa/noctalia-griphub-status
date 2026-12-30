@@ -312,6 +312,7 @@ function M.new(adapters)
   local pendingReplacementLogins = {}
   local guardFallbackEraseTokens = {}
   local guardFallbackEraseQueued = {}
+  local pendingTimeoutCancels = {}
   local pendingEraseCounts = {}
   local rateLimitedUntil = {}
   local rateLimitReason = {}
@@ -519,6 +520,26 @@ function M.new(adapters)
     return guardFallbackEraseQueued[scope] == true
       and guardFallbackEraseTokens[scope] ~= nil
       and (token == nil or guardFallbackEraseTokens[scope] == token)
+  end
+
+  local function pumpSecretQueue(scope)
+    local queue = secretQueues[scope]
+    if queue ~= nil and not queue.active and #queue.items > 0 then
+      drainSecretQueue(scope, queue)
+    end
+  end
+
+  local function processPendingTimeoutCancels()
+    local firstErr = nil
+    while #pendingTimeoutCancels > 0 do
+      local cancel = pendingTimeoutCancels[1]
+      if type(cancel) == "function" then
+        local ok, err = pcall(cancel)
+        if not ok and firstErr == nil then firstErr = err end
+      end
+      table.remove(pendingTimeoutCancels, 1)
+    end
+    return firstErr
   end
 
   local function enqueueSecretOp(kind, scope, secret, onComplete, options)
@@ -1050,12 +1071,11 @@ function M.new(adapters)
     for op in pairs(self.active_auth_ops) do ops[#ops + 1] = op end
     local expired = false
     local currentSecretTimedOut = false
-    local queueCancels = {}
     for _, op in ipairs(ops) do
       if op.startedAt ~= nil and current - op.startedAt > authOpTimeout(op) then
         if self.pendingSecretOp == op then currentSecretTimedOut = true end
         if type(op.cancelQueue) == "function" then
-          queueCancels[#queueCancels + 1] = op.cancelQueue
+          pendingTimeoutCancels[#pendingTimeoutCancels + 1] = op.cancelQueue
           op.cancelQueue = nil
         end
         if op.inFlight then self:holdUnconfirmedAuthOp(op) end
@@ -1070,21 +1090,14 @@ function M.new(adapters)
       self.lookupRetry = true
       self:scheduleRetry()
     end
-    local cancelOk, cancelErr = true, nil
-    for _, cancel in ipairs(queueCancels) do
-      local ok, err = pcall(cancel)
-      if not ok and cancelOk then
-        cancelOk = false
-        cancelErr = err
-      end
-    end
+    local cancelErr = processPendingTimeoutCancels()
     local publishOk, publishErr = true, nil
     if timedOutLookup then
       publishOk, publishErr = pcall(function()
         self:setState("storage_error", "Remembered password lookup timed out")
       end)
     end
-    if not cancelOk then error(cancelErr, 0) end
+    if cancelErr ~= nil then error(cancelErr, 0) end
     if not publishOk then error(publishErr, 0) end
     return expired
   end
@@ -2135,6 +2148,13 @@ function M.new(adapters)
       local pendingEraseToken = guardFallbackEraseTokens[self.base_url]
       if pendingEraseToken ~= nil and attemptToken ~= nil
         and pendingEraseToken == attemptToken then
+        if hasQueuedFallbackErase(self.base_url, attemptToken) then
+          pumpSecretQueue(self.base_url)
+          pendingEraseToken = guardFallbackEraseTokens[self.base_url]
+        end
+      end
+      if pendingEraseToken ~= nil and attemptToken ~= nil
+        and pendingEraseToken == attemptToken then
         self.replacementGuardPending = false
         pendingReplacementLogins[self.base_url] = {
           password = self.currentPassword,
@@ -2317,6 +2337,10 @@ function M.new(adapters)
     -- Install the new password, attempt identity, and recovery state before
     -- any interruptible teardown/guard work so an abort can never leave the
     -- previous password reachable through a stale timer.
+    -- Disarm stale attempt timers and install the new password, attempt
+    -- identity, and recovery watchdog as one ownership commit before any
+    -- interruptible teardown or guard work. Generation increments last.
+    self:clearRetry()
     local attemptNow = self:now()
     local previousCredential = nil
     if self.credentialStored == true and self.remembered == true
@@ -2341,8 +2365,6 @@ function M.new(adapters)
     rejectedTrialReasons[self.base_url] = nil
     self.loginInFlightManual = false
     self.preLoginCredential = previousCredential
-    self.generation = self.generation + 1
-    local generation = self.generation
     self.currentPassword = password
     self.currentPasswordManual = true
     self.credentialStored = false
@@ -2364,7 +2386,6 @@ function M.new(adapters)
     self.pendingAuthRestartExplicit = false
     self.pendingAuthOp = nil
     self.pendingSecretOp = nil
-    self:clearRetry()
     self.replacementGuardPending = true
     self.pendingAuthAt = attemptNow
     local attemptToken = bumpReplacementToken(self.base_url)
@@ -2373,8 +2394,10 @@ function M.new(adapters)
     if self.preLoginCredential ~= nil then
       self.preLoginCredential.token = attemptToken
     end
+    self.generation = self.generation + 1
+    local generation = self.generation
 
-    -- Interruptible teardown happens only after password/recovery install.
+    -- Interruptible teardown happens only after the attempt commit.
     self.sessionCookie = nil
     self:dropQueuedSecretLoads()
     self:stopDataSession(true)
@@ -2412,6 +2435,10 @@ function M.new(adapters)
     local attemptToken = self.replacementAttemptToken
     clearUnqueuedFallbackErase(scope)
     local pendingEraseToken = guardFallbackEraseTokens[scope]
+    if hasQueuedFallbackErase(scope, attemptToken) then
+      pumpSecretQueue(scope)
+      pendingEraseToken = guardFallbackEraseTokens[scope]
+    end
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
     local generation = self.generation
@@ -2576,6 +2603,7 @@ function M.new(adapters)
 
   function self:tick()
     self:expireStaleAuthOps()
+    pumpSecretQueue(self.base_url)
     if self:maybeRunPendingAuthOp() then return true end
     if self:expireStalledAuth() then return false end
     if self.loginInFlight then return false end

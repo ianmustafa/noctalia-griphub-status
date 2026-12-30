@@ -229,14 +229,16 @@ publish that clears active requests and busy state. Same-server configuration
 reloads honor an unfinished replacement guard and resume the original attempt
 with its 403 policy-denial fallback intact; wake/manual refresh prioritizes an
 unfinished replacement even from the unconfigured screen. A replacement
-installs its new password, unique attempt identity, recovery watchdog, and
-cleared stale timers before any interruptible teardown or guard work,
-invalidates older pending replacement records at acceptance, and checks
-attempt-token ownership before resuming; resuming reuses only that attempt's
-token and awaits any outstanding fallback erase so its completion is recorded
-before a 403 fallback decision. Fallback erase reservations track whether an
-erase was actually enqueued versus merely reserved, clearing phantom
-reservations on recovery and executing queued fallback erases normally. Marker
+disarms stale timers, installs its new password, unique attempt identity,
+recovery watchdog, and ownership state as one commit, and increments its
+generation only after that state is installed, before any interruptible
+teardown or guard work; older pending replacement records are invalidated at
+acceptance and ownership is checked before resuming. Resuming reuses only that
+attempt's token and awaits any outstanding fallback erase so its completion is
+recorded before a 403 fallback decision. Fallback erase reservations track
+whether an erase was actually enqueued versus merely reserved, clearing
+phantom reservations on recovery, pumping registered idle queues, and
+executing queued fallback erases normally. Marker
 persistence confirms marker presence or retries once after an interrupted
 write, only falls back to erasing the old entry when absence is confirmed, and
 treats unreadable marker state as fail-closed without destructive erasure;
@@ -249,12 +251,16 @@ guards across reload and restart. Secret-queue completion settles item and
 accounting state independently while keeping the queue registered and active
 through its callback, so reentrant operations queue safely, an aborted callback
 cannot wedge work, and queue removal only matches the registered queue
-identity. Timeout processing schedules its paced retry and cancels timed-out
-queued work before publishing the timed-out state, so a publication abort
-cannot disable automatic recovery or wedge the secret queue; injected aborts
-during guard/publication are recovered by updates while keeping the transition
-within the host's callback CPU budget. The initial digest and CLI-token hashing
-use the inlined `bit32` SHA-256 path where available.
+identity. Timeout processing schedules its paced retry and records timed-out
+queued cancellations durably across ticks, executing them before publishing the
+timed-out state, so a publication/cancellation interrupt cannot disable
+automatic recovery or wedge the secret queue; injected aborts during
+guard/publication are recovered by updates while keeping the transition within
+the host's callback CPU budget. The host may still interrupt between individual
+Lua instructions inside a pure commit block; ordering makes all interruption
+points fail safe rather than claiming instruction-level atomicity. The initial
+digest and CLI-token hashing use the inlined `bit32` SHA-256 path where
+available.
 An HTTP 403 login response is classified separately as a 9Router tunnel/SSO or
 password-policy denial rather than a wrong-password rejection; it preserves
 the stored/remembered credential without erasing it while showing the policy
