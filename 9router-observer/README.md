@@ -220,15 +220,19 @@ server scope, and leaves Monitor-derived settings untouched. A rejected update
 clears the stale stored credential and asks for correction instead of falling
 back to the old cookie or password. Server-scope marker digests are cached per
 runtime and the service reads the configured base URL without building a data
-snapshot. A connected password replacement arms watchdog recovery before
-publishing its `connecting` transition, and publishes that transition once
-before replacement-guard arming and login dispatch; silent data stop is opt-in
-only for transitions that immediately publish a replacement auth state, while
-service exit keeps the normal stop publish that clears active requests and busy
-state. An injected abort during publication is recovered by periodic updates
-(with retries re-arming the replacement guard), keeping the transition within
-the host's callback CPU budget. The initial digest and CLI-token hashing use
-the inlined `bit32` SHA-256 path where available.
+snapshot. A connected password replacement arms watchdog recovery before guard
+persistence and publication, persists its replacement guard before publishing
+the `connecting` transition, and publishes that transition once before login
+dispatch; silent data stop is opt-in only for transitions that immediately
+publish a replacement auth state, while service exit keeps the normal stop
+publish that clears active requests and busy state. Same-server configuration
+reloads honor an unfinished replacement guard and resume the original attempt
+with its 403 policy-denial fallback intact. Timeout processing schedules its
+paced retry before publishing the timed-out state, so a publication abort cannot
+disable automatic recovery; injected aborts during guard/publication are
+recovered by updates while keeping the transition within the host's callback
+CPU budget. The initial digest and CLI-token hashing use the inlined `bit32`
+SHA-256 path where available.
 An HTTP 403 login response is classified separately as a 9Router tunnel/SSO or
 password-policy denial rather than a wrong-password rejection; it preserves
 the stored/remembered credential without erasing it while showing the policy

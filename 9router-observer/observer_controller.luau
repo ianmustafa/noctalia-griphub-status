@@ -793,6 +793,9 @@ function M.new(adapters)
   function self:acceptReplacementGuard(scope)
     if type(scope) ~= "string" or scope == "" then return false, nil end
     local token = bumpReplacementToken(scope)
+    if type(self.preLoginCredential) == "table" and self.preLoginCredential.scope == scope then
+      self.preLoginCredential.token = token
+    end
     local settled = self:ensureSupersededGuard(scope, token)
     return settled, token
   end
@@ -1652,6 +1655,7 @@ function M.new(adapters)
     local previousForwardTrial = self.forwardTrial
     local previousLoginInFlightManual = self.loginInFlightManual == true
     local previousPendingAuthRestartExplicit = self.pendingAuthRestartExplicit == true
+    local previousReplacementGuardPending = self.replacementGuardPending == true
     local previousPendingReplacement = nil
     if previousBaseUrl ~= "" then
       previousPendingReplacement = pendingReplacementLogins[previousBaseUrl]
@@ -1864,6 +1868,11 @@ function M.new(adapters)
       and type(previousPassword) == "string" and previousPassword ~= ""
       and not safeStoredReload
       and not (previousWasForwardTrial and not self.remember_password)
+    local unfinishedReplacementGuard = previousReplacementGuardPending
+      and not serverChanged
+      and previousMode == "password" and mode == "password"
+      and previousBaseUrl ~= "" and previousBaseUrl == self.base_url
+      and type(previousPassword) == "string" and previousPassword ~= ""
     if sameServerPassword then
       self.currentPassword = previousPassword
       self.currentPasswordManual = previousManual == true
@@ -1924,6 +1933,12 @@ function M.new(adapters)
         self.storage_warning = nil
       end
       self:clearRetry()
+      if unfinishedReplacementGuard then
+        -- Repeat the original replacement attempt only after re-arming its
+        -- unfinished guard; preserve the carried 403 fallback and attempt.
+        self.replacementGuardPending = true
+        return self:resumeReplacementAttempt()
+      end
       local continuationExplicit = previousLoginInFlightManual
         or previousPendingAuthRestartExplicit
         or (type(previousPendingReplacement) == "table"
@@ -2147,9 +2162,10 @@ function M.new(adapters)
       self.storage_warning = nil
     end
     self.replacementGuardPending = true
-    -- Arm watchdog recovery and publish connecting before guard arm/dispatch.
+    -- Arm watchdog recovery before guard persistence and publication so an
+    -- abort in either remains recoverable through updates.
     self.pendingAuthAt = self:now()
-    self:setState("connecting", "Signing in")
+    -- Persist the replacement guard before publishing the accepted transition.
     local settled, guardToken = self:acceptReplacementGuard(self.base_url)
     self.replacementGuardPending = false
     if self.preLoginCredential ~= nil then
@@ -2157,11 +2173,55 @@ function M.new(adapters)
     end
     if settled then
       pendingReplacementLogins[self.base_url] = nil
+      self:setState("connecting", "Signing in")
       self:startLogin(password, generation, true, true, { connectingPublished = true })
     else
       pendingReplacementLogins[self.base_url] = {
         password = password,
         manual = true,
+        explicit = true,
+        token = guardToken,
+      }
+      self.loginInFlight = false
+      self.loginInFlightManual = false
+      self.pendingAuthAt = nil
+      self:waitForReplacementGuard()
+    end
+    return true
+  end
+
+  function self:resumeReplacementAttempt()
+    if self.auth_mode ~= "password" then return false end
+    if type(self.currentPassword) ~= "string" or self.currentPassword == "" then return false end
+    if self.base_url == "" or self.loginInFlight then return false end
+    self.generation = self.generation + 1
+    self:dropQueuedSecretLoads()
+    local generation = self.generation
+    self.sessionCookie = nil
+    self:stopDataSession(true)
+    self.loginInFlight = true
+    self.loginInFlightManual = false
+    self.pendingAuthRestart = false
+    self.pendingAuthRestartExplicit = false
+    self.pendingAuthOp = nil
+    self.pendingSecretOp = nil
+    self:clearRetry()
+    self.replacementGuardPending = true
+    self.pendingAuthAt = self:now()
+    local settled, guardToken = self:acceptReplacementGuard(self.base_url)
+    self.replacementGuardPending = false
+    if self.preLoginCredential ~= nil then
+      self.preLoginCredential.token = guardToken
+    end
+    if settled then
+      pendingReplacementLogins[self.base_url] = nil
+      self:setState("connecting", "Signing in")
+      self:startLogin(self.currentPassword, generation, self.currentPasswordManual == true, true,
+        { connectingPublished = true })
+    else
+      pendingReplacementLogins[self.base_url] = {
+        password = self.currentPassword,
+        manual = self.currentPasswordManual == true,
         explicit = true,
         token = guardToken,
       }
@@ -2198,7 +2258,7 @@ function M.new(adapters)
       self.pendingAuthRestart = false
       self.pendingAuthRestartExplicit = false
       if self.replacementGuardPending then
-        self:login(self.currentPassword)
+        self:resumeReplacementAttempt()
       else
         self:startLogin(self.currentPassword, self.generation, manual, explicit)
       end
@@ -2245,12 +2305,14 @@ function M.new(adapters)
     self.sessionCookie = nil
     self.generation = self.generation + 1
     self:dropQueuedSecretLoads()
+    -- Schedule retry before publishing so a publication abort cannot disable
+    -- the timed-out attempt's automatic recovery.
+    self:scheduleRetry()
     if self.auth_mode == "cli_token" then
       self:setState("connection_error", "CLI token check timed out")
     else
       self:setState("connection_error", "Login request timed out")
     end
-    self:scheduleRetry()
     return true
   end
 
@@ -2280,7 +2342,7 @@ function M.new(adapters)
       return false
     end
     if self.replacementGuardPending then
-      self:login(self.currentPassword)
+      self:resumeReplacementAttempt()
       return true
     end
     self.generation = self.generation + 1
@@ -2350,7 +2412,7 @@ function M.new(adapters)
     if self.auth_mode == "password" and self.status == "connection_error"
       and type(self.currentPassword) == "string" and self.currentPassword ~= "" then
       if self.replacementGuardPending then
-        self:login(self.currentPassword)
+        self:resumeReplacementAttempt()
         return true
       end
       self.generation = self.generation + 1

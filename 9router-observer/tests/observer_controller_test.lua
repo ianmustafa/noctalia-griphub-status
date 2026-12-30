@@ -30,6 +30,14 @@ local function assertSecretsAbsent(events, secrets, label)
   end
 end
 
+local function replacementMarkerCount(files)
+  local count = 0
+  for path in pairs(files) do
+    if type(path) == "string" and path:find(".superseded-", 1, true) then count = count + 1 end
+  end
+  return count
+end
+
 package.path = "./?.lua;./?.luau;" .. package.path
 package.preload["./sha256.luau"] = function() return dofile("sha256.luau") end
 package.preload["./auth_client.luau"] = function() return dofile("auth_client.luau") end
@@ -764,8 +772,8 @@ do
   assertSecretsAbsent(h.emits, { oldPassword, newPassword, "connected-old-cookie", "connected-new-cookie", "connected-renewed-cookie" }, "connected update state")
 end
 
--- 20c. A connected replacement arms watchdog recovery before publishing
--- connecting; an injected abort during publication does not leave it stuck.
+-- 20c. A connected replacement persists its replacement guard before
+-- publishing connecting; an injected publication abort does not leave it stuck.
 do
   local abortNextConnecting = false
   local h = newHarness({
@@ -779,24 +787,17 @@ do
       end
     end,
   })
-  local function markerCount()
-    local count = 0
-    for path in pairs(h.files) do
-      if path:find(".superseded-", 1, true) then count = count + 1 end
-    end
-    return count
-  end
   h.controller:start()
   h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=abort-recovery-old-cookie" })
   assertEqual(h.controller:getState().status, "connected", "abort recovery setup connected")
-  assertEqual(markerCount(), 0, "stored startup login writes no replacement guard")
+  assertEqual(replacementMarkerCount(h.files), 0, "stored startup login writes no replacement guard")
 
   abortNextConnecting = true
   local ok = pcall(function() h.controller:login("abort-recovery-new-secret") end)
   assertEqual(ok, false, "injected publication abort propagates")
-  assertEqual(h.emits[#h.emits].status, "connecting", "connecting state is published before guard arm/dispatch")
+  assertEqual(h.emits[#h.emits].status, "connecting", "connecting state is published before dispatch")
   assertEqual(h.emits[#h.emits].reason, "Signing in", "connecting publication uses signing-in reason")
-  assertEqual(markerCount(), 0, "guard marker is not armed before connecting publication")
+  assertEqual(replacementMarkerCount(h.files), 1, "replacement guard persists before publication abort")
   assertEqual(#h.loginCalls, 1, "aborted publication does not dispatch replacement login")
 
   h.setNow(135)
@@ -809,20 +810,221 @@ do
   assertEqual(timedOut.status, "connection_error", "armed watchdog recovers interrupted replacement")
   assertTrue(contains(timedOut.reason or "", "timed out"), "interrupted replacement reports timeout recovery")
   assertEqual(#h.loginCalls, 1, "timeout recovery waits for paced retry")
-  assertEqual(markerCount(), 0, "replacement is not retried before backoff")
+  assertEqual(replacementMarkerCount(h.files), 1, "replacement guard survives timeout recovery")
 
   h.setNow(138)
   h.controller:update()
   assertEqual(#h.loginCalls, 2, "interrupted replacement retries after backoff")
   assertEqual(h.loginCalls[2].password, "abort-recovery-new-secret",
     "interrupted replacement keeps the new password")
-  assertEqual(markerCount(), 1, "replacement guard is armed on retry")
+  assertEqual(replacementMarkerCount(h.files), 1, "replacement guard remains persisted on retry")
   h.loginCalls[2].callback({ outcome = "success", cookie = "auth_token=abort-recovery-new-cookie" })
   assertEqual(h.controller:getState().status, "connected", "interrupted replacement recovers to connected")
   assertSecretsAbsent(h.emits, {
     "abort-recovery-old-secret", "abort-recovery-new-secret",
     "auth_token=abort-recovery-old-cookie", "auth_token=abort-recovery-new-cookie",
   }, "abort recovery emits")
+end
+
+-- 20e. Same-server config reload honors an unfinished replacement guard and
+-- preserves the original policy-denial fallback.
+do
+  local A = "http://a.example:20128"
+  local abortGuard = false
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    loadResult = { ok = true, secret = "reconfig-guard-old-secret" },
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=reconfig-guard-old-cookie" })
+  assertEqual(h.controller:getState().remembered, true, "reconfig guard setup remembered")
+  assertEqual(h.controller:getState().storage_status, "saved", "reconfig guard setup saved")
+  local originalEnsure = h.controller.ensureSupersededGuard
+  h.controller.ensureSupersededGuard = function(self, scope, token)
+    if abortGuard then
+      abortGuard = false
+      error("injected guard abort")
+    end
+    return originalEnsure(self, scope, token)
+  end
+  abortGuard = true
+  local ok = pcall(function() h.controller:login("reconfig-guard-new-secret") end)
+  assertEqual(ok, false, "injected replacement guard abort propagates")
+  assertEqual(replacementMarkerCount(h.files), 0, "aborted guard writes no marker yet")
+  assertEqual(#h.loginCalls, 1, "aborted guard does not dispatch replacement")
+  h.settings.refresh_seconds = 30
+  h.controller:onConfigChanged()
+  assertEqual(replacementMarkerCount(h.files), 1, "same-server reload persists unfinished replacement guard")
+  assertEqual(#h.loginCalls, 2, "same-server reload dispatches replacement only after guard")
+  assertEqual(h.loginCalls[2].password, "reconfig-guard-new-secret", "reload keeps replacement password")
+  assertEqual(h.controller:getState().status, "connecting", "reloaded replacement reports connecting")
+  h.loginCalls[2].callback({
+    outcome = "policy_denied",
+    reason = "Login blocked by 9Router policy",
+  })
+  local restored = h.controller:getState()
+  assertEqual(restored.remembered, true, "reconfig guard abort preserves 403 fallback remembered")
+  assertEqual(restored.storage_status, "saved", "reconfig guard abort preserves 403 fallback saved")
+  assertEqual(#h.secretStoreCalls.erase, 0, "reconfig guard abort preserves old keyring on 403")
+  assertSecretsAbsent(h.emits, {
+    "reconfig-guard-old-secret", "reconfig-guard-new-secret",
+    "auth_token=reconfig-guard-old-cookie",
+  }, "reconfig guard abort emits")
+end
+
+-- 20f. A replacement guard persisted before a publication abort blocks old
+-- keyring auto-loading in a recreated controller.
+do
+  local A = "http://a.example:20128"
+  local sharedFiles = {}
+  local sharedDir = "/data/observer-two-controller-keyring-test"
+  local stored = { [A] = "two-controller-old-secret" }
+  local abortsA, abortsB = 0, 0
+  local abortPublish = false
+  local first = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = sharedFiles,
+    dataDir = sharedDir,
+    loadHandler = function(scope, callback)
+      abortsA = abortsA + 1
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+    onPublish = function(state)
+      if abortPublish and state.status == "connecting" then
+        abortPublish = false
+        error("injected publication abort")
+      end
+    end,
+  })
+  first.controller:start()
+  first.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=two-controller-old-cookie" })
+  assertEqual(first.controller:getState().status, "connected", "two-controller setup connected")
+  assertEqual(abortsA, 1, "two-controller setup loaded old keyring once")
+  abortPublish = true
+  local ok = pcall(function() first.controller:login("two-controller-new-secret") end)
+  assertEqual(ok, false, "two-controller publication abort propagates")
+  assertEqual(replacementMarkerCount(sharedFiles), 1, "two-controller guard persists before publication abort")
+  assertEqual(#first.loginCalls, 1, "two-controller aborted publication does not dispatch")
+  first.settings.refresh_seconds = 30
+  first.controller:onConfigChanged()
+  assertEqual(replacementMarkerCount(sharedFiles), 1, "same-server reload keeps persisted replacement guard")
+  assertEqual(#first.loginCalls, 2, "same-server reload resumes guarded replacement")
+  assertEqual(first.loginCalls[2].password, "two-controller-new-secret",
+    "same-server reload keeps replacement password")
+
+  local second = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 200,
+    files = sharedFiles,
+    dataDir = sharedDir,
+    loadHandler = function(scope, callback)
+      abortsB = abortsB + 1
+      callback({ ok = true, secret = stored[scope] })
+      return true
+    end,
+  })
+  second.controller:start()
+  assertEqual(abortsB, 0, "recreated controller does not load old keyring under guard")
+  assertEqual(#second.loginCalls, 0, "recreated controller does not auto-login old keyring")
+  assertEqual(second.controller:getState().status, "unconfigured",
+    "recreated controller asks for explicit password under guard")
+  assertTrue(contains(second.controller:getState().storage_warning or "", "save password"),
+    "recreated controller surfaces replacement guard warning")
+  assertEqual(stored[A], "two-controller-old-secret", "old keyring entry remains preserved")
+  assertSecretsAbsent(second.emits, { "two-controller-old-secret", "two-controller-new-secret" },
+    "recreated controller emits")
+end
+
+-- 20g. Watchdog recovery resumes the original replacement attempt with its
+-- 403 policy-denial fallback intact instead of starting a fresh login.
+do
+  local A = "http://a.example:20128"
+  local abortGuard = false
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    loadResult = { ok = true, secret = "watchdog-fallback-old-secret" },
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=watchdog-fallback-old-cookie" })
+  assertEqual(h.controller:getState().remembered, true, "watchdog fallback setup remembered")
+  local originalEnsure = h.controller.ensureSupersededGuard
+  h.controller.ensureSupersededGuard = function(self, scope, token)
+    if abortGuard then
+      abortGuard = false
+      error("injected guard abort")
+    end
+    return originalEnsure(self, scope, token)
+  end
+  abortGuard = true
+  local ok = pcall(function() h.controller:login("watchdog-fallback-new-secret") end)
+  assertEqual(ok, false, "watchdog fallback guard abort propagates")
+  assertEqual(#h.loginCalls, 1, "watchdog fallback abort does not dispatch")
+  h.setNow(136)
+  h.controller:update()
+  assertEqual(h.controller:getState().status, "connection_error", "watchdog fallback timeout recovered")
+  assertEqual(#h.loginCalls, 1, "watchdog fallback waits for backoff")
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 2, "watchdog fallback resumes original replacement")
+  assertEqual(h.loginCalls[2].password, "watchdog-fallback-new-secret", "resumed replacement keeps password")
+  assertEqual(replacementMarkerCount(h.files), 1, "resumed replacement persists guard")
+  h.loginCalls[2].callback({
+    outcome = "policy_denied",
+    reason = "Login blocked by 9Router policy",
+  })
+  local denied = h.controller:getState()
+  assertEqual(denied.status, "authentication_required", "resumed 403 requires authentication")
+  assertEqual(denied.remembered, true, "resumed 403 restores old remembered state")
+  assertEqual(denied.storage_status, "saved", "resumed 403 restores old saved state")
+  assertEqual(denied.storage_warning, nil, "resumed 403 clears guard warning")
+  assertEqual(#h.secretStoreCalls.erase, 0, "resumed 403 preserves old keyring")
+  assertSecretsAbsent(h.emits, {
+    "watchdog-fallback-old-secret", "watchdog-fallback-new-secret",
+    "auth_token=watchdog-fallback-old-cookie",
+  }, "watchdog fallback emits")
+end
+
+-- 20h. Timeout schedules retry before publishing connection_error, so a
+-- second publication abort cannot disable automatic recovery.
+do
+  local abortConnecting, abortTimeout = false, false
+  local h = newHarness({
+    config = config({ remember_password = false }),
+    now = 100,
+    onPublish = function(state)
+      if abortConnecting and state.status == "connecting" and state.reason == "Signing in" then
+        abortConnecting = false
+        error("injected connecting publication abort")
+      elseif abortTimeout and state.status == "connection_error" then
+        abortTimeout = false
+        error("injected timeout publication abort")
+      end
+    end,
+  })
+  h.controller:start()
+  abortConnecting = true
+  local ok = pcall(function() h.controller:login("second-interruption-secret") end)
+  assertEqual(ok, false, "first publication abort propagates")
+  assertEqual(#h.loginCalls, 0, "first publication abort does not dispatch")
+  h.setNow(136)
+  abortTimeout = true
+  local okTimeout = pcall(function() h.controller:update() end)
+  assertEqual(okTimeout, false, "second timeout publication abort propagates")
+  assertEqual(h.emits[#h.emits].status, "connection_error", "timeout state emitted before second abort")
+  assertEqual(#h.loginCalls, 0, "timeout publication abort does not dispatch immediately")
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 1, "retry stays scheduled after timeout publication abort")
+  assertEqual(h.loginCalls[1].password, "second-interruption-secret",
+    "scheduled retry keeps the replacement password")
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=second-interruption-cookie" })
+  assertEqual(h.controller:getState().status, "connected", "second interruption recovers to connected")
+  assertSecretsAbsent(h.emits, { "second-interruption-secret", "auth_token=second-interruption-cookie" },
+    "second interruption emits")
 end
 
 -- 20d. Automatic login publication also arms watchdog recovery before
