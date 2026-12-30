@@ -215,6 +215,7 @@ end
 
 function onClick()
   local entry = noctalia.getConfig("close_on_outside_click") == true and "dismissible-panel" or "panel"
+  if noctalia.getConfig("popup_size") == "compact" then entry = "compact-" .. entry end
   noctalia.togglePanel("ianmustafa/9router-observer:" .. entry)
 end
 

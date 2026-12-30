@@ -1,6 +1,6 @@
 id = "ianmustafa/9router-observer"
 name = "9Router Observer"
-version = "0.2.20"
+version = "0.2.21"
 plugin_api = 43
 author = "ianmustafa"
 license = "MIT"
@@ -59,6 +59,17 @@ description_key = "settings.show_model_label.description"
 default = true
 
 [[setting]]
+key = "popup_size"
+type = "select"
+label_key = "settings.popup_size.label"
+description_key = "settings.popup_size.description"
+default = "roomy"
+options = [
+  { value = "roomy", label_key = "settings.popup_size.options.roomy" },
+  { value = "compact", label_key = "settings.popup_size.options.compact" },
+]
+
+[[setting]]
 key = "close_on_outside_click"
 type = "bool"
 label_key = "settings.close_on_outside_click.label"
@@ -85,6 +96,29 @@ entry = "widget.luau"
 [[panel]]
 id = "panel"
 entry = "panel.luau"
+width = 480
+height = 600
+placement = "floating"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+dismiss_on_outside_click = false
+
+# Noctalia fixes size and dismissal per entry; all variants share the same UI.
+[[panel]]
+id = "dismissible-panel"
+entry = "panel.luau"
+width = 480
+height = 600
+placement = "floating"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+dismiss_on_outside_click = true
+
+[[panel]]
+id = "compact-panel"
+entry = "panel.luau"
 width = 420
 height = 420
 placement = "floating"
@@ -93,9 +127,8 @@ open_near_click = true
 keyboard_focus = "on_demand"
 dismiss_on_outside_click = false
 
-# Noctalia fixes the dismissal policy per panel entry; both use the same UI.
 [[panel]]
-id = "dismissible-panel"
+id = "compact-dismissible-panel"
 entry = "panel.luau"
 width = 420
 height = 420

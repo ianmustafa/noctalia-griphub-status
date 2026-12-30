@@ -240,6 +240,15 @@ assertEqual(toggles[2], "ianmustafa/9router-observer:dismissible-panel", "opt-in
 config.close_on_outside_click = false
 onClick()
 assertEqual(toggles[3], "ianmustafa/9router-observer:panel", "disabling restores normal panel")
+config.popup_size = "compact"
+onClick()
+assertEqual(toggles[4], "ianmustafa/9router-observer:compact-panel", "compact selects the smaller popup")
+config.close_on_outside_click = true
+onClick()
+assertEqual(toggles[5], "ianmustafa/9router-observer:compact-dismissible-panel", "compact supports outside-click dismissal")
+config.popup_size = "roomy"
+onClick()
+assertEqual(toggles[6], "ianmustafa/9router-observer:dismissible-panel", "roomy keeps the original dismissible entry")
 onRightClick()
 assertEqual(opened[1][1], "xdg-open", "right click opens dashboard with xdg-open")
 assertEqual(opened[1][2], "https://vps.example:20128/dashboard/usage", "dashboard URL uses configured server")

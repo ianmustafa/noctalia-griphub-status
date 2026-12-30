@@ -400,7 +400,10 @@ local function assertSharedFooter(tab)
   local footer = rendered.children[#rendered.children]
   assertEqual(footer.opts.key, "observer-footer", tab .. " has a footer outside its scroll area")
   assertTrue(allText(footer):find("Updated at ", 1, true) ~= nil, "footer shows the update time")
-  assertTrue(findButton(footer, fullState.base_url) ~= nil, "footer links to the server")
+  local url = findNode(footer, function(node) return node.type == "label" and node.opts.text == fullState.base_url end)
+  assertTrue(url ~= nil, "footer shows the server URL as plain text")
+  assertEqual(url.opts.maxLines, 1, "long URLs stay on one line")
+  assertEqual(url.opts.textAlign, "end", "footer URL is right-aligned")
   assertEqual(findButtonByGlyph(footer, "refresh"), nil, "footer has no refresh button")
 end
 assertSharedFooter("Activity")
@@ -427,14 +430,19 @@ assertEqual(commandSets[#commandSets].action, "refresh", "refresh button sends r
 click(findButtonByGlyph(rendered, "x"))
 assertTrue(closed == true, "close button closes panel")
 
--- Footer actions on activity view.
-local openDashboardButton = findButton(rendered, fullState.base_url)
-assertEqual(findButton(rendered, "Open dashboard"), nil, "URL replaces the dashboard button")
+-- Connected header shows icon actions in order.
+local actions = rendered.children[1].children[2].children
+for index, glyph in ipairs({ "home", "lock", "door", "settings", "x" }) do
+  assertEqual(actions[index].opts.glyph, glyph, "header action order")
+  assertEqual(actions[index].opts.text, nil, "header action is icon-only")
+end
+local openDashboardButton = findButtonByGlyph(rendered, "home")
+assertEqual(openDashboardButton.opts.tooltip, "Open dashboard", "home button identifies its action")
 click(openDashboardButton)
 assertEqual(runCalls[#runCalls][1], "xdg-open", "open dashboard uses xdg-open")
 assertEqual(runCalls[#runCalls][2], "https://vps.example:20128/dashboard/usage", "open dashboard URL")
-local logoutButton = findButton(rendered, "Log out")
-assertTrue(logoutButton ~= nil, "logout button present on activity")
+local logoutButton = findButtonByGlyph(rendered, "door")
+assertEqual(logoutButton.opts.tooltip, "Log out", "door button identifies its action")
 click(logoutButton)
 assertEqual(commandSets[#commandSets].action, "logout", "logout button sends logout command")
 
@@ -461,7 +469,7 @@ assertTrue(updateInput ~= nil, "update control reveals masked password input")
 assertEqual(updateInput.opts.value, "", "update input starts empty")
 assertTrue(findButton(rendered, "Update password") ~= nil, "update submit control visible")
 assertTrue(findButton(rendered, "Activity") ~= nil, "tabs preserved while update form open")
-assertTrue(findButton(rendered, "Log out") ~= nil, "logout remains a separate control")
+assertTrue(findButtonByGlyph(rendered, "door") ~= nil, "logout remains a separate control")
 assertTrue(allText(rendered):find("without signing out", 1, true) ~= nil, "update hint explains re-sign-in")
 
 onPasswordChange("cancel-update-secret")
