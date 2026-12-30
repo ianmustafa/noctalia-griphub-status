@@ -53,17 +53,29 @@ local windowMinutes = {
 }
 
 local unitMinutes = {
-  m = 1, min = 1, minute = 1, minutes = 1,
-  h = 60, hr = 60, hour = 60, hours = 60,
+  s = 1 / 60, sec = 1 / 60, secs = 1 / 60, second = 1 / 60, seconds = 1 / 60,
+  m = 1, min = 1, mins = 1, minute = 1, minutes = 1,
+  h = 60, hr = 60, hrs = 60, hour = 60, hours = 60,
   d = day, day = day, days = day,
   w = 7 * day, week = 7 * day, weeks = 7 * day,
   mo = 30 * day, month = 30 * day, months = 30 * day,
+  y = 365 * day, year = 365 * day, years = 365 * day,
 }
 
+local durationPart = "(%d+%.?%d*)[%s_%-]*(%a+)()"
+
 local function explicitWindowMinutes(value)
-  for count, unit in value:gmatch("%f[%w](%d+)[%s_%-]*(%a+)") do
-    local minutes = unitMinutes[unit]
-    if minutes ~= nil then return tonumber(count) * minutes end
+  for count, unit, nextIndex in value:gmatch("%f[%w.]" .. durationPart) do
+    local factor = unitMinutes[unit]
+    if factor ~= nil then
+      local minutes = tonumber(count) * factor
+      local amount, nextUnit, after = value:match("^%s*" .. durationPart, nextIndex)
+      while nextUnit ~= nil and unitMinutes[nextUnit] ~= nil do
+        minutes = minutes + tonumber(amount) * unitMinutes[nextUnit]
+        amount, nextUnit, after = value:match("^%s*" .. durationPart, after)
+      end
+      return minutes
+    end
   end
   return nil
 end

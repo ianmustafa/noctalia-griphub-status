@@ -43,6 +43,8 @@ assertQuotaWindowOrder("codex", { "review_weekly", "weekly", "session", "review_
   { "session", "review_session", "review_weekly", "weekly" })
 assertQuotaWindowOrder("minimax", { "MiniMax A (7d)", "MiniMax B (5h)", "MiniMax A (5 hours)", "MiniMax B (7 days)" },
   { "MiniMax B (5h)", "MiniMax A (5 hours)", "MiniMax A (7d)", "MiniMax B (7 days)" })
+assertQuotaWindowOrder("custom", { "1h30m", "1.5h", "1h 30m", "75 min", "2 minutes", "90s", "2h" },
+  { "90s", "2 minutes", "75 min", "1h30m", "1.5h", "1h 30m", "2h" })
 assertQuotaWindowOrder("synthetic", { "Credits", "Weekly" }, { "Weekly", "Credits" })
 
 assertEqual(Format.provider_label("claude-gpt"), "Claude Gpt", "provider IDs become labels")
