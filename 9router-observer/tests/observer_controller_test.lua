@@ -1832,6 +1832,188 @@ do
   }, "marker retry interrupt emits")
 end
 
+-- 20t. A second submission abort after token change still installs its new
+-- password/token/recovery before interruptible work and disarms stale timers.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local writeAllowed = false
+  local readError = false
+  local eraseCalls = 0
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-second-submit-atomic-test",
+    writeFile = function(path, content)
+      if not writeAllowed then return false end
+      files[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if readError then error("raw-atomic-read-error") end
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "atomic-old-secret" },
+    eraseHandler = function(_, callback)
+      eraseCalls = eraseCalls + 1
+      callback({ ok = false })
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=atomic-old-cookie" })
+  readError = true
+  assertTrue(h.controller:login("atomic-first-secret"), "atomic first replacement starts")
+  assertEqual(#h.loginCalls, 1, "atomic first replacement gated with marker retry timer")
+  assertEqual(#h.emits > 0, true, "atomic first replacement published waiting state")
+  local originalStop = h.controller.stopDataSession
+  local abortStop = true
+  h.controller.stopDataSession = function(self, silent)
+    if abortStop then
+      abortStop = false
+      error("injected abort after attempt state install")
+    end
+    return originalStop(self, silent)
+  end
+  local ok = pcall(function() h.controller:login("atomic-second-secret") end)
+  assertEqual(ok, false, "second submission abort propagates")
+  readError = false
+  writeAllowed = true
+  h.setNow(102)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 1, "stale first timer does not send first password")
+  h.setNow(136)
+  h.controller:update()
+  assertEqual(h.controller:getState().status, "connection_error", "second submission watchdog recovers")
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 2, "second submission recovers after abort")
+  assertEqual(h.loginCalls[2].password, "atomic-second-secret",
+    "second submission password installed before abort")
+  assertEqual(replacementMarkerCount(files), 1, "recovered second submission persists marker")
+  assertEqual(eraseCalls, 0, "atomic recovery does not run destructive erase")
+  assertSecretsAbsent(h.emits, {
+    "atomic-old-secret", "atomic-first-secret", "atomic-second-secret",
+    "auth_token=atomic-old-cookie", "raw-atomic-read-error",
+  }, "second submission atomic emits")
+end
+
+-- 20u. A fallback erase reservation aborted before enqueue must not become a
+-- phantom pending erase that blocks resuming the replacement attempt.
+do
+  local A = "http://a.example:20128"
+  local files = {}
+  local writeAllowed = false
+  local eraseCalls = 0
+  local h = newHarness({
+    config = config({ remember_password = true, base_url = A }),
+    now = 100,
+    files = files,
+    dataDir = "/data/observer-phantom-fallback-erase-test",
+    writeFile = function(path, content)
+      if not writeAllowed then return false end
+      files[path] = content
+      return true
+    end,
+    readFile = function(path)
+      if files[path] == nil then return nil, "not found" end
+      return files[path]
+    end,
+    fileExists = function(path) return files[path] ~= nil end,
+    removeFile = function(path) files[path] = nil; return true end,
+    loadResult = { ok = true, secret = "phantom-erase-old-secret" },
+    eraseHandler = function(_, callback)
+      eraseCalls = eraseCalls + 1
+      callback({ ok = true })
+      return true
+    end,
+  })
+  h.controller:start()
+  h.loginCalls[1].callback({ outcome = "success", cookie = "auth_token=phantom-erase-old-cookie" })
+  local sourceHandle = assert(io.open("observer_controller.luau", "r"))
+  local source = sourceHandle:read("*a")
+  sourceHandle:close()
+  local guardLine, enqueueLine = nil, nil
+  local lineNumber = 0
+  for line in (source .. "\n"):gmatch("(.-)\n") do
+    lineNumber = lineNumber + 1
+    if line:find("guardFallbackEraseTokens[scope] = eraseToken", 1, true) then
+      guardLine = lineNumber
+    elseif guardLine ~= nil and lineNumber > guardLine
+      and line:find('enqueueSecretOp("erase", scope, nil, function', 1, true) then
+      enqueueLine = lineNumber
+      break
+    end
+  end
+  assertTrue(enqueueLine ~= nil, "phantom erase fault hook line located")
+  local injected = false
+  debug.sethook(function(_, line)
+    if not injected and line == enqueueLine then
+      injected = true
+      error("injected abort before fallback erase enqueue")
+    end
+  end, "l")
+  local ok = pcall(function() h.controller:login("phantom-erase-new-secret") end)
+  debug.sethook()
+  assertEqual(ok, false, "phantom fallback erase reservation abort propagates")
+  assertEqual(eraseCalls, 0, "phantom abort queued no erase")
+  writeAllowed = true
+  h.setNow(136)
+  h.controller:update()
+  assertEqual(h.controller:getState().status, "connection_error", "phantom erase timeout recovers")
+  h.setNow(138)
+  h.controller:update()
+  assertEqual(#h.loginCalls, 2, "phantom reservation does not block replacement resume")
+  assertEqual(h.loginCalls[2].password, "phantom-erase-new-secret",
+    "phantom reservation keeps replacement password")
+  assertEqual(replacementMarkerCount(files), 1, "resumed replacement persists marker")
+  assertEqual(eraseCalls, 0, "phantom reservation never runs destructive erase")
+  assertSecretsAbsent(h.emits, {
+    "phantom-erase-old-secret", "phantom-erase-new-secret",
+    "auth_token=phantom-erase-old-cookie",
+  }, "phantom erase emits")
+end
+
+-- 20v. Lookup timeout arms retry and cancels queued lookup before publishing;
+-- a publication abort cannot wedge the queue or disable lookup retry.
+do
+  local loadCalls = {}
+  local abortLookupTimeout = false
+  local h = newHarness({
+    config = config({ remember_password = true }),
+    now = 100,
+    loadHandler = function(scope, callback)
+      loadCalls[#loadCalls + 1] = { scope = scope, callback = callback }
+      return true
+    end,
+    onPublish = function(state)
+      if abortLookupTimeout and state.status == "storage_error" then
+        abortLookupTimeout = false
+        error("injected lookup timeout publish abort")
+      end
+    end,
+  })
+  h.controller:start()
+  assertEqual(#loadCalls, 1, "lookup timeout initial lookup active")
+  abortLookupTimeout = true
+  h.setNow(113)
+  local ok = pcall(function() h.controller:update() end)
+  assertEqual(ok, false, "lookup timeout publication abort propagates")
+  assertEqual(h.emits[#h.emits].status, "storage_error", "lookup timeout state emitted before abort")
+  assertEqual(h.controller:getState().status, "storage_error", "lookup timeout state retained")
+  h.setNow(114)
+  h.controller:update()
+  assertEqual(#loadCalls, 1, "lookup retry waits backoff after publication abort")
+  h.setNow(115)
+  h.controller:update()
+  assertEqual(#loadCalls, 2, "lookup retry dispatches after publication abort")
+  assertSecretsAbsent(h.emits, { "lookup-timeout-secret" }, "lookup timeout abort emits")
+end
+
 -- 21. Rotation with failed or pending storage keeps the session usable and the warning accurate.
 do
   local rotated = "rotated-secret-with-broken-keyring"
