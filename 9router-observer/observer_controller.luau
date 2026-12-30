@@ -423,7 +423,9 @@ function M.new(adapters)
     if queue.active then return end
     local item = table.remove(queue.items, 1)
     if item == nil then
-      secretQueues[scope] = nil
+      if secretQueues[scope] == queue then
+        secretQueues[scope] = nil
+      end
       return
     end
     queue.active = true
@@ -435,17 +437,18 @@ function M.new(adapters)
       if item.op ~= nil and cancel ~= nil and item.op.cancelQueue == cancel then
         item.op.cancelQueue = nil
       end
-      -- Settle queue bookkeeping before calling into controller state updates
-      -- so a publication abort cannot leave the queue permanently active.
+      -- Settle item/accounting state before the callback, but keep the queue
+      -- registered and active through the callback so reentrant operations
+      -- queue behind it instead of replacing the registry entry.
       local callback = item.onComplete
       item.onComplete = nil
       item.secret = nil
       if item.kind == "erase" then decPendingErase(scope) end
-      queue.active = false
       local ok, err = true, nil
       if type(callback) == "function" then
         ok, err = pcall(callback, result, accepted, skipped, reason)
       end
+      queue.active = false
       drainSecretQueue(scope, queue)
       if not ok then error(err, 0) end
     end
@@ -862,7 +865,11 @@ function M.new(adapters)
 
   function self:pendingMarkerRetryEligible()
     local scope = self.base_url
-    return pendingReplacementLogins[scope] ~= nil
+    local pending = pendingReplacementLogins[scope]
+    return pending ~= nil
+      and pending.token ~= nil
+      and pending.token == self.replacementAttemptToken
+      and pending.token == scopeReplacementToken[scope]
       and guardWriteFailedScopes[scope] == true
       and guardFallbackEraseTokens[scope] == nil
       and failedEraseScopes[scope] ~= true
@@ -879,9 +886,11 @@ function M.new(adapters)
     local pending = pendingReplacementLogins[scope]
     if not self:pendingMarkerRetryEligible() then return false end
     if self.retry_at == nil or self:now() < self.retry_at then return false end
+    -- Arm the next paced retry before calling interruptible guard work so a
+    -- callback abort cannot leave marker persistence without a retry timer.
     self.retry_at = nil
-    local token = pending.token or self.replacementAttemptToken
-    if token == nil then token = bumpReplacementToken(scope) end
+    self:scheduleRetry()
+    local token = pending.token
     self.replacementAttemptToken = token
     local settled = self:ensureSupersededGuard(scope, token)
     if settled then
@@ -904,8 +913,6 @@ function M.new(adapters)
     else
       if guardFallbackEraseTokens[scope] ~= nil or failedEraseScopes[scope] == true then
         self:clearRetry()
-      else
-        self:scheduleRetry()
       end
       if scope == self.base_url then
         local saveGuard = failedSaveScopes[scope] == true or guardWriteFailedScopes[scope] == true
@@ -920,7 +927,8 @@ function M.new(adapters)
   function self:resumePendingReplacement(scope, token)
     local pending = pendingReplacementLogins[scope]
     if pending == nil or pending.token ~= token then return end
-    if scopeReplacementToken[scope] ~= token then
+    if scopeReplacementToken[scope] ~= token
+      or (self.replacementAttemptToken ~= nil and self.replacementAttemptToken ~= token) then
       pendingReplacementLogins[scope] = nil
       return
     end
@@ -1522,18 +1530,10 @@ function M.new(adapters)
           self.storage_warning = nil
         end
         if type(policyFallback) == "table" then
-          local cleaned = self:clearFailedErase(self.base_url, true, true, true)
-          local oldEntryConfirmedPresent = policyFallback.oldEntryState == "present"
-            or (policyFallback.oldEntryState == nil and policyFallback.oldEntryErased ~= true)
-          if cleaned and self.remember_password and oldEntryConfirmedPresent then
-            self.currentPassword = policyFallback.currentPassword
-            self.currentPasswordManual = policyFallback.currentPasswordManual == true
-            self.credentialStored = policyFallback.credentialStored == true
-            self.remembered = policyFallback.remembered == true
-            self.storage_status = policyFallback.storage_status
-            self.storage_warning = policyFallback.storage_warning
-            self.eraseOnReject = policyFallback.eraseOnReject == true
-          else
+          local oldEntryState = policyFallback.oldEntryState
+          if oldEntryState == "unknown" then
+            -- The old keyring entry may or may not exist. Keep durable guards
+            -- instead of clearing metadata so reloads/restarts stay fail-closed.
             self.currentPassword = nil
             self.currentPasswordManual = false
             self.credentialStored = false
@@ -1541,16 +1541,44 @@ function M.new(adapters)
             clearSaveAttempt(self.base_url)
             self.eraseOnReject = false
             self.remembered = false
-            local eraseGuard = failedEraseScopes[self.base_url] == true
+            failedEraseScopes[self.base_url] = true
+            writeEraseTombstone(self.base_url)
             local saveGuard = failedSaveScopes[self.base_url] == true
               or guardWriteFailedScopes[self.base_url] == true
               or supersededScopes[self.base_url] == true
-            if eraseGuard or saveGuard then
-              self.storage_status = "failed"
-              self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+            self.storage_status = "failed"
+            self.storage_warning = guardedStorageWarning(true, saveGuard, self.storage_warning)
+          else
+            local cleaned = self:clearFailedErase(self.base_url, true, true, true)
+            local oldEntryConfirmedPresent = oldEntryState == "present"
+              or (oldEntryState == nil and policyFallback.oldEntryErased ~= true)
+            if cleaned and self.remember_password and oldEntryConfirmedPresent then
+              self.currentPassword = policyFallback.currentPassword
+              self.currentPasswordManual = policyFallback.currentPasswordManual == true
+              self.credentialStored = policyFallback.credentialStored == true
+              self.remembered = policyFallback.remembered == true
+              self.storage_status = policyFallback.storage_status
+              self.storage_warning = policyFallback.storage_warning
+              self.eraseOnReject = policyFallback.eraseOnReject == true
             else
-              self.storage_status = "not_requested"
-              self.storage_warning = nil
+              self.currentPassword = nil
+              self.currentPasswordManual = false
+              self.credentialStored = false
+              self.saveCleanupPending = false
+              clearSaveAttempt(self.base_url)
+              self.eraseOnReject = false
+              self.remembered = false
+              local eraseGuard = failedEraseScopes[self.base_url] == true
+              local saveGuard = failedSaveScopes[self.base_url] == true
+                or guardWriteFailedScopes[self.base_url] == true
+                or supersededScopes[self.base_url] == true
+              if eraseGuard or saveGuard then
+                self.storage_status = "failed"
+                self.storage_warning = guardedStorageWarning(eraseGuard, saveGuard, self.storage_warning)
+              else
+                self.storage_status = "not_requested"
+                self.storage_warning = nil
+              end
             end
           end
           self.preLoginCredential = nil
@@ -2247,6 +2275,7 @@ function M.new(adapters)
     -- resumed attempt never reuses a previous password's replacement token.
     local attemptToken = bumpReplacementToken(self.base_url)
     self.replacementAttemptToken = attemptToken
+    pendingReplacementLogins[self.base_url] = nil
     -- An explicit manual login supersedes an in-flight automatic attempt,
     -- clears any correction-required marker, and discards retained trials or
     -- guard-blocked automatic lookup continuations.
