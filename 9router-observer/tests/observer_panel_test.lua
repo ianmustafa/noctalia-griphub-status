@@ -404,6 +404,12 @@ local function assertSharedFooter(tab)
   assertTrue(url ~= nil, "footer shows the server URL as plain text")
   assertEqual(url.opts.maxLines, 1, "long URLs stay on one line")
   assertEqual(url.opts.textAlign, "end", "footer URL is right-aligned")
+  assertTrue((url.opts.flexGrow or 0) > 0, "footer reserves width for the URL")
+  local timestamp = findNode(footer, function(node)
+    return node.type == "label" and node.opts.text:find("Updated at ", 1, true) == 1
+  end)
+  assertTrue((timestamp.opts.flexGrow or 0) > 0, "a long timestamp shares available width with the URL")
+  assertEqual(timestamp.opts.maxLines, 1, "a long timestamp stays on one line")
   assertEqual(findButtonByGlyph(footer, "refresh"), nil, "footer has no refresh button")
 end
 assertSharedFooter("Activity")

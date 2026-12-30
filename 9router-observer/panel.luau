@@ -417,7 +417,10 @@ local function renderFooter()
   return ui.column({ key = "observer-footer", gap = 4 }, {
     ui.separator({}),
     ui.row({ align = "center", gap = 8 }, {
-      ui.label({ text = lastFooterTimestamp, fontSize = 11, color = "on_surface_variant" }),
+      ui.label({
+        text = lastFooterTimestamp, fontSize = 11, color = "on_surface_variant",
+        flexGrow = 1, maxLines = 1,
+      }),
       ui.label({
         text = dashboardBaseUrl(), fontSize = 11, color = "on_surface_variant",
         flexGrow = 1, textAlign = "end", maxLines = 1,
