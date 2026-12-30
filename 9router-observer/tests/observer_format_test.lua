@@ -29,6 +29,24 @@ assertEqual(Format.format_quota_num(1000), "1,000", "integral quota grouping")
 assertEqual(Format.format_quota_num(12.340), "12.34", "fractional quota trimmed")
 assertNil(Format.format_quota_num(nil), "missing quota number unavailable")
 
+local function assertQuotaWindowOrder(provider, ids, expected)
+  local quotas = {}
+  for index, id in ipairs(ids) do quotas[index] = { id = id } end
+  local ordered = Format.ordered_quotas(quotas, provider)
+  for index, id in ipairs(expected) do assertEqual(ordered[index].id, id, provider .. " quota window order") end
+  for index, id in ipairs(ids) do assertEqual(quotas[index].id, id, "original order is unchanged") end
+end
+assertQuotaWindowOrder("opencode-go", { "Monthly", "Rolling", "Weekly" }, { "Rolling", "Weekly", "Monthly" })
+assertQuotaWindowOrder("commandcode", { "unknown-z", "Credits", "Weekly", "Session (5h)", "unknown-a" },
+  { "Session (5h)", "Weekly", "Credits", "unknown-z", "unknown-a" })
+assertQuotaWindowOrder("codex", { "review_weekly", "weekly", "session", "review_session" },
+  { "session", "review_session", "review_weekly", "weekly" })
+assertQuotaWindowOrder("minimax", { "MiniMax A (7d)", "MiniMax B (5h)", "MiniMax A (5 hours)", "MiniMax B (7 days)" },
+  { "MiniMax B (5h)", "MiniMax A (5 hours)", "MiniMax A (7d)", "MiniMax B (7 days)" })
+assertQuotaWindowOrder("custom", { "1h30m", "1.5h", "1h 30m", "75 min", "2 minutes", "90s", "2h" },
+  { "90s", "2 minutes", "75 min", "1h30m", "1.5h", "1h 30m", "2h" })
+assertQuotaWindowOrder("synthetic", { "Credits", "Weekly" }, { "Weekly", "Credits" })
+
 assertEqual(Format.provider_label("claude-gpt"), "Claude Gpt", "provider IDs become labels")
 assertEqual(Format.provider_label("openai"), "Openai", "single word provider label")
 assertEqual(Format.short_model("antigravity/claude-sonnet"), "claude-sonnet", "provider prefix stripped")

@@ -55,6 +55,7 @@ local selected_tab = "activity"
 local selected_overview_period = "today"
 local selected_models_period = "today"
 local selected_provider_filter = "all"
+local lastFooterTimestamp
 
 local function currentBaseUrl()
   return type(status.base_url) == "string" and status.base_url or ""
@@ -126,6 +127,10 @@ local function periodIsStale(period)
   return map[period] == "stale"
 end
 
+local function quotasUpdatedAt()
+  return status.quotas_updated_at or status.quota_fetched_at
+end
+
 local function staleMarker()
   return ui.label({
     text = tr("panel.stale"),
@@ -189,7 +194,7 @@ local function renderFreshnessBanner()
     children[#children + 1] = ui.label({
       text = withLastUpdated(
         tr("panel.quotas_stale", { reason = staleReason(status.quotas_reason) }),
-        status.quotas_updated_at or status.quota_fetched_at
+        quotasUpdatedAt()
       ),
       fontSize = 11,
       color = "on_surface",
@@ -210,10 +215,13 @@ local function sendCommand(command)
   noctalia.state.set(COMMAND_KEY, command)
 end
 
+local function dashboardBaseUrl()
+  local base = currentBaseUrl()
+  return base ~= "" and base or DEFAULT_BASE_URL
+end
+
 local function openDashboard()
-  local base = status.base_url
-  if type(base) ~= "string" or base == "" then base = DEFAULT_BASE_URL end
-  noctalia.runAsync({ "xdg-open", base .. "/dashboard/usage" })
+  noctalia.runAsync({ "xdg-open", dashboardBaseUrl() .. "/dashboard/usage" })
 end
 
 local function refreshData()
@@ -264,7 +272,6 @@ local function renderHeader()
   local actions = {}
   if overall == "connected" and status.auth_mode ~= "cli_token" then
     actions[#actions + 1] = ui.button({
-      text = tr("panel.update_password"),
       variant = "ghost",
       glyph = "lock",
       glyphSize = 13,
@@ -376,15 +383,31 @@ local function renderTabs()
   })
 end
 
-local function renderFooter(includeLogout)
-  local buttons = {
-    ui.button({ text = tr("panel.open_dashboard"), variant = "default", onClick = function() openDashboard() end }),
-    ui.button({ text = tr("panel.refresh"), variant = "ghost", glyph = "refresh", onClick = function() refreshData() end }),
-  }
-  if includeLogout then
-    buttons[#buttons + 1] = ui.button({ text = tr("panel.logout"), variant = "ghost", onClick = function() logout() end })
-  end
-  return ui.row({ align = "center", gap = 8 }, buttons)
+local function footerTimestamp()
+  local updated = math.max(tonumber(status.last_fetch_at) or 0,
+    tonumber(quotasUpdatedAt()) or 0)
+  local bucket = updated > 0 and Format.elapsed_bucket(updated, os.time()) or nil
+  if bucket == nil then return tr("panel.not_updated_yet") end
+  local key = bucket.count == nil and "time.just_now"
+    or ("time.full_" .. bucket.key .. (bucket.count == 1 and "_one" or ""))
+  return tr("panel.updated_at", {
+    time = noctalia.formatTime(noctalia.timeFormat(), updated),
+    ago = tr(key, { count = bucket.count }),
+  })
+end
+
+local function renderFooter()
+  lastFooterTimestamp = footerTimestamp()
+  local base = dashboardBaseUrl()
+  return ui.column({ key = "observer-footer", gap = 4 }, {
+    ui.separator({}),
+    ui.row({ align = "center", justify = "space_between", gap = 8 }, {
+      ui.label({ text = lastFooterTimestamp, fontSize = 11, color = "on_surface_variant" }),
+      ui.button({ text = tr("panel.logout"), variant = "ghost", controlSize = "sm", onClick = logout }),
+    }),
+    ui.button({ text = base, tooltip = tr("panel.open_dashboard") .. ": " .. base,
+      variant = "ghost", controlSize = "sm", onClick = openDashboard }),
+  })
 end
 
 local function statBox(label, value, color)
@@ -625,21 +648,6 @@ local function renderActivityView()
     end
   end
   items[#items + 1] = ui.column({ key = "activity-recent", gap = 6 }, recentChildren)
-  items[#items + 1] = ui.row({ key = "activity-footer", gap = 8, align = "center" }, {
-    ui.button({ text = tr("panel.open_dashboard"), variant = "default", onClick = function() openDashboard() end }),
-    ui.button({ text = tr("panel.refresh"), variant = "ghost", glyph = "refresh", onClick = function() refreshData() end }),
-    ui.button({ text = tr("panel.logout"), variant = "ghost", onClick = function() logout() end }),
-  })
-  if status.last_fetch_at ~= nil then
-    local clock = Format.format_clock(status.last_fetch_at)
-    if clock ~= nil then
-      items[#items + 1] = ui.label({
-        text = tr("panel.updated_at", { time = clock, url = tostring(status.base_url or "") }),
-        fontSize = 11,
-        color = "on_surface_variant",
-      })
-    end
-  end
   return items
 end
 
@@ -749,7 +757,6 @@ local function renderModelsView()
   end
 
   items[#items + 1] = ui.column({ key = "models-content", gap = 6 }, children)
-  items[#items + 1] = renderFooter(false)
   return items
 end
 
@@ -759,13 +766,6 @@ local function renderQuotasView()
 
   items[#items + 1] = ui.row({ key = "quotas-header", align = "center", justify = "space_between" }, {
     ui.label({ text = tr("panel.quota_tracker"), fontWeight = "bold", fontSize = 13, color = "on_surface" }),
-    ui.button({
-      text = tr("panel.refresh"),
-      glyph = "refresh",
-      glyphSize = 12,
-      variant = "ghost",
-      onClick = function() refreshData() end,
-    }),
   })
 
   if status.quotas_available ~= true then
@@ -780,7 +780,6 @@ local function renderQuotasView()
       ui.glyph({ name = "chart-donut", size = 28, color = "on_surface_variant" }),
       ui.label({ text = tr("panel.quotas_unavailable"), fontSize = 12, color = "on_surface_variant" }),
     })
-    items[#items + 1] = renderFooter(false)
     return items
   end
 
@@ -851,90 +850,89 @@ local function renderQuotasView()
         end
         cardChildren[#cardChildren + 1] = ui.row({ align = "center", gap = 6 }, headerItems)
 
+        local quotas = Format.ordered_quotas(connection.quotas, connection.provider)
         if connection.available ~= true then
           cardChildren[#cardChildren + 1] = ui.label({
             text = tr("panel.quota_account_unavailable"), fontSize = 11, color = "on_surface_variant",
           })
-        elseif type(connection.quotas) ~= "table" or #connection.quotas == 0 then
+        elseif #quotas == 0 then
           cardChildren[#cardChildren + 1] = ui.label({
             text = tr("panel.no_quotas"), fontSize = 11, color = "on_surface_variant",
           })
         else
-          for _, quota in ipairs(connection.quotas) do
-            if type(quota) == "table" then
-              local remaining = tonumber(quota.remaining_percentage)
-              if remaining ~= nil then remaining = math.min(100, math.max(0, remaining)) end
-              local dotColor = "primary"
-              if remaining == nil then
-                dotColor = "on_surface_variant"
-              elseif remaining < 20 then
-                dotColor = "error"
-              elseif remaining < 50 then
-                dotColor = "secondary"
+          for _, quota in ipairs(quotas) do
+            local remaining = tonumber(quota.remaining_percentage)
+            if remaining ~= nil then remaining = math.min(100, math.max(0, remaining)) end
+            local dotColor = "primary"
+            if remaining == nil then
+              dotColor = "on_surface_variant"
+            elseif remaining < 20 then
+              dotColor = "error"
+            elseif remaining < 50 then
+              dotColor = "secondary"
+            end
+            local resetLabel = ""
+            if type(quota.reset_at) == "string" and quota.reset_at ~= "" then
+              resetLabel = Format.format_countdown(quota.reset_at, os.time())
+            end
+            local rightMeta = {}
+            if quota.unlimited == true then
+              rightMeta[#rightMeta + 1] = ui.label({ text = tr("panel.unlimited"), fontSize = 10, color = "primary" })
+              if resetLabel ~= "" then
+                rightMeta[#rightMeta + 1] = ui.label({ text = "· " .. resetLabel, fontSize = 10, color = "on_surface_variant" })
               end
-              local resetLabel = ""
-              if type(quota.reset_at) == "string" and quota.reset_at ~= "" then
-                resetLabel = Format.format_countdown(quota.reset_at, os.time())
-              end
-              local rightMeta = {}
-              if quota.unlimited == true then
-                rightMeta[#rightMeta + 1] = ui.label({ text = tr("panel.unlimited"), fontSize = 10, color = "primary" })
-                if resetLabel ~= "" then
-                  rightMeta[#rightMeta + 1] = ui.label({ text = "· " .. resetLabel, fontSize = 10, color = "on_surface_variant" })
-                end
-              elseif remaining ~= nil then
-                rightMeta[#rightMeta + 1] = ui.label({
-                  text = string.format("%.0f%%", remaining),
-                  fontSize = 11,
-                  fontWeight = "bold",
-                  color = dotColor,
-                })
-              else
-                rightMeta[#rightMeta + 1] = ui.label({ text = tr("panel.unavailable"), fontSize = 10, color = "on_surface_variant" })
-              end
+            elseif remaining ~= nil then
+              rightMeta[#rightMeta + 1] = ui.label({
+                text = string.format("%.0f%%", remaining),
+                fontSize = 11,
+                fontWeight = "bold",
+                color = dotColor,
+              })
+            else
+              rightMeta[#rightMeta + 1] = ui.label({ text = tr("panel.unavailable"), fontSize = 10, color = "on_surface_variant" })
+            end
 
-              local quotaChildren = {
-                ui.row({ align = "center", justify = "space_between" }, {
-                  ui.row({ align = "center", gap = 5 }, {
-                    ui.glyph({ name = "circle-filled", size = 7, color = dotColor }),
-                    ui.label({ text = tostring(quota.display_name or quota.id or "Quota"), fontSize = 11, fontWeight = "bold", color = "on_surface" }),
-                  }),
-                  ui.row({ align = "center", gap = 4 }, rightMeta),
+            local quotaChildren = {
+              ui.row({ align = "center", justify = "space_between" }, {
+                ui.row({ align = "center", gap = 5 }, {
+                  ui.glyph({ name = "circle-filled", size = 7, color = dotColor }),
+                  ui.label({ text = tostring(quota.display_name or quota.id or "Quota"), fontSize = 11, fontWeight = "bold", color = "on_surface" }),
                 }),
-              }
-              if quota.unlimited ~= true and remaining ~= nil then
-                quotaChildren[#quotaChildren + 1] = ui.row({
-                  fill = "surface_container/0.5",
+                ui.row({ align = "center", gap = 4 }, rightMeta),
+              }),
+            }
+            if quota.unlimited ~= true and remaining ~= nil then
+              quotaChildren[#quotaChildren + 1] = ui.row({
+                fill = "surface_container/0.5",
+                radius = 3,
+                height = 5,
+              }, {
+                ui.row({
+                  fill = dotColor,
                   radius = 3,
                   height = 5,
-                }, {
-                  ui.row({
-                    fill = dotColor,
-                    radius = 3,
-                    height = 5,
-                    flexGrow = math.max(1, math.floor(remaining)),
-                  }),
-                  ui.row({
-                    height = 5,
-                    flexGrow = math.max(0, 100 - math.floor(remaining)),
-                  }),
-                })
-                local usedText = Format.format_quota_num(quota.used) or tr("panel.unavailable")
-                local totalText = Format.format_quota_num(quota.total) or tr("panel.unavailable")
-                local detailParts = {
-                  ui.label({
-                    text = tr("panel.quota_used", { used = usedText, total = totalText }),
-                    fontSize = 10,
-                    color = "on_surface_variant",
-                  }),
-                }
-                if resetLabel ~= "" then
-                  detailParts[#detailParts + 1] = ui.label({ text = resetLabel, fontSize = 10, color = "on_surface_variant" })
-                end
-                quotaChildren[#quotaChildren + 1] = ui.row({ align = "center", justify = "space_between", gap = 6 }, detailParts)
+                  flexGrow = math.max(1, math.floor(remaining)),
+                }),
+                ui.row({
+                  height = 5,
+                  flexGrow = math.max(0, 100 - math.floor(remaining)),
+                }),
+              })
+              local usedText = Format.format_quota_num(quota.used) or tr("panel.unavailable")
+              local totalText = Format.format_quota_num(quota.total) or tr("panel.unavailable")
+              local detailParts = {
+                ui.label({
+                  text = tr("panel.quota_used", { used = usedText, total = totalText }),
+                  fontSize = 10,
+                  color = "on_surface_variant",
+                }),
+              }
+              if resetLabel ~= "" then
+                detailParts[#detailParts + 1] = ui.label({ text = resetLabel, fontSize = 10, color = "on_surface_variant" })
               end
-              cardChildren[#cardChildren + 1] = ui.column({ gap = 4 }, quotaChildren)
+              quotaChildren[#quotaChildren + 1] = ui.row({ align = "center", justify = "space_between", gap = 6 }, detailParts)
             end
+            cardChildren[#cardChildren + 1] = ui.column({ gap = 4 }, quotaChildren)
           end
         end
         items[#items + 1] = ui.column({
@@ -948,7 +946,6 @@ local function renderQuotasView()
     end
   end
 
-  items[#items + 1] = renderFooter(false)
   return items
 end
 
@@ -1034,6 +1031,7 @@ function render()
       gap = 10,
       align = "stretch",
     }, viewItems)
+    content[#content + 1] = renderFooter()
   else
     content[#content + 1] = renderStatusCard()
     if status.auth_mode == "cli_token" then
@@ -1260,7 +1258,12 @@ function onOpen(_context)
   if type(savedTab) == "string" and VALID_TABS[savedTab] then selected_tab = savedTab end
   resetPasswordDraft()
   updatePasswordOpen = false
+  panel.setWantsSecondTicks(true)
   render()
+end
+
+function update()
+  if status.status == "connected" and footerTimestamp() ~= lastFooterTimestamp then render() end
 end
 
 function onClose()

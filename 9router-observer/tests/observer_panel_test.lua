@@ -35,7 +35,6 @@ local translations = {
   ["panel.signing_in"] = "Signing in…",
   ["panel.password_required"] = "Enter a password to sign in.",
   ["panel.login_handoff_failed"] = "Could not prepare sign-in securely.",
-  ["panel.update_password"] = "Update sign-in password",
   ["panel.update_password_title"] = "Update sign-in password",
   ["panel.update_password_hint"] = "Signs in again with the new server password without signing out. Monitor settings are not changed.",
   ["panel.update_password_label"] = "New 9Router dashboard password",
@@ -78,7 +77,8 @@ local translations = {
   ["panel.open_dashboard"] = "Open dashboard",
   ["panel.refresh"] = "Refresh",
   ["panel.logout"] = "Log out",
-  ["panel.updated_at"] = "Updated {time} · {url}",
+  ["panel.updated_at"] = "Updated at {time} ({ago})",
+  ["panel.not_updated_yet"] = "Not updated yet",
   ["panel.requests_cost"] = "{requests} reqs · {cost}",
   ["panel.active_accounts"] = "{count} active",
   ["panel.no_active_accounts"] = "No active accounts",
@@ -101,6 +101,7 @@ local translations = {
   ["time.minutes_ago"] = "{count}m ago",
   ["time.hours_ago"] = "{count}h ago",
   ["time.days_ago"] = "{count}d ago",
+  ["time.full_minutes_ago_one"] = "{count} minute ago",
 }
 
 local stateValues = {}
@@ -114,6 +115,7 @@ local openedSettings = false
 local rendered = nil
 local config = { show_model_label = true, cli_token_path = "~/.9router" }
 local watchStatus, watchTab
+local wantsSecondTicks
 
 local function makeNode(kind, options, children)
   return { type = kind, opts = options or {}, children = children }
@@ -134,11 +136,14 @@ ui = {
 panel = {
   render = function(tree) rendered = tree end,
   close = function() closed = true end,
+  setWantsSecondTicks = function(value) wantsSecondTicks = value end,
 }
 
 noctalia = {
   tr = function(key) return translations[key] or key end,
   getConfig = function(key) return config[key] end,
+  timeFormat = function() return "{:%I:%M %p}" end,
+  formatTime = function(pattern, epoch) return os.date(pattern:sub(3, -2), epoch) end,
   state = {
     get = function(key) return stateValues[key] end,
     set = function(key, value)
@@ -248,6 +253,7 @@ end
 
 -- 1. Auth setup states keep the fresh setup form and never show fabricated data.
 onOpen({})
+assertTrue(wantsSecondTicks, "open panel subscribes to seconds ticks")
 local initialText = allText(rendered)
 assertTrue(initialText:find("9Router Observer", 1, true) ~= nil, "panel title")
 assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) ~= nil, "password input shown for setup")
@@ -389,7 +395,25 @@ assertTrue(activityText:find("500 out", 1, true) ~= nil, "recent output tokens d
 assertTrue(activityText:find("100 cached", 1, true) ~= nil, "recent cached tokens displayed")
 assertTrue(activityText:find("$0.020", 1, true) ~= nil, "recent cost displayed")
 assertTrue(activityText:find("2m ago", 1, true) ~= nil, "recent age displayed")
-assertTrue(activityText:find("https://vps.example:20128", 1, true) ~= nil, "updated line includes server")
+local function assertSharedFooter(tab)
+  click(findButton(rendered, tab))
+  local footer = rendered.children[#rendered.children]
+  assertEqual(footer.opts.key, "observer-footer", tab .. " has a footer outside its scroll area")
+  assertTrue(allText(footer):find("Updated at ", 1, true) ~= nil, "footer shows the update time")
+  assertTrue(findButton(footer, fullState.base_url) ~= nil, "footer links to the server")
+  assertEqual(findButtonByGlyph(footer, "refresh"), nil, "footer has no refresh button")
+end
+assertSharedFooter("Activity")
+assertSharedFooter("Models")
+assertSharedFooter("Quota Tracker")
+assertSharedFooter("Activity")
+
+local originalTime = os.time
+os.time = function(value) return value and originalTime(value) or fullState.last_fetch_at + 60 end
+update()
+os.time = originalTime
+local expected = os.date("%I:%M %p", fullState.last_fetch_at) .. " (1 minute ago)"
+assertTrue(allText(rendered):find(expected, 1, true) ~= nil, "tick updates age using the shell clock format")
 
 local period24h = findButton(rendered, "24h")
 assertTrue(period24h ~= nil, "24h period button present")
@@ -404,8 +428,8 @@ click(findButtonByGlyph(rendered, "x"))
 assertTrue(closed == true, "close button closes panel")
 
 -- Footer actions on activity view.
-local openDashboardButton = findButton(rendered, "Open dashboard")
-assertTrue(openDashboardButton ~= nil, "open dashboard button present")
+local openDashboardButton = findButton(rendered, fullState.base_url)
+assertEqual(findButton(rendered, "Open dashboard"), nil, "URL replaces the dashboard button")
 click(openDashboardButton)
 assertEqual(runCalls[#runCalls][1], "xdg-open", "open dashboard uses xdg-open")
 assertEqual(runCalls[#runCalls][2], "https://vps.example:20128/dashboard/usage", "open dashboard URL")
@@ -426,10 +450,12 @@ local updateState = {
 }
 stateValues["9router-observer.active_tab"] = "activity"
 renderStatus(updateState)
-assertTrue(findButton(rendered, "Update sign-in password") ~= nil, "connected password mode shows update control")
+local passwordButton = findButtonByGlyph(rendered, "lock")
+assertEqual(passwordButton.opts.text, nil, "password button is icon-only")
+assertEqual(passwordButton.opts.tooltip, "Update sign-in password", "password button keeps its tooltip")
 assertTrue(findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end) == nil,
   "connected panel hides password input until explicit update")
-click(findButton(rendered, "Update sign-in password"))
+click(findButtonByGlyph(rendered, "lock"))
 local updateInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
 assertTrue(updateInput ~= nil, "update control reveals masked password input")
 assertEqual(updateInput.opts.value, "", "update input starts empty")
@@ -445,7 +471,7 @@ assertTrue(findNode(rendered, function(node) return node.type == "input" and nod
 assertTrue(not allText(rendered):find("cancel-update-secret", 1, true), "cancelled password not rendered")
 assertEqual(#commandSets, 0, "cancel sends no command")
 
-click(findButton(rendered, "Update sign-in password"))
+click(findButtonByGlyph(rendered, "lock"))
 click(findButton(rendered, "Update password"))
 assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= nil,
   "empty update reports password requirement")
@@ -476,13 +502,13 @@ local cliConnected = {}
 for key, value in pairs(updateState) do cliConnected[key] = value end
 cliConnected.auth_mode = "cli_token"
 renderStatus(cliConnected)
-assertTrue(findButton(rendered, "Update sign-in password") == nil,
+assertTrue(findButtonByGlyph(rendered, "lock") == nil,
   "CLI token mode does not offer password update")
 
 -- 3c. A status transition hiding the update form clears its secret, input key and error.
 resetOutputs()
 renderStatus(updateState)
-click(findButton(rendered, "Update sign-in password"))
+click(findButtonByGlyph(rendered, "lock"))
 onPasswordChange("hidden-transition-secret")
 local transitionInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
 local keyBeforeTransition = tonumber(tostring(transitionInput.opts.key):match("(%d+)$"))
@@ -504,7 +530,7 @@ assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= ni
 
 resetOutputs()
 renderStatus(updateState)
-click(findButton(rendered, "Update sign-in password"))
+click(findButtonByGlyph(rendered, "lock"))
 click(findButton(rendered, "Update password"))
 assertTrue(allText(rendered):find("Enter a password to sign in.", 1, true) ~= nil,
   "empty update form shows its error")
@@ -599,7 +625,8 @@ assertTrue(allText(rendered):find("OpenAI Personal", 1, true) ~= nil, "all provi
 
 -- Quota refresh control targets quota-only refresh even on quota tab.
 resetOutputs()
-local quotaRefresh = findButton(rendered, "Refresh")
+local quotaRefresh = findButtonByGlyph(rendered, "refresh")
+assertEqual(findButton(rendered, "Refresh"), nil, "quota view has no duplicate refresh button")
 assertTrue(quotaRefresh ~= nil, "quota view has refresh button")
 click(quotaRefresh)
 assertEqual(commandSets[#commandSets].action, "refresh_quotas", "quota refresh sends quota-only command")
@@ -1030,7 +1057,7 @@ local updateA = {
   period_totals = {}, models_usage = {}, quotas = {}, quotas_available = false,
 }
 renderStatus(updateA)
-click(findButton(rendered, "Update sign-in password"))
+click(findButtonByGlyph(rendered, "lock"))
 local updateInput = findNode(rendered, function(node) return node.type == "input" and node.opts.password == true end)
 local updateSubmit = findButton(rendered, "Update password")
 local updateSubmitPath = findNodePath(rendered, function(node) return node == updateSubmit end)
@@ -1043,7 +1070,7 @@ assertTrue(updateForm ~= nil and updateForm.opts.key ~= nil, "update container c
 triggerInput(updateInput, "connected-a-draft-secret")
 -- Closing and reopening the update form resets the draft and rekeys its nodes.
 click(findButton(rendered, "Cancel"))
-click(findButton(rendered, "Update sign-in password"))
+click(findButtonByGlyph(rendered, "lock"))
 assertEqual(nodeAtPath(rendered, updateSubmitPath), nil,
   "queued old update submit path is invalid after draft reset")
 local reopenedSubmit = findButton(rendered, "Update password")
@@ -1139,7 +1166,7 @@ assertEqual(files[panelDataDir .. "/" .. commandSets[1].handoff],
 -- Connected update form also consumes onSubmit payload and resets on auth mode.
 resetOutputs()
 renderStatus(updateA)
-click(findButton(rendered, "Update sign-in password"))
+click(findButtonByGlyph(rendered, "lock"))
 local updatePayloadInput = findNode(rendered, function(node)
   return node.type == "input" and node.opts.password == true
 end)
@@ -1151,7 +1178,7 @@ assertEqual(files[panelDataDir .. "/" .. commandSets[#commandSets].handoff],
   "update form uses actual onSubmit payload")
 resetOutputs()
 renderStatus(updateA)
-click(findButton(rendered, "Update sign-in password"))
+click(findButtonByGlyph(rendered, "lock"))
 local connectedDraftInput = findNode(rendered, function(node)
   return node.type == "input" and node.opts.password == true
 end)

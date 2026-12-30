@@ -18,7 +18,7 @@ tags = ["bar", "indicator"]
 [[plugin]]
 id = "ianmustafa/9router-observer"
 name = "9Router Observer"
-version = "0.2.19"
+version = "0.2.20"
 updated_at = 1798602886
 added_at = 1798463522
 author = "ianmustafa"

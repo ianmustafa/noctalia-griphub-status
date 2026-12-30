@@ -234,6 +234,12 @@ assertTrue(not contains(storageErrorTip, "Setup needed"), "storage error tooltip
 apply({ status = "connected", base_url = "https://vps.example:20128", busy = false, last_model = "m" })
 onClick()
 assertEqual(toggles[1], "ianmustafa/9router-observer:panel", "left click toggles Observer panel")
+config.close_on_outside_click = true
+onClick()
+assertEqual(toggles[2], "ianmustafa/9router-observer:dismissible-panel", "opt-in selects dismissible panel")
+config.close_on_outside_click = false
+onClick()
+assertEqual(toggles[3], "ianmustafa/9router-observer:panel", "disabling restores normal panel")
 onRightClick()
 assertEqual(opened[1][1], "xdg-open", "right click opens dashboard with xdg-open")
 assertEqual(opened[1][2], "https://vps.example:20128/dashboard/usage", "dashboard URL uses configured server")
